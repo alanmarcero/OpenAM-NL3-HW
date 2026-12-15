@@ -55,6 +55,19 @@ Nl3Panel::Nl3Panel(OpenNl3Processor& processor) : processor_(processor) {
 
 Nl3Panel::~Nl3Panel() {
     stopTimer();
+    if (dragKind_ == DragKind::PitchStick) {
+        processor_.setPitchStick(0.0f);
+        state_.pitchStick = 0.0f;
+    }
+    if (dragKind_ == DragKind::Button && dragIndex_ >= 0 && dragIndex_ < int(buttons_.size())) {
+        processor_.setPanelButton(buttons_[size_t(dragIndex_)].hwBtnId, false);
+    }
+    if (activeNote_ >= 0) {
+        processor_.sendVirtualNote(activeNote_, false, 0);
+        activeNote_ = -1;
+    }
+    dragKind_ = DragKind::None;
+    dragIndex_ = -1;
     releaseLatchedShift(false);
     releaseLatchedMorph();
 }
@@ -458,27 +471,55 @@ int Nl3Panel::velocityForKeyPos(int midiNote, juce::Point<float> pos) const {
 }
 
 void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
-    const auto p = e.position;
+    const auto pos = e.position;
+    const int prevEnc = hoveredEnc_;
+    const int prevPot = hoveredPot_;
+    const int prevBtn = hoveredBtn_;
+    const int prevUtil = hoveredUtil_;
+    const bool prevDial = hoveredDial_;
+
     hoveredEnc_ = hoveredPot_ = hoveredBtn_ = hoveredUtil_ = -1;
     hoveredDial_ = false;
 
-    for (size_t i = 0; i < utilBtns_.size(); ++i) {
-        if (utilBtns_[i].bounds.contains(p)) { hoveredUtil_ = int(i); repaint(); return; }
+    const auto utilIt = std::find_if(utilBtns_.begin(), utilBtns_.end(),
+                                     [&](const UtilBtn& btn) { return btn.bounds.contains(pos); });
+    if (utilIt != utilBtns_.end()) {
+        hoveredUtil_ = int(utilIt - utilBtns_.begin());
     }
-    if (p.getDistanceFrom(dialCenter_) <= kDialR + 6.0f) { hoveredDial_ = true; repaint(); return; }
-    for (size_t i = 0; i < encoders_.size(); ++i) {
-        if (p.getDistanceFrom(encoders_[i].center) <= kEncRingR + 6.0f) { hoveredEnc_ = int(i); repaint(); return; }
+    if (hoveredUtil_ < 0 && pos.getDistanceFrom(dialCenter_) <= kDialR + 6.0f) {
+        hoveredDial_ = true;
     }
-    for (size_t i = 0; i < pots_.size(); ++i) {
-        if (p.getDistanceFrom(pots_[i].center) <= pots_[i].radius + 7.0f) { hoveredPot_ = int(i); repaint(); return; }
+    if (hoveredUtil_ < 0 && !hoveredDial_) {
+        const auto encIt = std::find_if(encoders_.begin(), encoders_.end(),
+                                        [&](const EncoderCtrl& enc) {
+                                            return pos.getDistanceFrom(enc.center) <= kEncRingR + 6.0f;
+                                        });
+        if (encIt != encoders_.end()) hoveredEnc_ = int(encIt - encoders_.begin());
     }
-    for (size_t i = 0; i < buttons_.size(); ++i) {
-        if (buttons_[i].bounds.contains(p)) { hoveredBtn_ = int(i); repaint(); return; }
+    if (hoveredUtil_ < 0 && !hoveredDial_ && hoveredEnc_ < 0) {
+        const auto potIt = std::find_if(pots_.begin(), pots_.end(),
+                                        [&](const PotCtrl& pot) {
+                                            return pos.getDistanceFrom(pot.center) <= pot.radius + 7.0f;
+                                        });
+        if (potIt != pots_.end()) hoveredPot_ = int(potIt - pots_.begin());
     }
+    if (hoveredUtil_ < 0 && !hoveredDial_ && hoveredEnc_ < 0 && hoveredPot_ < 0) {
+        const auto btnIt = std::find_if(buttons_.begin(), buttons_.end(),
+                                        [&](const ButtonCtrl& btn) { return btn.bounds.contains(pos); });
+        if (btnIt != buttons_.end()) hoveredBtn_ = int(btnIt - buttons_.begin());
+    }
+
+    const bool hoverChanged = hoveredEnc_ != prevEnc || hoveredPot_ != prevPot ||
+                              hoveredBtn_ != prevBtn || hoveredUtil_ != prevUtil ||
+                              hoveredDial_ != prevDial;
+    if (!hoverChanged) return;
     repaint();
 }
 
 void Nl3Panel::mouseExit(const juce::MouseEvent&) {
+    if (hoveredEnc_ < 0 && hoveredPot_ < 0 && hoveredBtn_ < 0 && hoveredUtil_ < 0 && !hoveredDial_) {
+        return;
+    }
     hoveredEnc_ = hoveredPot_ = hoveredBtn_ = hoveredUtil_ = -1;
     hoveredDial_ = false;
     repaint();
