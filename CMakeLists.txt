@@ -1,4 +1,4 @@
-# OpenNL3: Hardware-Level Clavia Nord Lead 3 Synthesizer Emulator (VST3 / AU / LV2 / Standalone)
+# OpenAM-NL3-HW: Hardware-Level Clavia Nord Lead 3 Synthesizer Emulator (VST3 / AU / LV2 / Standalone)
 cmake_minimum_required(VERSION 3.22)
 
 if(APPLE)
@@ -66,10 +66,10 @@ if(OPENNL3_BUILD_PLUGIN)
     endif()
 
     juce_add_plugin(OpenNL3
-        PRODUCT_NAME "OpenNL3"
+        PRODUCT_NAME "OpenAM-NL3-HW"
         COMPANY_NAME "Alan Marcero"
-        BUNDLE_ID "com.alanmarcero.opennl3"
-        LV2URI "https://github.com/alanmarcero/OpenNL3"
+        BUNDLE_ID "com.alanmarcero.openamnl3hw"
+        LV2URI "https://github.com/alanmarcero/OpenAM-NL3-HW"
         PLUGIN_MANUFACTURER_CODE Amrc
         PLUGIN_CODE Nld3
         FORMATS ${OPENNL3_FORMATS}

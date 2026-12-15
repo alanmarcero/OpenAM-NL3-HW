@@ -601,11 +601,13 @@ std::string Nl3RomLoader::findDefaultRomPath() {
 
     if (const char* up = std::getenv("USERPROFILE")) {
         fs::path home(up);
+        searchDirs.push_back(home / "Documents" / "OpenAM-NL3-HW" / "ROMs");
         searchDirs.push_back(home / "Documents" / "OpenNL3" / "ROMs");
         searchDirs.push_back(home / "Downloads");
     }
     if (const char* h = std::getenv("HOME")) {
         fs::path home(h);
+        searchDirs.push_back(home / "Documents" / "OpenAM-NL3-HW" / "ROMs");
         searchDirs.push_back(home / "Documents" / "OpenNL3" / "ROMs");
         searchDirs.push_back(home / "Downloads");
     }
