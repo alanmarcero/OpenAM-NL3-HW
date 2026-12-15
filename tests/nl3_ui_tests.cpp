@@ -161,7 +161,9 @@ void testMidDragDestructorAndSecondaryClickSafety() {
 
     const juce::Point<float> keyC2Pos{ 270.0f, 900.0f };
     const juce::Point<float> keyD2Pos{ 316.0f, 900.0f };
-    const juce::Point<float> stickRightPos{ 140.0f, 840.0f };
+    const juce::Point<float> stickRightPos{ 138.0f, 792.0f };
+    const juce::Point<float> modTopPos{ 202.0f, 811.0f };
+    const juce::Point<float> modCenterPos{ 202.0f, 858.0f };
     const juce::Point<float> unisonBtnPos{ 695.0f, 228.0f };
     const juce::Point<float> shiftBtnPos{ 104.0f, 660.0f };
     const juce::Point<float> morphVelPos{ 110.0f, 334.0f };
@@ -228,6 +230,16 @@ void testMidDragDestructorAndSecondaryClickSafety() {
         pumpAudio(proc, 2);
         CHECK(std::fabs(proc.getUiState().pitchStick) < 0.001f,
               "Normal JUCE mouseUp (with leftMods) recenters PitchStick");
+
+        panel.mouseDown(makeMouseEvent(panel, modTopPos, leftMods));
+        panel.mouseUp(makeMouseEvent(panel, modTopPos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(proc.getUiState().modWheel > 0.98f,
+              "Stone ModWheel top click maps 1:1 to 1.0 and holds position");
+        panel.mouseDoubleClick(makeMouseEvent(panel, modCenterPos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(std::fabs(proc.getUiState().modWheel) < 0.001f,
+              "Stone ModWheel double-click resets to 0.0");
     }
 
     // 5. Right-click alone on keybed or button does not trigger controls
