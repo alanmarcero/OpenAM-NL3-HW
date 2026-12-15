@@ -136,4 +136,22 @@ if(OPENNL3_BUILD_PLUGIN)
             juce::juce_audio_utils
             juce::juce_recommended_config_flags)
     endif()
+
+    if(OPENNL3_BUILD_TESTS)
+        juce_add_console_app(nl3_ui_tests PRODUCT_NAME "nl3_ui_tests")
+        target_sources(nl3_ui_tests PRIVATE tests/nl3_ui_tests.cpp ${OPENNL3_PLUGIN_SOURCES})
+        target_include_directories(nl3_ui_tests PRIVATE src)
+        target_compile_definitions(nl3_ui_tests PRIVATE
+            JUCE_WEB_BROWSER=0
+            JUCE_USE_CURL=0
+            JUCE_DISPLAY_SPLASH_SCREEN=0
+            JUCE_REPORT_APP_USAGE=0
+            JUCE_STANDALONE_APPLICATION=1
+            JucePlugin_Build_Standalone=0)
+        target_link_libraries(nl3_ui_tests PRIVATE
+            nl3_core
+            OpenNL3Fonts
+            juce::juce_audio_utils
+            juce::juce_recommended_config_flags)
+    endif()
 endif()

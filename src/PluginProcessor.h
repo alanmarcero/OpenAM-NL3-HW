@@ -76,6 +76,7 @@ public:
     void sendVirtualMidi(const juce::MidiMessage& msg);
 
     UiState getUiState() const;
+    bool isPanelButtonDown(int hwBtnId) const;
     juce::MidiKeyboardState keyboardState;
 
 private:

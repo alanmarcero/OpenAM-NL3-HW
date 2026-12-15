@@ -26,6 +26,10 @@ OpenNl3Editor::OpenNl3Editor(OpenNl3Processor& processor)
     updateWindowAspect();
 }
 
+OpenNl3Editor::~OpenNl3Editor() {
+    releaseAllQwertyNotes();
+}
+
 void OpenNl3Editor::updateWindowAspect() {
     const int logW = nl3ui::Nl3Panel::kLogicalW;
     const int logH = panel_.desiredLogicalHeight();
@@ -58,6 +62,7 @@ void OpenNl3Editor::resized() {
 
 bool OpenNl3Editor::keyPressed(const juce::KeyPress& key) {
     if (key == juce::KeyPress::escapeKey) {
+        qwertyHeld_.fill(false);
         processor_.sendAllNotesOff();
         return true;
     }
@@ -65,14 +70,29 @@ bool OpenNl3Editor::keyPressed(const juce::KeyPress& key) {
 }
 
 bool OpenNl3Editor::keyStateChanged(bool /*isKeyDown*/) {
+    return syncQwertyKeys([](int keyCode) { return juce::KeyPress::isKeyCurrentlyDown(keyCode); });
+}
+
+void OpenNl3Editor::focusLost(FocusChangeType /*cause*/) {
+    releaseAllQwertyNotes();
+}
+
+bool OpenNl3Editor::syncQwertyKeys(const std::function<bool(int)>& isKeyDown) {
     bool handled = false;
     for (const auto& entry : kQwertyMap) {
-        bool down = juce::KeyPress::isKeyCurrentlyDown(entry.keyCode);
-        if (down != qwertyHeld_[size_t(entry.midiNote)]) {
-            qwertyHeld_[size_t(entry.midiNote)] = down;
-            processor_.sendVirtualNote(entry.midiNote, down, 102);
-            handled = true;
-        }
+        const bool down = isKeyDown(entry.keyCode);
+        if (down == qwertyHeld_[size_t(entry.midiNote)]) continue;
+        qwertyHeld_[size_t(entry.midiNote)] = down;
+        processor_.sendVirtualNote(entry.midiNote, down, 102);
+        handled = true;
     }
     return handled;
+}
+
+void OpenNl3Editor::releaseAllQwertyNotes() {
+    for (size_t note = 0; note < qwertyHeld_.size(); ++note) {
+        if (!qwertyHeld_[note]) continue;
+        qwertyHeld_[note] = false;
+        processor_.sendVirtualNote(static_cast<int>(note), false, 0);
+    }
 }

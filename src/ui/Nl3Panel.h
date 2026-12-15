@@ -129,17 +129,26 @@ private:
     float staticBgScale_ = 0.0f;
     bool staticBgDirty_ = true;
 
+    struct HoverState {
+        int  enc  = -1;
+        int  pot  = -1;
+        int  btn  = -1;
+        int  util = -1;
+        bool dial = false;
+
+        bool operator==(const HoverState& o) const {
+            return enc == o.enc && pot == o.pot && btn == o.btn && util == o.util && dial == o.dial;
+        }
+        bool operator!=(const HoverState& o) const { return !(*this == o); }
+    };
+
     enum class DragKind { None, Encoder, Dial, Pot, PitchStick, ModWheel, Keybed, Button };
     DragKind dragKind_ = DragKind::None;
     int   dragIndex_   = -1;
     float dragLastY_   = 0.0f;
     float dragLastX_   = 0.0f;
     float dragAccum_   = 0.0f;
-    int   hoveredEnc_  = -1;
-    int   hoveredPot_  = -1;
-    int   hoveredBtn_  = -1;
-    int   hoveredUtil_ = -1;
-    bool  hoveredDial_ = false;
+    HoverState hover_;
     int   activeNote_  = -1;
     bool  dragHoverFile_ = false;
     bool  showInspector_ = false;
@@ -151,6 +160,8 @@ private:
     void timerCallback() override;
     void openRomPicker();
     void openSysexPicker();
+    HoverState hitTestHover(juce::Point<float> pos) const;
+    bool releaseActiveDrag(bool deferShiftRelease);
     void releaseLatchedMorph();
     void releaseLatchedShift(bool deferAfterCombo = false);
     int  hitTestKeybed(juce::Point<float> pos) const;

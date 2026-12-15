@@ -1,6 +1,6 @@
 // Headless verification & high-resolution PNG screenshot renderer for OpenAM-NL3-HW.
 // Boots the real Clavia Nord Lead 3 OS v1.20 firmware (MC68331 + 6x Motorola DSP56362),
-// initializes an audible patch via hardware Shift+Synth, shapes Filter 1 + Unison,
+// initializes an audible patch via hardware Shift+Sound, shapes Filter 1 + Unison,
 // plays a lush 5-note chord across multiple DSP56362 chips, and captures crisp PNGs.
 
 #include "PluginEditor.h"
