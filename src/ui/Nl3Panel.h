@@ -26,6 +26,13 @@ public:
     bool isInspectorVisible() const { return showInspector_; }
     int  desiredLogicalHeight() const { return showInspector_ ? kLogicalHInsp : kLogicalHBase; }
     std::function<void()> onLayoutChanged;
+    std::function<void(const juce::String&, const juce::String&, int, bool, bool, const juce::String&)> onHoverInfo;
+    void setScrollWheelEnabled(bool enabled) noexcept { scrollWheelEnabled_ = enabled; }
+    void setInjectedState(const OpenNl3Processor::UiState& s) {
+        injectedState_ = true;
+        state_ = s;
+        repaint();
+    }
 
     void refreshState();
 
@@ -154,6 +161,9 @@ private:
     bool  showInspector_ = false;
     bool  shiftLatched_  = false;
     int   latchedMorphBtnId_ = -1;
+    bool  scrollWheelEnabled_ = true;
+    bool  injectedState_ = false;
+    juce::String activeGestureParamId_;
 
     void buildLayout();
     void ensureStaticBackground(float physicalScale);

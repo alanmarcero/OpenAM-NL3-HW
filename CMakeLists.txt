@@ -2,10 +2,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 if(APPLE)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "")
-    if(NOT CMAKE_OSX_ARCHITECTURES)
-        set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "" FORCE)
-    endif()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "")
 endif()
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -17,6 +14,10 @@ project(OpenNL3 VERSION ${PLUGIN_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(OpenAMSuite)
+include(CTest)
 
 # Pure C++17 hardware emulator core (zero JUCE dependency)
 set(NL3_HW_SOURCES
@@ -42,6 +43,7 @@ option(OPENNL3_BUILD_TESTS "Build standalone hardware unit & ROM tests" ON)
 if(OPENNL3_BUILD_TESTS)
     add_executable(nl3_tests tests/nl3_tests.cpp)
     target_link_libraries(nl3_tests PRIVATE nl3_core)
+    add_test(NAME nl3_tests COMMAND nl3_tests)
 endif()
 
 option(OPENNL3_BUILD_PLUGIN "Build JUCE VST3 / Standalone plugin" ON)
@@ -77,7 +79,7 @@ if(OPENNL3_BUILD_PLUGIN)
         NEEDS_MIDI_INPUT TRUE
         NEEDS_MIDI_OUTPUT TRUE
         IS_MIDI_EFFECT FALSE
-        EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+        EDITOR_WANTS_KEYBOARD_FOCUS FALSE
         COPY_PLUGIN_AFTER_BUILD FALSE
         VST3_CATEGORIES Instrument Synth
         AU_MAIN_TYPE kAudioUnitType_MusicDevice
@@ -114,8 +116,14 @@ if(OPENNL3_BUILD_PLUGIN)
             nl3_core
             OpenNL3Fonts
             juce::juce_audio_utils
+            juce::juce_gui_extra
         PUBLIC
             juce::juce_recommended_config_flags)
+
+    openam_configure_audio_drivers(OpenNL3)
+    openam_attach_low_latency_standalone(OpenNL3 "${CMAKE_CURRENT_SOURCE_DIR}/src/suite/LowLatencyStandaloneApp.cpp")
+    openam_add_clap_target(OpenNL3 "com.alanmarcero.openamnl3hw" instrument synthesizer polyphonic stereo)
+    openam_sign_macos_bundles(OpenNL3)
 
     option(OPENNL3_SNAPSHOT "Build OpenNL3Shot headless screenshot & verification tool" ON)
     if(OPENNL3_SNAPSHOT)
@@ -134,7 +142,9 @@ if(OPENNL3_BUILD_PLUGIN)
             nl3_core
             OpenNL3Fonts
             juce::juce_audio_utils
+            juce::juce_gui_extra
             juce::juce_recommended_config_flags)
+        add_test(NAME nl3_suite_checks COMMAND OpenNL3Shot --verify-ui)
     endif()
 
     if(OPENNL3_BUILD_TESTS)
@@ -152,6 +162,8 @@ if(OPENNL3_BUILD_PLUGIN)
             nl3_core
             OpenNL3Fonts
             juce::juce_audio_utils
+            juce::juce_gui_extra
             juce::juce_recommended_config_flags)
+        add_test(NAME nl3_ui_tests COMMAND nl3_ui_tests)
     endif()
 endif()

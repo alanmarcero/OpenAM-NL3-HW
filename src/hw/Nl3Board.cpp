@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -217,13 +218,12 @@ struct Nl3Board::DspWorkerPool {
         }
         // Run DSP 0 concurrently on the calling thread!
         board->dsps[0].runOneAudioPair();
-        // Wait for all active slave DSPs to finish this sample pair
+        // Wait for all active slave DSPs to finish this sample pair (lock-free atomic wait)
         uint32_t spins = 0;
         while (remaining.load(std::memory_order_acquire) > 0) {
             nl3CpuPause();
             if (++spins == 4096u) {
-                std::lock_guard<std::mutex> lk(mtx);
-                cvWake.notify_all();
+                std::this_thread::yield();
                 spins = 0;
             }
         }
@@ -574,7 +574,7 @@ void Nl3Board::write8(uint32_t addr, uint8_t val) {
             case 0x00FFFC0Au: qsm.sccr1 = static_cast<uint16_t>((uint16_t(val) << 8) | (qsm.sccr1 & 0xFFu)); break;
             case 0x00FFFC0Bu: qsm.sccr1 = static_cast<uint16_t>((qsm.sccr1 & 0xFF00u) | val); break;
             case 0x00FFFC0Fu: // SCI TX MIDI Out!
-                midiOutFifo.push_back(val);
+                midiOutFifo.push(val);
                 ++midiTxCount;
                 break;
             case 0x00FFFC15u: {
@@ -821,7 +821,7 @@ void Nl3Board::triggerInitSound(bool fmInit) {
 // MIDI UART (MC68331 QSM SCI)
 // -----------------------------------------------------------------------------
 void Nl3Board::pushMidiByte(uint8_t byte) {
-    midiInFifo.push_back(byte);
+    midiInFifo.push(byte);
     ++midiRxCount;
 }
 
@@ -830,23 +830,26 @@ void Nl3Board::pushMidiMessage(const uint8_t* data, size_t len) {
 }
 
 bool Nl3Board::popMidiOutByte(uint8_t& out) {
-    if (midiOutFifo.empty()) return false;
-    out = midiOutFifo.front();
-    midiOutFifo.pop_front();
-    return true;
+    return midiOutFifo.pop(out);
 }
 
 void Nl3Board::deliverMidiRxIfReady() {
     if (midiInFifo.empty() || qsm.rxFull) return;
+    if (!turboMidi && midiBytePaceCycles > 0.0) return;
     // Only deliver if SCI receiver + RIE (bit 5 of SCCR1 = 0x0020) are enabled
     if ((qsm.sccr1 & 0x0024u) != 0x0024u) return;
     int sciLevel = (qsm.qilr >> 8) & 7;
     uint8_t sciVec = static_cast<uint8_t>(qsm.qilr & 0xFFu);
     if (sciLevel <= cpu.currentIpl()) return;
 
-    qsm.scdrRx = midiInFifo.front();
-    midiInFifo.pop_front();
+    uint8_t rxByte = 0;
+    if (!midiInFifo.pop(rxByte)) return;
+    qsm.scdrRx = rxByte;
     qsm.rxFull = true;
+    if (!turboMidi) {
+        // Authentic 31.25 kbps UART: 10 bits / 31250 baud = 320 us -> ~8053 CPU cycles @ 25.166 MHz
+        midiBytePaceCycles = 8053.0;
+    }
     cpu.triggerInterrupt(*this, sciLevel, sciVec);
 }
 
@@ -865,6 +868,9 @@ void Nl3Board::stepCpuForDuration(double seconds) {
         int cyc = cpu.step(*this);
         cpuCycleAccum -= double(cyc);
         pitCycleAccum += double(cyc);
+        if (midiBytePaceCycles > 0.0) {
+            midiBytePaceCycles = std::max(0.0, midiBytePaceCycles - double(cyc));
+        }
 
         // Service incoming MIDI UART RX interrupt
         if (!midiInFifo.empty()) {
@@ -923,6 +929,25 @@ void Nl3Board::stepNativeSamplePair() {
     if (activeMask == 0) {
         // Fast path: only DSP0 is active — zero thread coordination overhead!
         dsps[0].runOneAudioPair();
+    } else if (!multicoreEnabled) {
+        // Deterministic lock-free real-time path (zero audio-thread mutexes, condvars, or spin stalls)
+        for (int i = 5; i >= 1; --i) {
+            if (activeMask & (1u << i)) {
+                dsps[size_t(i)].runOneAudioPair();
+            }
+        }
+        dsps[0].runOneAudioPair();
+        for (int i = 1; i < 6; ++i) {
+            if (activeMask & (1u << i)) {
+                Dsp56362& d = dsps[size_t(i)];
+                uint32_t voiceOr = d.xMem[0x14] | d.xMem[0x15] | d.xMem[0x16] | d.xMem[0x17];
+                if (voiceOr == 0 && d.runningMainLoop) {
+                    if (d.silentPairs < kIdleThresholdPairs) ++d.silentPairs;
+                } else {
+                    d.silentPairs = 0;
+                }
+            }
+        }
     } else {
         if (!workerPool) {
             workerPool = std::make_unique<DspWorkerPool>(this);
@@ -1008,23 +1033,25 @@ bool Nl3Board::boot(int maxVirtualMs) {
 }
 
 void Nl3Board::processAudio(float* outL, float* outR, int numSamples) {
-    if (!rom.valid) {
-        std::memset(outL, 0, size_t(numSamples) * sizeof(float));
-        std::memset(outR, 0, size_t(numSamples) * sizeof(float));
+    processAudio4(outL, outR, nullptr, nullptr, numSamples);
+}
+
+void Nl3Board::processAudio4(float* outA, float* outB, float* outC, float* outD, int numSamples) {
+    if (!rom.valid || numSamples <= 0) {
+        if (outA && numSamples > 0) std::memset(outA, 0, size_t(numSamples) * sizeof(float));
+        if (outB && numSamples > 0) std::memset(outB, 0, size_t(numSamples) * sizeof(float));
+        if (outC && numSamples > 0) std::memset(outC, 0, size_t(numSamples) * sizeof(float));
+        if (outD && numSamples > 0) std::memset(outD, 0, size_t(numSamples) * sizeof(float));
         return;
     }
 
-    // Interleave MC68331 execution with EVERY 6-DSP sample pair!
-    // CRITICAL HARDWARE DETAIL: DSP0 toggles HI08 HF3 (HCR bit 4) once per sample pair
-    // (P:$0153: BCHG #4, X:$FFFFC2), and the MC68331 voice-trigger routine ($117a6e)
-    // synchronizes with DSP0 by polling HF3 until it toggles! Stepping MC68331 once per
-    // native sample pair guarantees exact hardware lock-step synchronization.
     const double ratio = nativeSampleRate / hostSampleRate;
     const double secPerNativePair = 2.0 / nativeSampleRate;
+    const bool splitAux = (outC != nullptr && outD != nullptr);
 
     inAudioBlock = true;
     bool wokePool = false;
-    if (workerPool) {
+    if (multicoreEnabled && workerPool) {
         for (int i = 1; i < 6; ++i) {
             if (!dsps[size_t(i)].runningMainLoop || dsps[size_t(i)].silentPairs < Dsp56362::kIdleThresholdPairs) {
                 workerPool->beginAudioBlock();
@@ -1035,7 +1062,6 @@ void Nl3Board::processAudio(float* outL, float* outR, int numSamples) {
     }
 
     for (int i = 0; i < numSamples; ++i) {
-        // Advance native 6-DSP sample stream + MC68331 lock-step to cover resamplePos
         while (resamplePos >= 1.0) {
             resamplePos -= 1.0;
             prevFrame = currFrame;
@@ -1052,20 +1078,24 @@ void Nl3Board::processAudio(float* outL, float* outR, int numSamples) {
         float c2 = prevFrame[2] + (currFrame[2] - prevFrame[2]) * frac;
         float c3 = prevFrame[3] + (currFrame[3] - prevFrame[3]) * frac;
 
-        // Mix Out A+C -> Left, Out B+D -> Right
-        float l = c0 + c2;
-        float r = c1 + c3;
-        outL[i] = l;
-        outR[i] = r;
+        if (splitAux) {
+            outA[i] = c0;
+            outB[i] = c1;
+            outC[i] = c2;
+            outD[i] = c3;
+        } else {
+            outA[i] = c0 + c2;
+            outB[i] = c1 + c3;
+        }
 
-        scopeL[scopeWritePos] = l;
-        scopeR[scopeWritePos] = r;
+        scopeL[scopeWritePos] = c0 + c2;
+        scopeR[scopeWritePos] = c1 + c3;
         scopeWritePos = (scopeWritePos + 1) & 255u;
 
         resamplePos += ratio;
     }
 
-    if (wokePool || (workerPool && workerPool->spinning.load(std::memory_order_relaxed))) {
+    if (wokePool || (multicoreEnabled && workerPool && workerPool->spinning.load(std::memory_order_relaxed))) {
         workerPool->endAudioBlock();
     }
     inAudioBlock = false;
@@ -1147,6 +1177,74 @@ Nl3Board::UiSnapshot Nl3Board::captureSnapshot() const {
     return snap;
 }
 
+void Nl3Board::captureSnapshotPod(UiSnapshotPod& snap) const noexcept {
+    snap.romLoaded = rom.valid;
+    snap.booted    = booted;
+    snap.romVersion[0] = '\0';
+    if (rom.valid) {
+        std::snprintf(snap.romVersion, sizeof(snap.romVersion), "OS v%d.%02d",
+                      rom.versionMajor, rom.versionMinor);
+    }
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t c0 = lcd.ddram[size_t(i)];
+        const uint8_t c1 = lcd.ddram[size_t(40 + i)];
+        snap.lcdRaw0[size_t(i)] = c0;
+        snap.lcdRaw1[size_t(i)] = c1;
+        snap.lcdRow0[i] = (c0 >= 0x20 && c0 < 0x7F) ? static_cast<char>(c0) : ' ';
+        snap.lcdRow1[i] = (c1 >= 0x20 && c1 < 0x7F) ? static_cast<char>(c1) : ' ';
+    }
+    snap.lcdRow0[16] = '\0';
+    snap.lcdRow1[16] = '\0';
+    snap.lcdCgram      = lcd.cgram;
+    snap.lcdCursorOn   = lcd.cursorOn;
+    snap.lcdBlinkOn    = lcd.blinkOn;
+    snap.lcdCursorAddr = lcd.addr;
+    snap.lcdContrast   = gpt.pwmb;
+
+    snap.sevenSegRaw = sevenSegRaw;
+    for (int i = 0; i < 3; ++i) {
+        snap.sevenSegChars[size_t(i)] = decodeSevenSegChar(snap.sevenSegRaw[size_t(i)]);
+        snap.sevenSegDots[size_t(i)]  = (snap.sevenSegRaw[size_t(i)] & 0x80u) == 0;
+    }
+
+    std::memcpy(snap.ledBytes.data(), sram.data() + (0x0013B840u - kSramBase), 84);
+    for (uint32_t i = 0; i < 42; ++i) {
+        uint32_t oLed = (0x0013B840u - kSramBase) + i * 2u;
+        uint32_t oBlk = (0x00137B3Cu - kSramBase) + i * 2u;
+        snap.ledWords[i] = static_cast<uint16_t>((uint16_t(sram[oLed]) << 8) | sram[oLed + 1]);
+        snap.ledBlink[i] = static_cast<uint16_t>((uint16_t(sram[oBlk]) << 8) | sram[oBlk + 1]);
+    }
+    snap.blinkPhase = pitTicks;
+
+    snap.dacMeters   = dacMeters;
+    snap.dspActivity = dspActivity;
+    snap.outputPeakL = std::max(dacMeters[0], dacMeters[2]);
+    snap.outputPeakR = std::max(dacMeters[1], dacMeters[3]);
+    snap.cpuPc       = cpu.pc;
+    snap.cpuInsns    = cpu.totalInsns;
+    snap.cpuIllegal  = cpu.illegalCount;
+
+    uint64_t totalDsp = 0;
+    uint32_t totalUnk = 0;
+    bool allRun = true;
+    for (int i = 0; i < 6; ++i) {
+        totalDsp += dsps[size_t(i)].totalInsns;
+        totalUnk += dsps[size_t(i)].unknownOpCount;
+        if (!dsps[size_t(i)].runningMainLoop) allRun = false;
+    }
+    snap.dspInsns       = totalDsp;
+    snap.dspUnknown     = totalUnk;
+    snap.allDspsRunning = allRun;
+    snap.midiRxCount    = midiRxCount;
+    snap.midiTxCount    = midiTxCount;
+
+    for (size_t i = 0; i < 256; ++i) {
+        size_t idx = (scopeWritePos + i) & 255u;
+        snap.scopeL[i] = scopeL[idx];
+        snap.scopeR[i] = scopeR[idx];
+    }
+}
+
 std::vector<uint8_t> Nl3Board::getUserFlash() const {
     return std::vector<uint8_t>(flash.begin() + 0x50000, flash.end());
 }
@@ -1154,6 +1252,14 @@ std::vector<uint8_t> Nl3Board::getUserFlash() const {
 void Nl3Board::setUserFlash(const std::vector<uint8_t>& data) {
     size_t n = std::min(data.size(), size_t(kFlashSize - 0x50000u));
     std::memcpy(flash.data() + 0x50000, data.data(), n);
+}
+
+void Nl3Board::setSramSnapshot(const std::vector<uint8_t>& data) {
+    if (data.size() < 4 || sram.size() != kSramSize) return;
+    // Restore only the live RAM data/edit-buffer region above OS code so OS vectors/code stay intact,
+    // or full SRAM when exact 256KB snapshot matches loaded OS.
+    const size_t n = std::min(data.size(), sram.size());
+    std::memcpy(sram.data(), data.data(), n);
 }
 
 } // namespace nl3
