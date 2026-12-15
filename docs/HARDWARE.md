@@ -56,4 +56,4 @@ The official Clavia updater executable embeds a compressed firmware payload cont
 
 - **LED Matrix (`$13B840`, 84 bytes = 672 active-LOW LEDs):** Byte-addressed (`byte = ledId >> 3`, `bit = ledId & 7`, `0 = ON`). Every 15-LED encoder ring occupies a 16-LED aligned pair (`bits 0..14` clockwise from 7:30 to 4:30), with single status LEDs and 6-LED selector groups (`$100C6A`, bit order `{4, 2, 0, 1, 3, 5}`) interleaved on every third 16-LED row.
 - **26 Infinite Encoders:** Scanned via `$101108` into `$13AB74` (4 big-endian 16-bit words) with clockwise Gray transition sequence `0 → 2 → 3 → 1` (`$12952C`), mapped via `$128326` to the knob descriptor table at `$12EE7C`.
-- **80-Bit Button Matrix:** Scanned via `$101108` (`$13B834–$13B838`) and `$1011CA` (`$13B839–$13B83D`), debounced at `$1240E0` (`Shift = btn 9`, `Synth / Init Sound = btn 36`, `Sound / Init FM = btn 35`, `Slots A..D = btns 74, 76, 77, 78`).
+- **80-Bit Button Matrix:** Scanned via `$101108` (`$13B834–$13B838`) and `$1011CA` (`$13B839–$13B83D`), debounced at `$1240E0` (`Shift = btn 9`, `Sound / Init Sound = btn 36`, `Synth / Init FM = btn 35`, `Slots A..D = btns 74, 76, 77, 78`).

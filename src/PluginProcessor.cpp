@@ -466,6 +466,11 @@ OpenNl3Processor::UiState OpenNl3Processor::getUiState() const {
     return uiState_;
 }
 
+bool OpenNl3Processor::isPanelButtonDown(int hwBtnId) const {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    return board_.isButtonPressed(hwBtnId);
+}
+
 void OpenNl3Processor::getStateInformation(juce::MemoryBlock& destData) {
     juce::ValueTree state("OpenNL3State");
     std::vector<uint8_t> userFlash;

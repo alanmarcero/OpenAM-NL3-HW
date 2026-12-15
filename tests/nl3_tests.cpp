@@ -152,14 +152,14 @@ static void testRealRomBootAudioAndPanel(const std::string& romPath) {
     CHECK(snap.allDspsRunning, "All 6 DSP56362s booted and running DO FOREVER");
     CHECK(snap.isLedOn(hw::LED_SLOT_A), "Slot A LED (0x299) illuminated on boot");
 
-    // 1. Trigger genuine hardware Shift + Synth -> Init Sound!
+    // 1. Trigger genuine hardware Shift + Sound (BTN 36) -> Init Sound!
     board.triggerInitSound(false);
     auto snapInit = board.captureSnapshot();
-    std::cout << "After Shift+Synth (Init Sound): LCD=[" << snapInit.lcdRow0 << "] / ["
+    std::cout << "After Shift+Sound (Init Sound): LCD=[" << snapInit.lcdRow0 << "] / ["
               << snapInit.lcdRow1 << "] | Flt1Ring=0x" << std::hex << snapInit.ringMask(0x070)
               << " GainRing=0x" << snapInit.ringMask(0x220) << std::dec << "\n";
     CHECK(snapInit.lcdRow1.find("Init sound") != std::string::npos ||
-          snapInit.ringMask(0x220) != 0, "Hardware Shift+Synth initialized audible patch & LED rings");
+          snapInit.ringMask(0x220) != 0, "Hardware Shift+Sound initialized audible patch & LED rings");
 
     // 2. Front-panel encoder test: turn Filter 1 Freq encoder down and verify LCD + LED ring!
     uint16_t fltRingBefore = snapInit.ringMask(0x070);
