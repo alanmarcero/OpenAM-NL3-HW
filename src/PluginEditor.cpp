@@ -29,13 +29,13 @@ OpenNl3Editor::OpenNl3Editor(OpenNl3Processor& processor)
 void OpenNl3Editor::updateWindowAspect() {
     const int logW = nl3ui::Nl3Panel::kLogicalW;
     const int logH = panel_.desiredLogicalHeight();
+    // Open at ergonomic 0.80x VSTi scale (1280x768) while preserving user scale across Inspector toggles
     getConstrainer()->setFixedAspectRatio(double(logW) / double(logH));
-    setResizeLimits(logW * 65 / 100, logH * 65 / 100, logW * 160 / 100, logH * 160 / 100);
+    setResizeLimits(logW * 55 / 100, logH * 55 / 100, logW * 150 / 100, logH * 150 / 100);
 
-    // Keep current width scale when toggling Inspector drawer
-    float scale = (getWidth() > 200) ? (float(getWidth()) / float(logW)) : 1.0f;
-    int newW = juce::roundToInt(float(logW) * scale);
-    int newH = juce::roundToInt(float(logH) * scale);
+    const float scale = (getWidth() > 200) ? (float(getWidth()) / float(logW)) : 0.80f;
+    const int newW = juce::roundToInt(float(logW) * scale);
+    const int newH = juce::roundToInt(float(logH) * scale);
     setSize(newW, newH);
 }
 
