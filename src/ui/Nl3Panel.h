@@ -32,10 +32,12 @@ public:
     // Exposed for headless layout verification
     size_t encoderCount() const { return encoders_.size(); }
     size_t buttonCount() const { return buttons_.size(); }
+    size_t triWindowCount() const { return triWindows_.size(); }
 
     void paint(juce::Graphics& g) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent& e) override;
     void mouseMove(const juce::MouseEvent& e) override;
@@ -82,7 +84,15 @@ private:
     struct TriLedWindowCtrl {
         uint16_t groupBase = 0;
         juce::Point<float> center;
-        bool isOscWave = false;
+    };
+
+    struct StatusLedCtrl {
+        uint16_t ledId = 0;
+        float x = 0.0f;
+        float y = 0.0f;
+        float radius = 2.8f;
+        LedColor color = LedColor::Red;
+        int morphBtnId = -1;
     };
 
     struct UtilBtn {
@@ -98,6 +108,7 @@ private:
     std::vector<PotCtrl> pots_;
     std::vector<ButtonCtrl> buttons_;
     std::vector<TriLedWindowCtrl> triWindows_;
+    std::vector<StatusLedCtrl> statusLeds_;
     std::vector<UtilBtn> utilBtns_;
     std::unique_ptr<juce::FileChooser> fileChooser_;
 
@@ -115,6 +126,7 @@ private:
     juce::Rectangle<float> inspectorRect_;
 
     juce::Image staticBg_;
+    float staticBgScale_ = 0.0f;
     bool staticBgDirty_ = true;
 
     enum class DragKind { None, Encoder, Dial, Pot, PitchStick, ModWheel, Keybed, Button };
@@ -135,13 +147,14 @@ private:
     int   latchedMorphBtnId_ = -1;
 
     void buildLayout();
-    void ensureStaticBackground();
+    void ensureStaticBackground(float physicalScale);
     void timerCallback() override;
     void openRomPicker();
     void openSysexPicker();
     void releaseLatchedMorph();
-    void releaseLatchedShift();
+    void releaseLatchedShift(bool deferAfterCombo = false);
     int  hitTestKeybed(juce::Point<float> pos) const;
+    int  velocityForKeyPos(int midiNote, juce::Point<float> pos) const;
     float getPotValue(int potId) const;
     void setPotValue(int potId, float v);
 

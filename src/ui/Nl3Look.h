@@ -119,6 +119,8 @@ void drawEncoderScale(juce::Graphics& g, juce::Point<float> center, float radius
                       const std::initializer_list<std::pair<float, const char*>>& marks);
 void drawLfoWaveIcons(juce::Graphics& g, juce::Point<float> winCenter);
 void drawOscWaveIcons(juce::Graphics& g, juce::Point<float> winCenter);
+void drawMultiFilterIcons(juce::Graphics& g, juce::Point<float> winCenter);
+void drawExpCurveIcon(juce::Graphics& g, juce::Point<float> center);
 void drawAdsrIcon(juce::Graphics& g, juce::Point<float> center, bool inverted = false);
 void drawFilterCutoffIcon(juce::Graphics& g, juce::Point<float> center);
 void drawFilterResIcon(juce::Graphics& g, juce::Point<float> center);

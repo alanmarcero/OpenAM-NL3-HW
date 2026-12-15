@@ -61,6 +61,7 @@ public:
     void turnEncoder(int hwEncId, int steps);
     void turnDial(int steps);
     void setPanelButton(int hwBtnId, bool pressed);
+    void releaseShiftAfterCombo();
     void setPitchStick(float normMinus1To1);
     void setModWheel(float norm0To1);
     void setMasterLevel(float norm0To1);
@@ -80,7 +81,7 @@ public:
 private:
     struct PendingCmd {
         enum Type : uint8_t {
-            EncTurn, DialTurn, BtnSet,
+            EncTurn, DialTurn, BtnSet, ShiftDeferredRelease,
             PitchStick, ModWheel, MasterLevel, ArpRate, GlideRate, UnisonAmt, Aftertouch,
             MidiMsg, InitSound
         } type = EncTurn;
@@ -106,6 +107,9 @@ private:
     int toastFramesRemaining_ = 0;
     bool auditionDown_ = false;
     std::array<bool, 128> heldNotes_{};
+    std::array<int, 80>   buttonHoldSamples_{};
+    std::array<bool, 80>  buttonPendingRelease_{};
+    double hostSampleRate_ = 48000.0;
 
     float masterLevel_ = 0.90f;
     float arpRate_     = 0.38f;
@@ -122,6 +126,7 @@ private:
     juce::File getRomConfigFile() const;
     void enqueueCmd(const PendingCmd& cmd);
     void flushCommandsLocked();
+    void advanceButtonDwellLocked(int numSamples);
     void publishSnapshotLocked();
     void setToastLocked(const juce::String& msg);
     void trackMidiMessage(const uint8_t* data, int len);

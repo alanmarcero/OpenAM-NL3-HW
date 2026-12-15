@@ -180,20 +180,77 @@ static void testRealRomBootAudioAndPanel(const std::string& romPath) {
     board.turnEncoder(hw::ENC_FLT1_FREQ, +40);
     renderMs(board, 60, sr, tmpL, tmpR);
 
-    // 3. Front-panel button test: press Unison & verify Unison LED toggles ON!
+    // 3. Front-panel button & LED matrix verification (all verified OS v1.20 hardware switches)
+    auto tapBtn = [&](int btnId) {
+        board.setButton(btnId, true);
+        renderMs(board, 35, sr, tmpL, tmpR);
+        board.setButton(btnId, false);
+        renderMs(board, 35, sr, tmpL, tmpR);
+    };
+
     bool uniBefore = board.isLedOn(hw::LED_UNISON);
-    board.setButton(hw::BTN_UNISON, true);
-    renderMs(board, 30, sr, tmpL, tmpR);
-    board.setButton(hw::BTN_UNISON, false);
-    renderMs(board, 30, sr, tmpL, tmpR);
+    tapBtn(hw::BTN_UNISON);
     bool uniAfter = board.isLedOn(hw::LED_UNISON);
     std::cout << "Unison button LED: " << uniBefore << " -> " << uniAfter << "\n";
     CHECK(uniAfter != uniBefore, "Pressing Unison button toggles real OS Unison LED (0x29B)");
-    // Toggle Unison back off for pure single-osc pitch accuracy test
-    board.setButton(hw::BTN_UNISON, true);
-    renderMs(board, 25, sr, tmpL, tmpR);
-    board.setButton(hw::BTN_UNISON, false);
-    renderMs(board, 25, sr, tmpL, tmpR);
+    tapBtn(hw::BTN_UNISON); // Back off for clean single-osc pitch check
+
+    tapBtn(hw::BTN_VIBRATO);
+    CHECK(board.isLedOn(hw::LED_VIB_WHEEL), "Vibrato button (60) lights Wheel LED (0x279)");
+    tapBtn(hw::BTN_VIBRATO);
+    CHECK(board.isLedOn(hw::LED_VIB_AT), "Vibrato 2nd press lights A.Touch LED (0x281)");
+    tapBtn(hw::BTN_VIBRATO); // Off
+
+    tapBtn(hw::BTN_GLIDE);
+    CHECK(board.isLedOn(hw::LED_GLIDE_ON), "Glide button (53) lights On LED (0x292)");
+    tapBtn(hw::BTN_GLIDE);
+    CHECK(board.isLedOn(hw::LED_GLIDE_AUTO), "Glide 2nd press lights Auto LED (0x28A)");
+    tapBtn(hw::BTN_GLIDE); // Off
+
+    tapBtn(hw::BTN_ARP_RUN);
+    CHECK(board.isLedOn(hw::LED_ARP_RUN), "Arp Run button (75) lights Run LED (0x27B)");
+    tapBtn(hw::BTN_ARP_RUN); // Off
+
+    tapBtn(hw::BTN_OCT_UP);
+    CHECK(board.isLedOn(hw::LED_OCT_P1) && !board.isLedOn(hw::LED_OCT_0), "Octave Up (34) shifts LED 0x290 -> 0x298");
+    tapBtn(hw::BTN_OCT_DOWN);
+    CHECK(board.isLedOn(hw::LED_OCT_0), "Octave Down (58) restores center LED (0x290)");
+
+    tapBtn(hw::BTN_FLT_VEL);
+    CHECK(board.isLedOn(hw::LED_FLT_VEL), "Filter Velocity button (11) lights LED (0x235)");
+    tapBtn(hw::BTN_FLT_VEL);
+
+    tapBtn(hw::BTN_FLT_KB_TRK);
+    CHECK(board.isLedOn(hw::LED_FLT_KB_TRK), "Filter KBT button (19) lights LED (0x267)");
+    tapBtn(hw::BTN_FLT_KB_TRK);
+
+    CHECK(board.isLedOn(hw::LED_FLT_SLOPE_24), "Init Sound defaults to 24dB slope LED (0x234)");
+    tapBtn(hw::BTN_FLT_SLOPE);
+    CHECK(board.isLedOn(hw::LED_FLT_SLOPE_6), "Filter Slope button (3) cycles to 6dB LED (0x204)");
+    tapBtn(hw::BTN_FLT_SLOPE);
+    CHECK(board.isLedOn(hw::LED_FLT_SLOPE_12), "Filter Slope 2nd press cycles to 12dB LED (0x205)");
+    tapBtn(hw::BTN_FLT_SLOPE);
+    CHECK(board.isLedOn(hw::LED_FLT_SLOPE_24), "Filter Slope 3rd press returns to 24dB LED (0x234)");
+
+    tapBtn(hw::BTN_FLT_MULTI);
+    CHECK(board.captureSnapshot().ledGroup6Index(hw::GRP_FLT_MULTI) == 0, "Multi Filter (43) lights 2x3 group (0x1A0)");
+    tapBtn(hw::BTN_FLT_TYPE); // Return to Single Filter LP for pitch accuracy test
+
+    tapBtn(hw::BTN_LEGATO);
+    CHECK(board.isLedOn(hw::LED_LEGATO), "Legato button (54) lights LED (0x27D)");
+    tapBtn(hw::BTN_LEGATO);
+
+    tapBtn(hw::BTN_CHORD_MEM);
+    CHECK(board.isLedOn(hw::LED_CHORD_MEM), "Chord Memory button (52) lights LED (0x282)");
+    tapBtn(hw::BTN_CHORD_MEM);
+
+    tapBtn(hw::BTN_KB_HOLD);
+    CHECK(board.isLedOn(hw::LED_KB_HOLD), "KB Hold button (38) lights LED (0x289)");
+    tapBtn(hw::BTN_KB_HOLD);
+
+    tapBtn(hw::BTN_OSC2_PARTIAL);
+    CHECK(board.isLedOn(hw::LED_OSC2_PARTIAL), "Osc2 Partial button (18) lights LED (0x0B7)");
+    tapBtn(hw::BTN_OSC2_PARTIAL);
 
     // 4. Single-note MIDI A4 (note 69) WITHOUT any CC 7 -> verify immediate audible 440.0 Hz + realtime speed!
     renderMs(board, 100, sr, tmpL, tmpR);
@@ -251,6 +308,13 @@ static void testRealRomBootAudioAndPanel(const std::string& romPath) {
     CHECK(activeDsps >= 2, "6-note polyphony distributes voices across multiple DSP56362 chips");
     CHECK(snapChord.cpuIllegal == 0, "Zero illegal MC68331 instructions across entire run");
     CHECK(snapChord.dspUnknown == 0, "Zero unknown DSP56362 instructions across entire run");
+
+    // 6. Verify hardware Shift + Synth (BTN 35) -> Init FM Sound!
+    board.triggerInitSound(true);
+    auto snapFm = board.captureSnapshot();
+    CHECK(snapFm.isLedOn(hw::LED_OSC1_SYNC) && snapFm.isLedOn(hw::LED_OSC2_PARTIAL) &&
+          snapFm.ledGroup6Index(hw::GRP_OSC1_WAVE) == 5 && snapFm.ledGroup6Index(hw::GRP_OSC_MOD) == 4,
+          "Hardware Shift+Synth (35) initializes FM Sound (Dual Sine + DFM + Partial)");
 }
 
 int main(int argc, char** argv) {

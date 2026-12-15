@@ -6,9 +6,9 @@
 namespace nl3ui {
 
 namespace {
-constexpr float kEncCapR    = 16.5f;
-constexpr float kEncRingR   = 23.0f;
-constexpr float kDialR      = 32.5f;
+constexpr float kEncCapR    = 16.2f;
+constexpr float kEncRingR   = 22.8f;
+constexpr float kDialR      = 31.5f;
 
 constexpr int kFirstMidiNote = 36; // C2
 constexpr int kNumKeys       = 49; // C2..C6 (4 octaves + top C)
@@ -29,6 +29,21 @@ void drawPanelCaption(juce::Graphics& g, const juce::String& text,
     g.drawText(text, rect, just, false);
 }
 
+void drawDestWindowLabels(juce::Graphics& g, float cx, float cy,
+                          const char* lTop, const char* lMid, const char* lBot,
+                          const char* rTop, const char* rMid, const char* rBot,
+                          float leftW = 36.0f, float rightW = 42.0f) {
+    const float ys[3] = { cy - 12.5f, cy, cy + 12.5f };
+    const char* lefts[3]  = { lTop, lMid, lBot };
+    const char* rights[3] = { rTop, rMid, rBot };
+    for (int i = 0; i < 3; ++i) {
+        drawPanelCaption(g, lefts[i],  { cx - 16.0f - leftW, ys[i] - 5.5f, leftW, 11.0f },
+                         8.1f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredRight);
+        drawPanelCaption(g, rights[i], { cx + 16.0f,         ys[i] - 5.5f, rightW, 11.0f },
+                         8.1f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+    }
+}
+
 } // namespace
 
 Nl3Panel::Nl3Panel(OpenNl3Processor& processor) : processor_(processor) {
@@ -40,7 +55,7 @@ Nl3Panel::Nl3Panel(OpenNl3Processor& processor) : processor_(processor) {
 
 Nl3Panel::~Nl3Panel() {
     stopTimer();
-    releaseLatchedShift();
+    releaseLatchedShift(false);
     releaseLatchedMorph();
 }
 
@@ -67,10 +82,14 @@ void Nl3Panel::releaseLatchedMorph() {
     latchedMorphBtnId_ = -1;
 }
 
-void Nl3Panel::releaseLatchedShift() {
+void Nl3Panel::releaseLatchedShift(bool deferAfterCombo) {
     if (!shiftLatched_) return;
-    processor_.setPanelButton(nl3::hw::BTN_SHIFT, false);
     shiftLatched_ = false;
+    if (deferAfterCombo) {
+        processor_.releaseShiftAfterCombo();
+        return;
+    }
+    processor_.setPanelButton(nl3::hw::BTN_SHIFT, false);
 }
 
 void Nl3Panel::buildLayout() {
@@ -78,6 +97,7 @@ void Nl3Panel::buildLayout() {
     pots_.clear();
     buttons_.clear();
     triWindows_.clear();
+    statusLeds_.clear();
     utilBtns_.clear();
     staticBgDirty_ = true;
 
@@ -110,7 +130,7 @@ void Nl3Panel::buildLayout() {
     };
 
     auto addBtn = [&](const char* label, const char* shiftSub, int btnId,
-                      uint16_t ledId, float x, float y, float w, float h = 22.0f,
+                      uint16_t ledId, float x, float y, float w, float h = 21.0f,
                       LedColor ledCol = LedColor::Red,
                       ButtonStyle style = ButtonStyle::Standard,
                       bool onDarkSlate = false,
@@ -122,135 +142,234 @@ void Nl3Panel::buildLayout() {
         });
     };
 
-    // =========================================================================
-    // UPPER TIER LEFT: PERFORMANCE BAND (x: 46..734, y: 68..268)
-    // =========================================================================
-    pots_.push_back({ "MASTER", 0, 20.5f, true,  { 102.0f, 128.0f } });
-    pots_.push_back({ "Rate",   1, 16.5f, false, { 345.0f, 126.0f } });
-    pots_.push_back({ "Rate",   2, 16.5f, false, { 520.0f, 126.0f } });
-    pots_.push_back({ "Detune", 3, 16.5f, false, { 693.0f, 126.0f } });
-
-    addBtn("OCT -", "", nl3::hw::BTN_OCT_DOWN, 0xFFFFu, 64.0f,  228.0f, 62.0f, 22.0f, LedColor::Green, ButtonStyle::Standard, true);
-    addBtn("OCT +", "", nl3::hw::BTN_OCT_UP,   0xFFFFu, 134.0f, 228.0f, 62.0f, 22.0f, LedColor::Green, ButtonStyle::Standard, true);
-
-    addBtn("VIB",    "",      nl3::hw::BTN_VIBRATO,   nl3::hw::LED_VIBRATO, 232.0f, 224.0f, 52.0f, 22.0f);
-    addBtn("RANGE",  "",      nl3::hw::BTN_ARP_RANGE, 0xFFFFu,              319.0f, 174.0f, 52.0f, 20.0f);
-    addBtn("ARP",    "RUN",   nl3::hw::BTN_ARP_RUN,   nl3::hw::LED_ARP_RUN, 319.0f, 224.0f, 52.0f, 22.0f);
-    addBtn("HOLD",   "SPLIT", nl3::hw::BTN_KB_HOLD,   nl3::hw::LED_KB_HOLD, 408.0f, 224.0f, 52.0f, 22.0f);
-    addBtn("GLIDE",  "",      nl3::hw::BTN_GLIDE,     nl3::hw::LED_GLIDE,   494.0f, 224.0f, 52.0f, 22.0f);
-    addBtn("MONO",   "LEG",   nl3::hw::BTN_MONO,      nl3::hw::LED_MONO,    580.0f, 224.0f, 52.0f, 22.0f);
-    addBtn("UNISON", "",      nl3::hw::BTN_UNISON,    nl3::hw::LED_UNISON,  667.0f, 224.0f, 52.0f, 22.0f);
+    auto addLed = [&](uint16_t ledId, float x, float y, float r = 2.8f,
+                      LedColor col = LedColor::Red, int morphBtnId = -1) {
+        statusLeds_.push_back({ ledId, x, y, r, col, morphBtnId });
+    };
 
     // =========================================================================
-    // UPPER TIER CENTER: DARK SLATE DISPLAY / PROGRAM / SLOTS (x: 746..1270)
+    // UPPER TIER LEFT: PERFORMANCE BAND (x: 42..736, y: 66..268)
     // =========================================================================
-    lcdBezelRect_ = { 834.0f, 80.0f, 250.0f, 104.0f };
-    dialCenter_   = { 1146.0f, 146.0f };
+    pots_.push_back({ "MASTER", 0, 20.5f, true,  { 106.0f, 126.0f } });
+    pots_.push_back({ "Rate",   1, 16.0f, false, { 364.0f, 122.0f } });
+    pots_.push_back({ "Rate",   2, 16.0f, false, { 534.0f, 122.0f } });
+    pots_.push_back({ "Detune", 3, 16.0f, false, { 696.0f, 122.0f } });
 
-    addBtn("STORE", "", nl3::hw::BTN_STORE,     nl3::hw::LED_STORE,     760.0f,  98.0f, 58.0f, 24.0f, LedColor::Red, ButtonStyle::StoreRed, true);
-    addBtn("PERF",  "", nl3::hw::BTN_PERF_MODE, nl3::hw::LED_PERF_MODE, 760.0f, 156.0f, 58.0f, 22.0f, LedColor::Red, ButtonStyle::Standard, true);
-    addBtn("BANK",  "", nl3::hw::BTN_BANK,      nl3::hw::LED_BANK,      760.0f, 216.0f, 58.0f, 22.0f, LedColor::Red, ButtonStyle::Standard, true);
+    // Col 1: MIDI In LED + ACTIVE DEVICE (BTN 63) + 5-LED OCTAVE SHIFT (BTN 58 / 34)
+    addLed(nl3::hw::LED_MIDI_IN,    186.0f, 120.0f, 3.1f, LedColor::Red);
 
-    addBtn("SLOT A", "", nl3::hw::BTN_SLOT_A, nl3::hw::LED_SLOT_A,  834.0f, 216.0f, 56.0f, 24.0f, LedColor::Red, ButtonStyle::Slot, true);
-    addBtn("SLOT B", "", nl3::hw::BTN_SLOT_B, nl3::hw::LED_SLOT_B,  898.0f, 216.0f, 56.0f, 24.0f, LedColor::Red, ButtonStyle::Slot, true);
-    addBtn("SLOT C", "", nl3::hw::BTN_SLOT_C, nl3::hw::LED_SLOT_C,  962.0f, 216.0f, 56.0f, 24.0f, LedColor::Red, ButtonStyle::Slot, true);
-    addBtn("SLOT D", "", nl3::hw::BTN_SLOT_D, nl3::hw::LED_SLOT_D, 1026.0f, 216.0f, 58.0f, 24.0f, LedColor::Red, ButtonStyle::Slot, true);
+    addBtn("ACT", "", nl3::hw::BTN_ACTIVE_DEV, 0xFFFFu, 55.0f, 196.0f, 24.0f, 52.0f,
+           LedColor::Green, ButtonStyle::Standard, true);
+    addLed(nl3::hw::LED_ACT_PSTICK, 88.0f, 204.0f, 2.7f, LedColor::Green);
+    addLed(nl3::hw::LED_ACT_SPEDAL, 88.0f, 222.0f, 2.7f, LedColor::Green);
+    addLed(nl3::hw::LED_ACT_WHEEL,  88.0f, 240.0f, 2.7f, LedColor::Green);
 
-    addBtn("UP", "", nl3::hw::BTN_NAV_UP,   0xFFFFu, 1104.0f, 216.0f, 38.0f, 22.0f, LedColor::Red, ButtonStyle::Standard, true);
-    addBtn("DN", "", nl3::hw::BTN_NAV_DOWN, 0xFFFFu, 1150.0f, 216.0f, 38.0f, 22.0f, LedColor::Red, ButtonStyle::Standard, true);
+    static constexpr uint16_t kOctLeds[5] = {
+        nl3::hw::LED_OCT_M2, nl3::hw::LED_OCT_M1, nl3::hw::LED_OCT_0,
+        nl3::hw::LED_OCT_P1, nl3::hw::LED_OCT_P2
+    };
+    for (int i = 0; i < 5; ++i) {
+        addLed(kOctLeds[i], 148.0f + float(i) * 17.0f, 199.0f, 2.6f, LedColor::Green);
+    }
+    addBtn("OCT-", "", nl3::hw::BTN_OCT_DOWN, 0xFFFFu, 141.0f, 227.0f, 39.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, true);
+    addBtn("OCT+", "", nl3::hw::BTN_OCT_UP,   0xFFFFu, 184.0f, 227.0f, 39.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, true);
 
-    addBtn("SYNTH", "INIT", nl3::hw::BTN_SYNTH_MENU, 0xFFFFu, 1204.0f,  84.0f, 54.0f, 22.0f, LedColor::Red, ButtonStyle::Standard, true);
-    addBtn("SOUND", "FM",   nl3::hw::BTN_SOUND_MENU, 0xFFFFu, 1204.0f, 128.0f, 54.0f, 22.0f, LedColor::Red, ButtonStyle::Standard, true);
-    addBtn("MIDI",  "",     nl3::hw::BTN_MIDI_MENU,  0xFFFFu, 1204.0f, 172.0f, 54.0f, 22.0f, LedColor::Red, ButtonStyle::Standard, true);
-    addBtn("SYS",   "",     nl3::hw::BTN_SYS_MENU,   0xFFFFu, 1204.0f, 216.0f, 54.0f, 22.0f, LedColor::Red, ButtonStyle::Standard, true);
+    // Col 2: VIBRATO (BTN 60 -> Wheel 0x279 / A.Touch 0x281, Shift=Edit)
+    addLed(nl3::hw::LED_VIB_WHEEL, 254.0f, 166.0f, 2.8f, LedColor::Red);
+    addLed(nl3::hw::LED_VIB_AT,    254.0f, 190.0f, 2.8f, LedColor::Red);
+    addBtn("VIB", "Edit", nl3::hw::BTN_VIBRATO, 0xFFFFu, 252.0f, 218.0f, 52.0f, 21.0f);
+
+    // Col 3: ARPEGGIO (BTN 75 -> Run 0x27B, Clock 0x278 via Shift+Rate, Shift=Edit)
+    addLed(nl3::hw::LED_ARP_CLOCK, 342.0f, 166.0f, 2.8f, LedColor::Red);
+    addLed(nl3::hw::LED_ARP_RUN,   342.0f, 190.0f, 2.8f, LedColor::Red);
+    addBtn("RUN", "Edit", nl3::hw::BTN_ARP_RUN, 0xFFFFu, 338.0f, 218.0f, 52.0f, 21.0f);
+
+    // Col 4: KEYBOARD (Chord Mem BTN 52 / LED 0x282 + KB Hold BTN 38 / LED 0x289)
+    addBtn("CHORD", "Stack", nl3::hw::BTN_CHORD_MEM, nl3::hw::LED_CHORD_MEM, 424.0f, 134.0f, 52.0f, 21.0f);
+    addBtn("HOLD",  "Panic", nl3::hw::BTN_KB_HOLD,   nl3::hw::LED_KB_HOLD,   424.0f, 218.0f, 52.0f, 21.0f);
+
+    // Col 5: GLIDE (BTN 53 -> On 0x292 / Auto 0x28A)
+    addLed(nl3::hw::LED_GLIDE_ON,   512.0f, 166.0f, 2.8f, LedColor::Red);
+    addLed(nl3::hw::LED_GLIDE_AUTO, 512.0f, 190.0f, 2.8f, LedColor::Red);
+    addBtn("GLIDE", "", nl3::hw::BTN_GLIDE, 0xFFFFu, 508.0f, 218.0f, 52.0f, 21.0f);
+
+    // Col 6: VOICE MODE (Mono BTN 61 / 0x293 + Lo 0x29D / Hi 0x283 + Legato BTN 54 / 0x27D)
+    addBtn("MONO", "", nl3::hw::BTN_MONO, nl3::hw::LED_MONO, 590.0f, 134.0f, 52.0f, 21.0f);
+    addLed(nl3::hw::LED_MONO_LO, 602.0f, 176.0f, 2.6f, LedColor::Red);
+    addLed(nl3::hw::LED_MONO_HI, 630.0f, 176.0f, 2.6f, LedColor::Red);
+    addBtn("LEGATO", "", nl3::hw::BTN_LEGATO, nl3::hw::LED_LEGATO, 590.0f, 218.0f, 52.0f, 21.0f);
+
+    // Col 7: UNISON (BTN 62 / LED 0x29B)
+    addBtn("UNISON", "", nl3::hw::BTN_UNISON, nl3::hw::LED_UNISON, 670.0f, 218.0f, 52.0f, 21.0f);
 
     // =========================================================================
-    // LOWER TIER FAR LEFT: MORPH ASSIGN + ICONIC RED SHIFT POCKET (x: 42..166)
+    // UPPER TIER CENTER: DARK SLATE DISPLAY / PROGRAM / SLOTS / 4-WAY NAV (x: 746..1276)
     // =========================================================================
-    // Click-to-latch Morph Assign and Shift buttons let DAW users perform 2-hand hardware combos with one mouse
-    addBtn("VEL",   "Clear", nl3::hw::BTN_MORPH_VEL,   0xFFFFu, 80.0f, 326.0f, 70.0f, 22.0f, LedColor::Green, ButtonStyle::Standard, true, true, true);
-    addBtn("KBD",   "Clear", nl3::hw::BTN_MORPH_KB,    0xFFFFu, 80.0f, 382.0f, 70.0f, 22.0f, LedColor::Green, ButtonStyle::Standard, true, true, true);
-    addBtn("A.T.",  "Clear", nl3::hw::BTN_MORPH_AT,    0xFFFFu, 80.0f, 438.0f, 70.0f, 22.0f, LedColor::Green, ButtonStyle::Standard, true, true, true);
-    addBtn("WHL",   "Clear", nl3::hw::BTN_MORPH_WHEEL, 0xFFFFu, 80.0f, 494.0f, 70.0f, 22.0f, LedColor::Green, ButtonStyle::Standard, true, true, true);
-    addBtn("CLEAR", "",      nl3::hw::BTN_MORPH_CLEAR, 0xFFFFu, 64.0f, 546.0f, 80.0f, 22.0f, LedColor::Red,   ButtonStyle::Standard, true);
+    lcdBezelRect_ = { 828.0f, 78.0f, 246.0f, 102.0f };
+    dialCenter_   = { 1142.0f, 215.0f };
+
+    addBtn("STORE", "",    nl3::hw::BTN_STORE,     nl3::hw::LED_STORE,     758.0f,  96.0f, 58.0f, 23.0f, LedColor::Red, ButtonStyle::StoreRed, true);
+    addBtn("PERF",  "New", nl3::hw::BTN_PERF_MODE, nl3::hw::LED_PERF_MODE, 758.0f, 152.0f, 58.0f, 21.0f, LedColor::Red, ButtonStyle::Standard, true);
+    addBtn("SPLIT", "Set", nl3::hw::BTN_KB_SPLIT,  nl3::hw::LED_KB_SPLIT,  758.0f, 216.0f, 58.0f, 21.0f, LedColor::Red, ButtonStyle::Standard, true);
+
+    addBtn("SLOT A", "", nl3::hw::BTN_SLOT_A, nl3::hw::LED_SLOT_A,  828.0f, 216.0f, 56.0f, 23.0f, LedColor::Red, ButtonStyle::Slot, true);
+    addBtn("SLOT B", "", nl3::hw::BTN_SLOT_B, nl3::hw::LED_SLOT_B,  891.0f, 216.0f, 56.0f, 23.0f, LedColor::Red, ButtonStyle::Slot, true);
+    addBtn("SLOT C", "", nl3::hw::BTN_SLOT_C, nl3::hw::LED_SLOT_C,  954.0f, 216.0f, 56.0f, 23.0f, LedColor::Red, ButtonStyle::Slot, true);
+    addBtn("SLOT D", "", nl3::hw::BTN_SLOT_D, nl3::hw::LED_SLOT_D, 1017.0f, 216.0f, 57.0f, 23.0f, LedColor::Red, ButtonStyle::Slot, true);
+
+    // Authentic 4-way Hardware Navigator diamond directly above the Rotary Dial
+    addBtn("^", "", nl3::hw::BTN_NAV_UP,    0xFFFFu, 1124.0f,  90.0f, 36.0f, 17.0f, LedColor::Red, ButtonStyle::Standard, true);
+    addBtn("<", "", nl3::hw::BTN_NAV_LEFT,  0xFFFFu, 1089.0f, 110.0f, 33.0f, 19.0f, LedColor::Red, ButtonStyle::Standard, true);
+    addBtn(">", "", nl3::hw::BTN_NAV_RIGHT, 0xFFFFu, 1162.0f, 110.0f, 33.0f, 19.0f, LedColor::Red, ButtonStyle::Standard, true);
+    addBtn("v", "", nl3::hw::BTN_NAV_DOWN,  0xFFFFu, 1124.0f, 132.0f, 36.0f, 17.0f, LedColor::Red, ButtonStyle::Standard, true);
+
+    // 4 System / Sound / MIDI / Clock menu buttons with real hardware LEDs on their left
+    addBtn("CLOCK", "",        nl3::hw::BTN_CLOCK_MENU, 0xFFFFu, 1214.0f,  84.0f, 52.0f, 21.0f, LedColor::Red, ButtonStyle::Standard, true);
+    addBtn("MIDI",  "Dump",    nl3::hw::BTN_MIDI_MENU,  0xFFFFu, 1214.0f, 128.0f, 52.0f, 21.0f, LedColor::Red, ButtonStyle::Standard, true);
+    addBtn("SYNTH", "FM Init", nl3::hw::BTN_SYNTH_MENU, 0xFFFFu, 1214.0f, 172.0f, 52.0f, 21.0f, LedColor::Red, ButtonStyle::Standard, true);
+    addBtn("SOUND", "Init",    nl3::hw::BTN_SOUND_MENU, 0xFFFFu, 1214.0f, 216.0f, 52.0f, 21.0f, LedColor::Red, ButtonStyle::Standard, true);
+    addLed(nl3::hw::LED_CLOCK_MENU, 1205.0f,  94.5f, 2.7f, LedColor::Red);
+    addLed(nl3::hw::LED_MIDI_MENU,  1205.0f, 138.5f, 2.7f, LedColor::Red);
+    addLed(nl3::hw::LED_SYNTH_MENU, 1205.0f, 182.5f, 2.7f, LedColor::Red);
+    addLed(nl3::hw::LED_SOUND_MENU, 1205.0f, 226.5f, 2.7f, LedColor::Red);
+
+    // =========================================================================
+    // LOWER TIER FAR LEFT: MORPH ASSIGN + MONITOR/COPY + RED SHIFT POCKET (x: 42..166)
+    // =========================================================================
+    addBtn("VEL",     "Clear", nl3::hw::BTN_MORPH_VEL,   0xFFFFu, 78.0f, 324.0f, 74.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, true, true, true);
+    addBtn("KBD",     "Clear", nl3::hw::BTN_MORPH_KB,    0xFFFFu, 78.0f, 378.0f, 74.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, true, true, true);
+    addBtn("A.T.",    "Clear", nl3::hw::BTN_MORPH_AT,    0xFFFFu, 78.0f, 432.0f, 74.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, true, true, true);
+    addBtn("WHL",     "Clear", nl3::hw::BTN_MORPH_WHEEL, 0xFFFFu, 78.0f, 486.0f, 74.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, true, true, true);
+    addBtn("MON/CPY", "Paste", nl3::hw::BTN_MONITOR,     0xFFFFu, 60.0f, 540.0f, 88.0f, 21.0f, LedColor::Red,   ButtonStyle::Standard, true);
+
+    addLed(nl3::hw::LED_MORPH_VEL,   60.0f, 334.5f, 3.2f, LedColor::Green, nl3::hw::BTN_MORPH_VEL);
+    addLed(nl3::hw::LED_MORPH_KB,    60.0f, 388.5f, 3.2f, LedColor::Green, nl3::hw::BTN_MORPH_KB);
+    addLed(nl3::hw::LED_MORPH_AT,    60.0f, 442.5f, 3.2f, LedColor::Green, nl3::hw::BTN_MORPH_AT);
+    addLed(nl3::hw::LED_MORPH_WHEEL, 60.0f, 496.5f, 3.2f, LedColor::Green, nl3::hw::BTN_MORPH_WHEEL);
 
     addBtn("SHIFT", "", nl3::hw::BTN_SHIFT, 0xFFFFu, 84.0f, 630.0f, 40.0f, 68.0f, LedColor::Amber, ButtonStyle::ShiftGrey, false, true, false);
 
     // =========================================================================
     // LOWER TIER COL 1: LFO 1 / LFO 2 / MOD ENV (x: 178..614)
     // =========================================================================
-    addEnc("Rate",   nl3::hw::ENC_LFO1_RATE, 0x000, RingColorMode::AllRed,    234.0f, 362.0f);
-    addEnc("Amount", nl3::hw::ENC_LFO1_AMT,  0x0C0, RingColorMode::ZeroGreen, 556.0f, 362.0f);
-    triWindows_.push_back({ 0x024, { 338.0f, 344.0f }, false });
-    addBtn("WAVE", "", nl3::hw::BTN_LFO1_WAVE, 0xFFFFu, 312.0f, 392.0f, 52.0f, 21.0f);
-    addBtn("DEST", "", nl3::hw::BTN_LFO1_DEST, 0xFFFFu, 418.0f, 392.0f, 52.0f, 21.0f);
+    // LFO 1
+    addEnc("Rate",   nl3::hw::ENC_LFO1_RATE, 0x000, RingColorMode::AllRed,    234.0f, 354.0f);
+    addEnc("Amount", nl3::hw::ENC_LFO1_AMT,  0x0C0, RingColorMode::ZeroGreen, 560.0f, 354.0f);
+    triWindows_.push_back({ nl3::hw::GRP_LFO1_WAVE, { 326.0f, 342.0f } });
+    triWindows_.push_back({ nl3::hw::GRP_LFO1_DEST, { 446.0f, 346.0f } });
+    addBtn("WAVE", "", nl3::hw::BTN_LFO1_WAVE, 0xFFFFu, 300.0f, 374.0f, 52.0f, 20.0f);
+    addBtn("DEST", "", nl3::hw::BTN_LFO1_DEST, 0xFFFFu, 420.0f, 374.0f, 52.0f, 20.0f);
+    addLed(nl3::hw::LED_LFO1_CLK,  214.0f, 412.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_LFO1_ENV,  302.0f, 412.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_LFO1_KBS,  342.0f, 412.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_LFO1_D1,   436.0f, 316.0f, 2.6f, LedColor::Green);
+    addLed(nl3::hw::LED_LFO1_D2,   456.0f, 316.0f, 2.6f, LedColor::Green);
+    addLed(nl3::hw::LED_LFO1_MONO, 428.0f, 412.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_LFO1_INV,  540.0f, 412.0f, 2.5f, LedColor::Red);
 
-    addEnc("Rate",   nl3::hw::ENC_LFO2_RATE, 0x030, RingColorMode::AllRed,    234.0f, 511.0f);
-    addEnc("Amount", nl3::hw::ENC_LFO2_AMT,  0x0F0, RingColorMode::ZeroGreen, 556.0f, 511.0f);
-    triWindows_.push_back({ 0x054, { 338.0f, 493.0f }, false });
-    addBtn("WAVE", "", nl3::hw::BTN_LFO2_WAVE, 0xFFFFu, 312.0f, 541.0f, 52.0f, 21.0f);
-    addBtn("DEST", "", nl3::hw::BTN_LFO2_DEST, 0xFFFFu, 418.0f, 541.0f, 52.0f, 21.0f);
+    // LFO 2
+    addEnc("Rate",   nl3::hw::ENC_LFO2_RATE, 0x030, RingColorMode::AllRed,    234.0f, 503.0f);
+    addEnc("Amount", nl3::hw::ENC_LFO2_AMT,  0x0F0, RingColorMode::ZeroGreen, 560.0f, 503.0f);
+    triWindows_.push_back({ nl3::hw::GRP_LFO2_WAVE, { 326.0f, 491.0f } });
+    triWindows_.push_back({ nl3::hw::GRP_LFO2_DEST, { 446.0f, 495.0f } });
+    addBtn("WAVE", "", nl3::hw::BTN_LFO2_WAVE, 0xFFFFu, 300.0f, 523.0f, 52.0f, 20.0f);
+    addBtn("DEST", "", nl3::hw::BTN_LFO2_DEST, 0xFFFFu, 420.0f, 523.0f, 52.0f, 20.0f);
+    addLed(nl3::hw::LED_LFO2_CLK,  214.0f, 561.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_LFO2_ENV,  302.0f, 561.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_LFO2_KBS,  342.0f, 561.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_LFO2_D1,   436.0f, 465.0f, 2.6f, LedColor::Green);
+    addLed(nl3::hw::LED_LFO2_D2,   456.0f, 465.0f, 2.6f, LedColor::Green);
+    addLed(nl3::hw::LED_LFO2_MONO, 428.0f, 561.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_LFO2_INV,  540.0f, 561.0f, 2.5f, LedColor::Red);
 
-    addEnc("Attack", nl3::hw::ENC_MOD_ENV_ATK, 0x060, RingColorMode::AllRed,    234.0f, 660.0f);
-    addEnc("Decay",  nl3::hw::ENC_MOD_ENV_DCY, 0x090, RingColorMode::AllRed,    344.0f, 660.0f);
-    addEnc("Amount", nl3::hw::ENC_MOD_ENV_AMT, 0x120, RingColorMode::ZeroGreen, 556.0f, 660.0f);
-    addBtn("DEST", "", nl3::hw::BTN_MOD_ENV_DEST, 0xFFFFu, 418.0f, 690.0f, 56.0f, 21.0f);
+    // MOD ENV
+    addEnc("Attack", nl3::hw::ENC_MOD_ENV_ATK, 0x060, RingColorMode::AllRed,    234.0f, 652.0f);
+    addEnc("Decay",  nl3::hw::ENC_MOD_ENV_DCY, 0x090, RingColorMode::AllRed,    336.0f, 652.0f);
+    addEnc("Amount", nl3::hw::ENC_MOD_ENV_AMT, 0x120, RingColorMode::ZeroGreen, 560.0f, 652.0f);
+    triWindows_.push_back({ nl3::hw::GRP_MOD_ENV_DEST, { 446.0f, 644.0f } });
+    addBtn("DEST", "", nl3::hw::BTN_MOD_ENV_DEST, 0xFFFFu, 420.0f, 672.0f, 52.0f, 20.0f);
+    addLed(nl3::hw::LED_MOD_EXP, 222.0f, 710.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_MOD_REL, 318.0f, 710.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_MOD_D1,  436.0f, 614.0f, 2.6f, LedColor::Green);
+    addLed(nl3::hw::LED_MOD_D2,  456.0f, 614.0f, 2.6f, LedColor::Green);
+    addLed(nl3::hw::LED_MOD_REP, 424.0f, 710.0f, 2.5f, LedColor::Red);
+    addLed(nl3::hw::LED_MOD_INV, 540.0f, 710.0f, 2.5f, LedColor::Red);
 
     // =========================================================================
     // LOWER TIER COL 2: OSC 1 & OSC 2 + 3-DIGIT PITCH 7-SEG + OSC MOD / MIX (x: 626..968)
     // =========================================================================
-    // Real Nord Lead 3 places the 3-digit 7-segment display inside OSC 2 above Coarse & Fine
-    sevenSegRect_ = { 754.0f, 321.0f, 92.0f, 44.0f };
+    sevenSegRect_ = { 776.0f, 319.0f, 94.0f, 42.0f };
 
-    triWindows_.push_back({ 0x114, { 682.0f, 344.0f }, true });
-    addBtn("WAVE", "KBT",  nl3::hw::BTN_OSC1_WAVE, nl3::hw::LED_OSC1_KBT, 654.0f, 390.0f, 56.0f, 20.0f);
-    addBtn("SYNC", "DUAL", nl3::hw::BTN_OSC_SYNC,  nl3::hw::LED_OSC_SYNC, 654.0f, 438.0f, 56.0f, 20.0f);
-    addEnc("Shape1", nl3::hw::ENC_OSC1_SHAPE, 0x150, RingColorMode::ZeroGreen, 682.0f, 534.0f);
+    // OSC 1
+    triWindows_.push_back({ nl3::hw::GRP_OSC1_WAVE, { 676.0f, 344.0f } });
+    addBtn("WAVE", "", nl3::hw::BTN_OSC1_WAVE, 0xFFFFu, 648.0f, 384.0f, 56.0f, 20.0f);
+    addLed(nl3::hw::LED_OSC1_SYNC, 648.0f, 417.0f, 2.6f, LedColor::Red);
+    addEnc("Shape1", nl3::hw::ENC_OSC1_SHAPE, 0x150, RingColorMode::ZeroGreen, 676.0f, 522.0f);
 
-    triWindows_.push_back({ 0x144, { 910.0f, 344.0f }, true });
-    addBtn("WAVE", "KBT",  nl3::hw::BTN_OSC2_WAVE, nl3::hw::LED_OSC2_KBT, 882.0f, 390.0f, 56.0f, 20.0f);
-    addEnc("Coarse", nl3::hw::ENC_OSC_COARSE, 0x1B0, RingColorMode::CenterGreen, 800.0f, 438.0f);
-    addEnc("Fine",   nl3::hw::ENC_OSC_FINE,   0x1E0, RingColorMode::CenterGreen, 800.0f, 540.0f);
-    addEnc("Shape2", nl3::hw::ENC_OSC2_SHAPE, 0x210, RingColorMode::ZeroGreen,   910.0f, 534.0f);
+    // OSC 2 (with real Partial No. / KBT Off button BTN 18!)
+    addBtn("PART", "", nl3::hw::BTN_OSC2_PARTIAL, nl3::hw::LED_OSC2_PARTIAL, 735.0f, 336.0f, 33.0f, 22.0f, LedColor::Green);
+    addLed(nl3::hw::LED_OSC2_KBT_OFF, 751.5f, 370.0f, 2.6f, LedColor::Red);
 
-    addEnc("Modulation", nl3::hw::ENC_OSC_MOD, 0x180, RingColorMode::ZeroGreen, 682.0f, 668.0f);
-    addBtn("MODE", "", nl3::hw::BTN_OSC_MOD_TYPE, nl3::hw::LED_OSC_DUAL, 756.0f, 672.0f, 62.0f, 22.0f);
-    addEnc("Osc Mix", nl3::hw::ENC_OSC_MIX, 0x240, RingColorMode::AllRed, 910.0f, 668.0f);
+    triWindows_.push_back({ nl3::hw::GRP_OSC2_WAVE, { 918.0f, 344.0f } });
+    addBtn("WAVE", "", nl3::hw::BTN_OSC2_WAVE, 0xFFFFu, 890.0f, 384.0f, 56.0f, 20.0f);
+    addLed(nl3::hw::LED_OSC2_SYNC, 890.0f, 417.0f, 2.6f, LedColor::Red);
+    addEnc("Coarse", nl3::hw::ENC_OSC_COARSE, 0x1B0, RingColorMode::CenterGreen, 818.0f, 428.0f);
+    addEnc("Fine",   nl3::hw::ENC_OSC_FINE,   0x1E0, RingColorMode::CenterGreen, 818.0f, 530.0f);
+    addEnc("Shape2", nl3::hw::ENC_OSC2_SHAPE, 0x210, RingColorMode::ZeroGreen,   918.0f, 522.0f);
+
+    // Osc Mod (with real 2x3 triangular green LED window 0x1D0!) + Osc Mix
+    addEnc("Modulation", nl3::hw::ENC_OSC_MOD, 0x180, RingColorMode::ZeroGreen, 676.0f, 662.0f);
+    triWindows_.push_back({ nl3::hw::GRP_OSC_MOD, { 784.0f, 650.0f } });
+    addBtn("MODE", "", nl3::hw::BTN_OSC_MOD_TYPE, 0xFFFFu, 758.0f, 684.0f, 52.0f, 20.0f);
+    addEnc("Osc Mix", nl3::hw::ENC_OSC_MIX, 0x240, RingColorMode::AllRed, 908.0f, 662.0f);
+    addLed(nl3::hw::LED_OSC_NOISE3, 888.0f, 709.0f, 2.5f, LedColor::Red);
 
     // =========================================================================
     // LOWER TIER COL 3: AMP ENV + OUTPUT OVER MULTI-FILTER (x: 980..1554)
     // =========================================================================
-    addEnc("Attack",  nl3::hw::ENC_AMP_ATK, 0x010, RingColorMode::AllRed, 1044.0f, 362.0f);
-    addEnc("Decay",   nl3::hw::ENC_AMP_DCY, 0x0A0, RingColorMode::AllRed, 1150.0f, 362.0f);
-    addEnc("Sustain", nl3::hw::ENC_AMP_SUS, 0x130, RingColorMode::AllRed, 1256.0f, 362.0f);
-    addEnc("Release", nl3::hw::ENC_AMP_REL, 0x1C0, RingColorMode::AllRed, 1362.0f, 362.0f);
-    addEnc("Level",   nl3::hw::ENC_GAIN,    0x220, RingColorMode::AllRed, 1494.0f, 362.0f);
+    addEnc("Attack",  nl3::hw::ENC_AMP_ATK, 0x010, RingColorMode::AllRed, 1044.0f, 354.0f);
+    addLed(nl3::hw::LED_AMP_EXP, 1032.0f, 412.0f, 2.5f, LedColor::Red);
+    addEnc("Decay",   nl3::hw::ENC_AMP_DCY, 0x0A0, RingColorMode::AllRed, 1150.0f, 354.0f);
+    addEnc("Sustain", nl3::hw::ENC_AMP_SUS, 0x130, RingColorMode::AllRed, 1256.0f, 354.0f);
+    addEnc("Release", nl3::hw::ENC_AMP_REL, 0x1C0, RingColorMode::AllRed, 1362.0f, 354.0f);
+    addEnc("Level",   nl3::hw::ENC_GAIN,    0x220, RingColorMode::AllRed, 1494.0f, 354.0f);
 
-    // Filter Envelope row
-    addEnc("Attack",  nl3::hw::ENC_FLT_ATK,     0x040, RingColorMode::AllRed,    1044.0f, 512.0f);
-    addEnc("Decay",   nl3::hw::ENC_FLT_DCY,     0x0D0, RingColorMode::AllRed,    1142.0f, 512.0f);
-    addEnc("Sustain", nl3::hw::ENC_FLT_SUS,     0x160, RingColorMode::AllRed,    1240.0f, 512.0f);
-    addEnc("Release", nl3::hw::ENC_FLT_REL,     0x1F0, RingColorMode::AllRed,    1338.0f, 512.0f);
-    addEnc("EnvAmt",  nl3::hw::ENC_FLT_ENV_AMT, 0x250, RingColorMode::ZeroGreen, 1494.0f, 512.0f);
+    // Filter Envelope row (with real vertical VELOCITY button BTN 11 / LED 0x235!)
+    addEnc("Attack",  nl3::hw::ENC_FLT_ATK,     0x040, RingColorMode::AllRed,    1044.0f, 500.0f);
+    addLed(nl3::hw::LED_FLT_EXP, 1032.0f, 558.0f, 2.5f, LedColor::Red);
+    addEnc("Decay",   nl3::hw::ENC_FLT_DCY,     0x0D0, RingColorMode::AllRed,    1140.0f, 500.0f);
+    addEnc("Sustain", nl3::hw::ENC_FLT_SUS,     0x160, RingColorMode::AllRed,    1236.0f, 500.0f);
+    addEnc("Release", nl3::hw::ENC_FLT_REL,     0x1F0, RingColorMode::AllRed,    1332.0f, 500.0f);
+    addBtn("VEL", "", nl3::hw::BTN_FLT_VEL,     nl3::hw::LED_FLT_VEL, 1398.0f, 492.0f, 28.0f, 38.0f, LedColor::Green);
+    addEnc("EnvAmt",  nl3::hw::ENC_FLT_ENV_AMT, 0x250, RingColorMode::ZeroGreen, 1494.0f, 500.0f);
+    addLed(nl3::hw::LED_FLT_INV, 1474.0f, 558.0f, 2.5f, LedColor::Red);
 
-    // Single & Multi Filter row
-    addEnc("Frequency1", nl3::hw::ENC_FLT1_FREQ, 0x070, RingColorMode::AllRed, 1044.0f, 653.0f);
-    addBtn("TYPE", "", nl3::hw::BTN_FLT_TYPE, 0xFFFFu, 1106.0f, 658.0f, 52.0f, 22.0f);
-    addBtn("MODE", "", nl3::hw::BTN_FLT_MODE, 0xFFFFu, 1164.0f, 658.0f, 52.0f, 22.0f);
+    // Single Filter & Multi Filter row (with real 24/12/6dB LEDs + BOTH 2x3 windows + real KBT BTN 19!)
+    addEnc("Frequency1", nl3::hw::ENC_FLT1_FREQ, 0x070, RingColorMode::AllRed, 1034.0f, 650.0f);
 
-    addEnc("Resonance", nl3::hw::ENC_FLT_RES, 0x100, RingColorMode::AllRed, 1274.0f, 653.0f);
-    addBtn("KBT", "", nl3::hw::BTN_FLT_KB_TRK, nl3::hw::LED_FLT_KB_TRK, 1332.0f, 638.0f, 34.0f, 42.0f, LedColor::Green);
+    addLed(nl3::hw::LED_FLT_SLOPE_24, 1104.0f, 618.0f, 2.7f, LedColor::Red);
+    addLed(nl3::hw::LED_FLT_SLOPE_12, 1104.0f, 634.0f, 2.7f, LedColor::Red);
+    addLed(nl3::hw::LED_FLT_SLOPE_6,  1104.0f, 650.0f, 2.7f, LedColor::Red);
+    addBtn("SLOPE", "", nl3::hw::BTN_FLT_SLOPE, 0xFFFFu, 1096.0f, 676.0f, 46.0f, 20.0f);
 
-    addEnc("Freq2/Dist", nl3::hw::ENC_FLT2_FREQ, 0x190, RingColorMode::AllRed, 1422.0f, 653.0f);
-    addBtn("MULTI", "",    nl3::hw::BTN_FLT_MULTI, 0xFFFFu,               1480.0f, 624.0f, 60.0f, 21.0f);
-    addBtn("DIST",  "VEL", nl3::hw::BTN_FLT_DIST,  nl3::hw::LED_FLT_DIST, 1480.0f, 672.0f, 60.0f, 21.0f);
+    triWindows_.push_back({ nl3::hw::GRP_FLT_TYPE, { 1194.0f, 634.0f } });
+    addBtn("TYPE", "", nl3::hw::BTN_FLT_TYPE, 0xFFFFu, 1170.0f, 676.0f, 48.0f, 20.0f);
+
+    addEnc("Resonance", nl3::hw::ENC_FLT_RES, 0x100, RingColorMode::AllRed, 1290.0f, 650.0f);
+    addBtn("KBT", "", nl3::hw::BTN_FLT_KB_TRK, nl3::hw::LED_FLT_KB_TRK, 1342.0f, 628.0f, 28.0f, 42.0f, LedColor::Green);
+    addLed(nl3::hw::LED_FLT_OSC2_BYP, 1356.0f, 684.0f, 2.5f, LedColor::Red);
+
+    addEnc("Freq2/Dist", nl3::hw::ENC_FLT2_FREQ, 0x190, RingColorMode::AllRed, 1418.0f, 650.0f);
+    triWindows_.push_back({ nl3::hw::GRP_FLT_MULTI, { 1504.0f, 634.0f } });
+    addBtn("MULTI", "", nl3::hw::BTN_FLT_MULTI, 0xFFFFu, 1480.0f, 676.0f, 48.0f, 20.0f);
+    addLed(nl3::hw::LED_FLT2_ENV, 1484.0f, 709.0f, 2.5f, LedColor::Red);
 
     // =========================================================================
-    // BOTTOM KEYBOARD & LEFT-HAND PERFORMANCE CHEEK (100% authentic Nord Lead 3)
-    // Horizontal wooden Pitch Stick upper-left, slim vertical Stone Mod Wheel beside low C2
+    // BOTTOM KEYBOARD & AUTHENTIC CLAVIA LEFT-HAND PERFORMANCE CHEEK
+    // Sculpted vertical Scandinavian honey-beech Pitch Stick + Granite Stone Mod Wheel
     // =========================================================================
-    pitchStickRect_ = { 54.0f,  778.0f, 114.0f,  42.0f };
-    modWheelRect_   = { 184.0f, 800.0f,  34.0f, 112.0f };
+    pitchStickRect_ = { 54.0f,  776.0f, 104.0f, 124.0f };
+    modWheelRect_   = { 178.0f, 780.0f,  44.0f, 134.0f };
     keybedRect_     = { 250.0f, 755.0f, 1320.0f, 191.0f };
 
     // Collapsible Silicon Hardware Inspector drawer
@@ -332,6 +451,12 @@ int Nl3Panel::hitTestKeybed(juce::Point<float> pos) const {
     return -1;
 }
 
+int Nl3Panel::velocityForKeyPos(int midiNote, juce::Point<float> pos) const {
+    const float keyH = isBlackKey(midiNote) ? (keybedRect_.getHeight() * 0.61f) : keybedRect_.getHeight();
+    const float frac = std::clamp((pos.y - keybedRect_.getY()) / std::max(1.0f, keyH), 0.0f, 1.0f);
+    return juce::roundToInt(58.0f + frac * 66.0f);
+}
+
 void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
     const auto p = e.position;
     hoveredEnc_ = hoveredPot_ = hoveredBtn_ = hoveredUtil_ = -1;
@@ -357,6 +482,22 @@ void Nl3Panel::mouseExit(const juce::MouseEvent&) {
     hoveredEnc_ = hoveredPot_ = hoveredBtn_ = hoveredUtil_ = -1;
     hoveredDial_ = false;
     repaint();
+}
+
+void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
+    const auto p = e.position;
+    static constexpr float kPotDefaults[4] = { 0.90f, 0.38f, 0.16f, 0.25f };
+    for (const auto& pot : pots_) {
+        if (p.getDistanceFrom(pot.center) > pot.radius + 7.0f) continue;
+        setPotValue(pot.potId, kPotDefaults[std::clamp(pot.potId, 0, 3)]);
+        repaint();
+        return;
+    }
+    if (modWheelRect_.expanded(8.0f, 6.0f).contains(p)) {
+        processor_.setModWheel(0.0f);
+        state_.modWheel = 0.0f;
+        repaint();
+    }
 }
 
 void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
@@ -400,18 +541,18 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
         }
     }
 
-    if (pitchStickRect_.expanded(8.0f).contains(p)) {
+    if (pitchStickRect_.expanded(6.0f).contains(p)) {
         dragKind_ = DragKind::PitchStick;
-        const float norm = std::clamp(((p.x - pitchStickRect_.getCentreX()) / (pitchStickRect_.getWidth() * 0.38f)), -1.0f, 1.0f);
+        const float norm = std::clamp(((p.x - pitchStickRect_.getCentreX()) / (pitchStickRect_.getWidth() * 0.36f)), -1.0f, 1.0f);
         processor_.setPitchStick(norm);
         state_.pitchStick = norm;
         repaint();
         return;
     }
 
-    if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
+    if (modWheelRect_.expanded(8.0f, 6.0f).contains(p)) {
         dragKind_ = DragKind::ModWheel;
-        const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 10.0f) / (modWheelRect_.getHeight() - 20.0f), 0.0f, 1.0f);
+        const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 12.0f) / (modWheelRect_.getHeight() - 24.0f), 0.0f, 1.0f);
         processor_.setModWheel(norm);
         state_.modWheel = norm;
         repaint();
@@ -428,7 +569,9 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
             repaint();
             return;
         }
-        if (btn.isMorphBtn) {
+
+        // Shift + Morph button performs a momentary hardware Clear Morph Group combo!
+        if (btn.isMorphBtn && !shiftLatched_) {
             const bool wasThisLatched = (latchedMorphBtnId_ == btn.hwBtnId);
             releaseLatchedMorph();
             if (!wasThisLatched) {
@@ -437,6 +580,10 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
             }
             repaint();
             return;
+        }
+
+        if (btn.isMorphBtn && shiftLatched_) {
+            releaseLatchedMorph();
         }
 
         dragKind_ = DragKind::Button;
@@ -450,7 +597,7 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
     if (note >= 0) {
         dragKind_ = DragKind::Keybed;
         activeNote_ = note;
-        processor_.sendVirtualNote(note, true, 104);
+        processor_.sendVirtualNote(note, true, velocityForKeyPos(note, p));
         repaint();
     }
 }
@@ -496,7 +643,7 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
     }
 
     if (dragKind_ == DragKind::PitchStick) {
-        const float norm = std::clamp(((p.x - pitchStickRect_.getCentreX()) / (pitchStickRect_.getWidth() * 0.38f)), -1.0f, 1.0f);
+        const float norm = std::clamp(((p.x - pitchStickRect_.getCentreX()) / (pitchStickRect_.getWidth() * 0.36f)), -1.0f, 1.0f);
         processor_.setPitchStick(norm);
         state_.pitchStick = norm;
         repaint();
@@ -504,7 +651,7 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
     }
 
     if (dragKind_ == DragKind::ModWheel) {
-        const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 10.0f) / (modWheelRect_.getHeight() - 20.0f), 0.0f, 1.0f);
+        const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 12.0f) / (modWheelRect_.getHeight() - 24.0f), 0.0f, 1.0f);
         processor_.setModWheel(norm);
         state_.modWheel = norm;
         repaint();
@@ -516,7 +663,7 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
         if (note == activeNote_) return;
         if (activeNote_ >= 0) processor_.sendVirtualNote(activeNote_, false, 0);
         activeNote_ = note;
-        if (activeNote_ >= 0) processor_.sendVirtualNote(activeNote_, true, 104);
+        if (activeNote_ >= 0) processor_.sendVirtualNote(activeNote_, true, velocityForKeyPos(activeNote_, p));
         repaint();
     }
 }
@@ -528,8 +675,7 @@ void Nl3Panel::mouseUp(const juce::MouseEvent&) {
     }
     if (dragKind_ == DragKind::Button && dragIndex_ >= 0 && dragIndex_ < int(buttons_.size())) {
         processor_.setPanelButton(buttons_[size_t(dragIndex_)].hwBtnId, false);
-        // Auto-unlatch one-shot Shift after invoking a Shift+Button combo
-        if (shiftLatched_) releaseLatchedShift();
+        if (shiftLatched_) releaseLatchedShift(true);
     }
     if (dragKind_ == DragKind::Keybed && activeNote_ >= 0) {
         processor_.sendVirtualNote(activeNote_, false, 0);
@@ -566,7 +712,7 @@ void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelD
         repaint();
         return;
     }
-    if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
+    if (modWheelRect_.expanded(8.0f, 6.0f).contains(p)) {
         const float next = std::clamp(state_.modWheel + float(dir) * 0.05f, 0.0f, 1.0f);
         processor_.setModWheel(next);
         state_.modWheel = next;
@@ -599,13 +745,22 @@ void Nl3Panel::filesDropped(const juce::StringArray& files, int, int) {
     refreshState();
 }
 
-void Nl3Panel::ensureStaticBackground() {
-    if (!staticBgDirty_ && staticBg_.getWidth() == kLogicalW && staticBg_.getHeight() == kLogicalHBase) {
+void Nl3Panel::ensureStaticBackground(float physicalScale) {
+    // Quantize Retina/HiDPI scale to 0.25x steps (1.0x..2.5x) so static text & vectors stay razor-sharp
+    const float qScale = std::clamp(std::round(physicalScale * 4.0f) * 0.25f, 1.0f, 2.5f);
+    const int targetW = juce::roundToInt(float(kLogicalW) * qScale);
+    const int targetH = juce::roundToInt(float(kLogicalHBase) * qScale);
+
+    if (!staticBgDirty_ && staticBg_.getWidth() == targetW && staticBg_.getHeight() == targetH
+        && std::fabs(staticBgScale_ - qScale) < 0.01f) {
         return;
     }
-    staticBg_ = juce::Image(juce::Image::ARGB, kLogicalW, kLogicalHBase, true);
+
+    staticBg_ = juce::Image(juce::Image::ARGB, targetW, targetH, true);
     juce::Graphics g(staticBg_);
+    g.addTransform(juce::AffineTransform::scale(qScale));
     paintStaticFaceplate(g);
+    staticBgScale_ = qScale;
     staticBgDirty_ = false;
 }
 
@@ -624,8 +779,8 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
     // 3. Rear-edge jack silkscreen legends along the top red lip
     struct Jack { float x; const char* label; };
     static constexpr Jack kJacks[10] = {
-        { 102.0f, "HEADPHONES" }, { 228.0f, "OUT A" }, { 345.0f, "OUT B (MONO)" },
-        { 468.0f, "OUT C" }, { 570.0f, "OUT D" }, { 762.0f, "MIDI IN" },
+        { 106.0f, "HEADPHONES" }, { 230.0f, "OUT A" }, { 348.0f, "OUT B (MONO)" },
+        { 470.0f, "OUT C" }, { 574.0f, "OUT D" }, { 762.0f, "MIDI IN" },
         { 878.0f, "MIDI OUT" }, { 998.0f, "MIDI THRU" }, { 1180.0f, "CONTROL PEDAL" },
         { 1390.0f, "SUSTAIN PEDAL" }
     };
@@ -637,14 +792,14 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
     }
 
     // Corner recessed Phillips chassis screws
-    drawChassisScrew(g, 37.0f, 55.0f, 5.2f);
-    drawChassisScrew(g, float(kLogicalW) - 37.0f, 55.0f, 5.2f);
-    drawChassisScrew(g, 37.0f, 732.0f, 5.2f);
-    drawChassisScrew(g, float(kLogicalW) - 37.0f, 732.0f, 5.2f);
+    drawChassisScrew(g, 35.0f, 54.0f, 5.0f);
+    drawChassisScrew(g, float(kLogicalW) - 35.0f, 54.0f, 5.0f);
+    drawChassisScrew(g, 35.0f, 732.0f, 5.0f);
+    drawChassisScrew(g, float(kLogicalW) - 35.0f, 732.0f, 5.0f);
 
-    // 4. Upper-Left Steel Blue-Grey Performance Band (x: 46..734, y: 68..268)
+    // 4. Upper-Left Steel Blue-Grey Performance Band (x: 42..736, y: 66..268)
     {
-        const juce::Rectangle<float> perfBand(46.0f, 68.0f, 688.0f, 200.0f);
+        const juce::Rectangle<float> perfBand(42.0f, 66.0f, 694.0f, 202.0f);
         g.setColour(juce::Colour(Palette::kSlateBorder));
         g.fillRoundedRectangle(perfBand.expanded(2.0f), 9.0f);
         juce::ColourGradient grad(juce::Colour(Palette::kModuleGreyHi), perfBand.getX(), perfBand.getY(),
@@ -653,46 +808,69 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
         g.fillRoundedRectangle(perfBand, 7.5f);
 
         // Dark vertical column dividers
-        static constexpr float kDivX[6] = { 216.0f, 298.0f, 390.0f, 476.0f, 562.0f, 648.0f };
+        static constexpr float kDivX[6] = { 234.0f, 319.0f, 407.0f, 491.0f, 575.0f, 655.0f };
         g.setColour(juce::Colour(Palette::kSlateMid));
         for (float dx : kDivX) {
-            g.fillRect(dx, 70.0f, 2.5f, 196.0f);
+            g.fillRect(dx, 68.0f, 2.5f, 198.0f);
         }
 
-        // Column 1: MASTER LEVEL title + inset OCTAVE SHIFT dark slate box
-        drawPanelCaption(g, "MASTER LEVEL", { 52.0f, 73.0f, 158.0f, 16.0f }, 10.6f, Palette::kInkWhite, Face::Michroma);
-        drawPanelCaption(g, "MIDI IN", { 142.0f, 136.0f, 54.0f, 12.0f }, 8.6f, Palette::kInkWhite, Face::ArchivoCond);
+        // Column 1: MASTER LEVEL + MIDI IN + ACTIVE DEVICE + OCTAVE SHIFT
+        drawPanelCaption(g, "MASTER LEVEL", { 46.0f, 72.0f, 132.0f, 15.0f }, 10.2f, Palette::kInkWhite, Face::Michroma);
+        drawPanelCaption(g, "MIDI IN", { 160.0f, 131.0f, 52.0f, 12.0f }, 8.5f, Palette::kInkWhite, Face::ArchivoCond);
 
-        const juce::Rectangle<float> octBox(56.0f, 174.0f, 148.0f, 84.0f);
+        const juce::Rectangle<float> actBox(49.0f, 174.0f, 82.0f, 86.0f);
         g.setColour(juce::Colour(Palette::kSlateDeep));
-        g.fillRoundedRectangle(octBox, 5.5f);
+        g.fillRoundedRectangle(actBox, 5.0f);
         g.setColour(juce::Colour(Palette::kAmber).withAlpha(0.85f));
-        g.drawRoundedRectangle(octBox, 5.5f, 1.4f);
-        drawPanelCaption(g, "OCTAVE SHIFT", { 60.0f, 177.0f, 140.0f, 14.0f }, 9.2f, Palette::kAmber, Face::Michroma);
+        g.drawRoundedRectangle(actBox, 5.0f, 1.3f);
+        drawPanelCaption(g, "ACTIVE DEV", { 51.0f, 177.0f, 78.0f, 12.0f }, 7.8f, Palette::kAmber, Face::Michroma);
+        drawPanelCaption(g, "P.Stick", { 95.0f, 198.0f, 34.0f, 12.0f }, 8.0f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+        drawPanelCaption(g, "S.Pedal", { 95.0f, 216.0f, 34.0f, 12.0f }, 8.0f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+        drawPanelCaption(g, "Wheel",   { 95.0f, 234.0f, 34.0f, 12.0f }, 8.0f, Palette::kInkShiftSlate, Face::ArchivoCond, juce::Justification::centredLeft);
+
+        const juce::Rectangle<float> octBox(136.0f, 174.0f, 92.0f, 86.0f);
+        g.setColour(juce::Colour(Palette::kSlateDeep));
+        g.fillRoundedRectangle(octBox, 5.0f);
+        g.setColour(juce::Colour(Palette::kAmber).withAlpha(0.85f));
+        g.drawRoundedRectangle(octBox, 5.0f, 1.3f);
+        drawPanelCaption(g, "OCTAVE", { 138.0f, 177.0f, 88.0f, 12.0f }, 8.4f, Palette::kAmber, Face::Michroma);
+        static constexpr const char* kOctLbls[5] = { "-2", "-1", "0", "+1", "+2" };
+        for (int i = 0; i < 5; ++i) {
+            const float lx = 148.0f + float(i) * 17.0f;
+            drawPanelCaption(g, kOctLbls[i], { lx - 9.0f, 206.0f, 18.0f, 11.0f }, 7.8f, Palette::kInkMuted, Face::ArchivoCond);
+        }
 
         // Amber header bars across columns 2..7
         struct PerfCol { float x; float w; const char* title; };
         static constexpr PerfCol kCols[6] = {
-            { 222.0f, 72.0f, "VIBRATO" },
-            { 304.0f, 82.0f, "ARPEGGIO" },
-            { 396.0f, 76.0f, "KEYBOARD" },
-            { 482.0f, 76.0f, "GLIDE" },
-            { 568.0f, 76.0f, "VOICE" },
-            { 654.0f, 78.0f, "UNISON" }
+            { 240.0f, 75.0f, "VIBRATO" },
+            { 325.0f, 78.0f, "ARPEGGIO" },
+            { 413.0f, 74.0f, "KEYBOARD" },
+            { 497.0f, 74.0f, "GLIDE" },
+            { 581.0f, 70.0f, "VOICE" },
+            { 661.0f, 70.0f, "UNISON" }
         };
         for (const auto& col : kCols) {
-            drawAmberSubBar(g, { col.x, 73.0f, col.w, 17.0f }, col.title);
+            drawAmberSubBar(g, { col.x, 72.0f, col.w, 17.0f }, col.title);
         }
 
-        drawVibratoIcon(g, { 258.0f, 132.0f });
-        drawPanelCaption(g, "SPLIT", { 426.0f, 118.0f, 44.0f, 12.0f }, 8.8f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
-        drawPanelCaption(g, "FOCUS", { 426.0f, 148.0f, 44.0f, 12.0f }, 8.8f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
-        drawPanelCaption(g, "POLY / MONO", { 568.0f, 122.0f, 76.0f, 14.0f }, 8.6f, Palette::kInkWhite, Face::ArchivoCond);
+        drawVibratoIcon(g, { 278.0f, 122.0f });
+        drawPanelCaption(g, "Wheel",   { 262.0f, 160.0f, 48.0f, 12.0f }, 8.6f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+        drawPanelCaption(g, "A.Touch", { 262.0f, 184.0f, 48.0f, 12.0f }, 8.6f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+
+        drawPanelCaption(g, "Clock", { 350.0f, 160.0f, 44.0f, 12.0f }, 8.6f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+        drawPanelCaption(g, "Run",   { 350.0f, 184.0f, 44.0f, 12.0f }, 8.6f, Palette::kInkWhite,     Face::ArchivoCond, juce::Justification::centredLeft);
+
+        drawPanelCaption(g, "On",   { 520.0f, 160.0f, 44.0f, 12.0f }, 8.6f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+        drawPanelCaption(g, "Auto", { 520.0f, 184.0f, 44.0f, 12.0f }, 8.6f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+
+        drawPanelCaption(g, "Lo", { 590.0f, 182.0f, 24.0f, 11.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond);
+        drawPanelCaption(g, "Hi", { 618.0f, 182.0f, 24.0f, 11.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond);
     }
 
-    // 5. Upper-Center Dark Navy-Slate Program & Display Module (x: 746..1270, y: 68..268)
+    // 5. Upper-Center Dark Navy-Slate Program & Display Module (x: 746..1276, y: 66..268)
     {
-        const juce::Rectangle<float> progBox(746.0f, 68.0f, 524.0f, 200.0f);
+        const juce::Rectangle<float> progBox(746.0f, 66.0f, 530.0f, 202.0f);
         g.setColour(juce::Colour(Palette::kSlateBorder));
         g.fillRoundedRectangle(progBox.expanded(2.0f), 9.0f);
         juce::ColourGradient grad(juce::Colour(Palette::kSlateHi), progBox.getX(), progBox.getY(),
@@ -700,13 +878,17 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
         g.setGradientFill(grad);
         g.fillRoundedRectangle(progBox, 7.5f);
 
-        drawPanelCaption(g, "PROGRAM / DATA", { 1094.0f, 80.0f, 104.0f, 14.0f },
-                         9.2f, Palette::kAmber, Face::ArchivoSemi, juce::Justification::centred, 0.04f);
-        drawPanelCaption(g, "SLOTS", { 834.0f, 189.0f, 250.0f, 13.0f },
+        drawPanelCaption(g, "NAVIGATOR", { 1088.0f, 72.0f, 108.0f, 13.0f },
+                         8.8f, Palette::kAmber, Face::ArchivoSemi, juce::Justification::centred, 0.05f);
+        drawPanelCaption(g, "DATA", { 1124.0f, 113.0f, 36.0f, 13.0f },
+                         7.6f, Palette::kInkShiftSlate, Face::ArchivoCond);
+        drawPanelCaption(g, "PROGRAM / DATA", { 1088.0f, 159.0f, 108.0f, 12.0f },
+                         8.4f, Palette::kAmber, Face::ArchivoSemi, juce::Justification::centred, 0.04f);
+        drawPanelCaption(g, "SLOTS", { 828.0f, 187.0f, 246.0f, 13.0f },
                          8.8f, Palette::kInkShiftSlate, Face::Michroma, juce::Justification::centred, 0.08f);
     }
 
-    // 6. Upper-Right Pure Signal Red Brand Expanse (x: 1330..1560)
+    // 6. Upper-Right Pure Signal Red Brand Expanse (x: 1326..1564)
     {
         const juce::Rectangle<float> titleRect(1328.0f, 114.0f, 232.0f, 44.0f);
         g.setFont(makeFont(Face::JostSemi, 31.0f, -0.01f));
@@ -774,7 +956,6 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
         drawPanelCaption(g, "MORPH", { 46.0f, 293.0f, 116.0f, 13.0f }, 9.8f, Palette::kAmber, Face::Michroma);
         drawPanelCaption(g, "ASSIGN", { 46.0f, 306.0f, 116.0f, 13.0f }, 9.2f, Palette::kAmber, Face::Michroma);
 
-        // SHIFT legend printed cleanly onto the red lower-left pocket
         drawPanelCaption(g, "SHIFT", { 44.0f, 608.0f, 120.0f, 16.0f }, 11.2f, Palette::kInkWhite, Face::Michroma);
         drawPanelCaption(g, "LATCH / ALT", { 44.0f, 706.0f, 120.0f, 13.0f }, 8.6f, 0xFFFFD8C8u, Face::ArchivoCond);
     }
@@ -787,18 +968,17 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
     // Unified OSC 1 / OSC 2 / Osc Mod / Osc Mix module
     drawModuleFrame(g, { 626.0f, 288.0f, 342.0f, 440.0f }, "OSC 1", 78.0f);
     g.setColour(juce::Colour(Palette::kAmber));
-    g.fillRect(737.0f, 288.0f, 2.4f, 314.0f);
-    // OSC 2 amber tab starting at the internal divider
+    g.fillRect(726.0f, 288.0f, 2.4f, 314.0f);
     {
         juce::Path tab;
-        tab.startNewSubPath(738.0f, 304.5f);
-        tab.lineTo(738.0f, 288.0f);
-        tab.lineTo(822.0f, 288.0f);
-        tab.lineTo(816.5f, 304.5f);
+        tab.startNewSubPath(727.0f, 304.5f);
+        tab.lineTo(727.0f, 288.0f);
+        tab.lineTo(811.0f, 288.0f);
+        tab.lineTo(805.5f, 304.5f);
         tab.closeSubPath();
         g.setColour(juce::Colour(Palette::kAmber));
         g.fillPath(tab);
-        drawPanelCaption(g, "OSC 2", { 744.0f, 288.5f, 70.0f, 16.0f }, 10.6f,
+        drawPanelCaption(g, "OSC 2", { 733.0f, 288.5f, 70.0f, 16.0f }, 10.6f,
                          Palette::kInkShiftGrey, Face::Michroma, juce::Justification::centredLeft);
     }
     drawAmberSubBar(g, { 632.0f, 602.0f, 212.0f, 16.0f }, "Osc Mod");
@@ -811,37 +991,59 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
     drawModuleFrame(g, { 980.0f,  437.0f, 574.0f, 291.0f }, "FILTER",  92.0f);
 
     // 11. Static Vector Silkscreen Icons & Legends inside Modules
-    drawLfoWaveIcons(g, { 338.0f, 344.0f });
-    drawLfoWaveIcons(g, { 338.0f, 493.0f });
-    drawOscWaveIcons(g, { 682.0f, 344.0f });
-    drawOscWaveIcons(g, { 910.0f, 344.0f });
+    drawLfoWaveIcons(g, { 326.0f, 342.0f });
+    drawLfoWaveIcons(g, { 326.0f, 491.0f });
+    drawOscWaveIcons(g, { 676.0f, 344.0f });
+    drawOscWaveIcons(g, { 918.0f, 344.0f });
+    drawMultiFilterIcons(g, { 1504.0f, 634.0f });
 
-    // LFO 1 / LFO 2 / MOD ENV destination legends
-    auto drawDestPairs = [&](float cx, float cy, const char* l0, const char* l1, const char* l2,
-                             const char* r0, const char* r1, const char* r2) {
-        const float ys[3] = { cy - 13.0f, cy, cy + 13.0f };
-        const char* lefts[3]  = { l0, l1, l2 };
-        const char* rights[3] = { r0, r1, r2 };
-        for (int i = 0; i < 3; ++i) {
-            drawPanelCaption(g, lefts[i],  { cx - 44.0f, ys[i] - 6.0f, 40.0f, 12.0f }, 8.5f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredRight);
-            drawPanelCaption(g, rights[i], { cx + 4.0f,  ys[i] - 6.0f, 44.0f, 12.0f }, 8.5f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
-        }
-    };
-    drawDestPairs(444.0f, 344.0f, "SHAPE", "FILTER", "OSC", "OSCMOD", "OSCMIX", "AMP");
-    drawDestPairs(444.0f, 493.0f, "SHAPE", "FILTER", "OSC", "OSCMOD", "RES", "PAN");
-    drawDestPairs(446.0f, 646.0f, "SHAPE", "FILTER", "OSC", "OSCMOD", "OSCMIX", "LFO1");
+    // Destination legends flanking all 3 Dest 2x3 windows + 1/2 indicators + Shift legends
+    drawDestWindowLabels(g, 446.0f, 346.0f, "SHAPE", "FILTER", "OSC", "OSCMOD", "OSCMIX", "AMP");
+    drawDestWindowLabels(g, 446.0f, 495.0f, "SHAPE", "FILTER", "OSC", "OSCMOD", "RES",    "PAN");
+    drawDestWindowLabels(g, 446.0f, 644.0f, "SHAPE", "FILTER", "OSC", "OSCMOD", "OSCMIX", "LFO1");
 
-    // OSC 1 & 2 authentic Clavia pills and icons
-    drawDarkPill(g, { 662.0f, 474.0f, 40.0f, 14.0f }, "FM");
-    drawDarkPill(g, { 659.0f, 580.0f, 46.0f, 13.0f }, "FM Amt");
-    drawDarkPill(g, { 887.0f, 580.0f, 46.0f, 13.0f }, "FM Amt");
-    drawPanelCaption(g, "Pitch", { 754.0f, 306.0f, 92.0f, 14.0f }, 9.6f, Palette::kInkWhite, Face::ArchivoSemi);
-    drawDarkPill(g, { 754.0f, 369.0f, 44.0f, 14.0f }, "Carrier");
-    drawDarkPill(g, { 802.0f, 369.0f, 44.0f, 14.0f }, "Modulat");
-    drawNoiseFilterIcons(g, { 800.0f, 540.0f }, kEncRingR + 4.0f);
+    static constexpr float kDestRowY[3] = { 304.0f, 453.0f, 602.0f };
+    for (float dy : kDestRowY) {
+        drawPanelCaption(g, "1", { 430.0f, dy, 12.0f, 10.0f }, 8.0f, Palette::kInkWhite, Face::ArchivoSemi);
+        drawPanelCaption(g, "2", { 450.0f, dy, 12.0f, 10.0f }, 8.0f, Palette::kInkWhite, Face::ArchivoSemi);
+    }
 
-    // Authentic radial calibration scale numbers around all calibrated encoders
-    constexpr float kScaleR = kEncRingR + 13.0f;
+    // LFO 1 / LFO 2 / MOD ENV Shift silkscreen labels beside their real hardware LEDs
+    drawPanelCaption(g, "Clock",  { 221.0f, 406.0f, 36.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "Env",    { 309.0f, 406.0f, 24.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "KBS",    { 349.0f, 406.0f, 28.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "Mono",   { 435.0f, 406.0f, 36.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "Invert", { 547.0f, 406.0f, 38.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+
+    drawPanelCaption(g, "Clock",  { 221.0f, 555.0f, 36.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "Env",    { 309.0f, 555.0f, 24.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "KBS",    { 349.0f, 555.0f, 28.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "Mono",   { 435.0f, 555.0f, 36.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "Invert", { 547.0f, 555.0f, 38.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+
+    drawExpCurveIcon(g, { 237.0f, 710.0f });
+    drawPanelCaption(g, "Release", { 325.0f, 704.0f, 44.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "Repeat",  { 431.0f, 704.0f, 42.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "Invert",  { 547.0f, 704.0f, 38.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+
+    // OSC 1 & 2 authentic Clavia pills, labels, and Noise Filter icons
+    drawPanelCaption(g, "Sync", { 655.0f, 411.0f, 26.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawDarkPill(g, { 684.0f, 410.0f, 26.0f, 13.0f }, "FM");
+    drawDarkPill(g, { 653.0f, 567.0f, 46.0f, 13.0f }, "FM Amt");
+
+    drawPanelCaption(g, "Sync", { 897.0f, 411.0f, 26.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawDarkPill(g, { 926.0f, 410.0f, 26.0f, 13.0f }, "FM");
+    drawDarkPill(g, { 895.0f, 567.0f, 46.0f, 13.0f }, "FM Amt");
+
+    drawPanelCaption(g, "KBT Off", { 730.0f, 376.0f, 41.0f, 11.0f }, 7.6f, Palette::kInkShiftGrey, Face::ArchivoCond);
+    drawPanelCaption(g, "Pitch",   { 776.0f, 305.0f, 94.0f, 13.0f }, 9.4f, Palette::kInkWhite,     Face::ArchivoSemi);
+    drawDarkPill(g, { 773.0f, 365.0f, 45.0f, 14.0f }, "Carrier");
+    drawDarkPill(g, { 822.0f, 365.0f, 54.0f, 14.0f }, "Modulator");
+    drawNoiseFilterIcons(g, { 818.0f, 530.0f }, kEncRingR + 3.5f);
+    drawPanelCaption(g, "NoiseSel", { 792.0f, 570.0f, 52.0f, 11.0f }, 8.0f, Palette::kInkShiftGrey, Face::ArchivoCond);
+
+    // Authentic radial calibration scale numbers around calibrated encoders
+    constexpr float kScaleR = kEncRingR + 12.5f;
     const std::initializer_list<std::pair<float, const char*>> kLfoRateScale = {
         { -128.0f, "34s" }, { -92.0f, "6s" }, { -56.0f, "2s" }, { -18.0f, "2Hz" },
         { 18.0f, "8Hz" }, { 56.0f, "30Hz" }, { 92.0f, "100" }, { 128.0f, "540" }
@@ -858,71 +1060,79 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
         { 18.0f, "800" }, { 54.0f, "2k" }, { 90.0f, "6k" }, { 126.0f, "20k" }
     };
 
-    drawEncoderScale(g, { 234.0f, 362.0f }, kScaleR, kLfoRateScale);
-    drawEncoderScale(g, { 556.0f, 362.0f }, kScaleR, kZeroToTenScale);
-    drawEncoderScale(g, { 234.0f, 511.0f }, kScaleR, kLfoRateScale);
-    drawEncoderScale(g, { 556.0f, 511.0f }, kScaleR, kZeroToTenScale);
-    drawEncoderScale(g, { 234.0f, 660.0f }, kScaleR, kEnvTimeScale);
-    drawEncoderScale(g, { 344.0f, 660.0f }, kScaleR, kEnvTimeScale);
-    drawEncoderScale(g, { 556.0f, 660.0f }, kScaleR, kZeroToTenScale);
-    drawEncoderScale(g, { 682.0f, 668.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 234.0f, 354.0f }, kScaleR, kLfoRateScale);
+    drawEncoderScale(g, { 560.0f, 354.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 234.0f, 503.0f }, kScaleR, kLfoRateScale);
+    drawEncoderScale(g, { 560.0f, 503.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 234.0f, 652.0f }, kScaleR, kEnvTimeScale);
+    drawEncoderScale(g, { 336.0f, 652.0f }, kScaleR, kEnvTimeScale);
+    drawEncoderScale(g, { 560.0f, 652.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 676.0f, 662.0f }, kScaleR, kZeroToTenScale);
 
-    drawEncoderScale(g, { 1044.0f, 362.0f }, kScaleR, kEnvTimeScale);
-    drawEncoderScale(g, { 1150.0f, 362.0f }, kScaleR, kEnvTimeScale);
-    drawEncoderScale(g, { 1256.0f, 362.0f }, kScaleR, kZeroToTenScale);
-    drawEncoderScale(g, { 1362.0f, 362.0f }, kScaleR, kEnvTimeScale);
-    drawEncoderScale(g, { 1494.0f, 362.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 1044.0f, 354.0f }, kScaleR, kEnvTimeScale);
+    drawEncoderScale(g, { 1150.0f, 354.0f }, kScaleR, kEnvTimeScale);
+    drawEncoderScale(g, { 1256.0f, 354.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 1362.0f, 354.0f }, kScaleR, kEnvTimeScale);
+    drawEncoderScale(g, { 1494.0f, 354.0f }, kScaleR, kZeroToTenScale);
 
-    drawEncoderScale(g, { 1044.0f, 512.0f }, kScaleR, kEnvTimeScale);
-    drawEncoderScale(g, { 1142.0f, 512.0f }, kScaleR, kEnvTimeScale);
-    drawEncoderScale(g, { 1240.0f, 512.0f }, kScaleR, kZeroToTenScale);
-    drawEncoderScale(g, { 1338.0f, 512.0f }, kScaleR, kEnvTimeScale);
-    drawEncoderScale(g, { 1494.0f, 512.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 1044.0f, 500.0f }, kScaleR, kEnvTimeScale);
+    drawEncoderScale(g, { 1140.0f, 500.0f }, kScaleR, kEnvTimeScale);
+    drawEncoderScale(g, { 1236.0f, 500.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 1332.0f, 500.0f }, kScaleR, kEnvTimeScale);
+    drawEncoderScale(g, { 1494.0f, 500.0f }, kScaleR, kZeroToTenScale);
 
-    drawEncoderScale(g, { 1044.0f, 653.0f }, kScaleR, kFreqScale);
-    drawEncoderScale(g, { 1274.0f, 653.0f }, kScaleR, kZeroToTenScale);
-    drawEncoderScale(g, { 1422.0f, 653.0f }, kScaleR, kFreqScale);
+    drawEncoderScale(g, { 1034.0f, 650.0f }, kScaleR, kFreqScale);
+    drawEncoderScale(g, { 1290.0f, 650.0f }, kScaleR, kZeroToTenScale);
+    drawEncoderScale(g, { 1418.0f, 650.0f }, kScaleR, kFreqScale);
 
-    // Osc Mod mode legend + Osc Mix left/right captions
-    drawPanelCaption(g, "FILT  DIST  DM", { 734.0f, 628.0f, 104.0f, 13.0f }, 8.6f, Palette::kInkWhite, Face::ArchivoCond);
-    drawPanelCaption(g, "FM   DFM   RM",  { 734.0f, 642.0f, 104.0f, 13.0f }, 8.6f, Palette::kInkWhite, Face::ArchivoCond);
-    drawPanelCaption(g, "Osc1", { 856.0f, 695.0f, 30.0f, 12.0f }, 8.4f, Palette::kInkWhite, Face::ArchivoCond);
-    drawPanelCaption(g, "Osc2", { 932.0f, 695.0f, 30.0f, 12.0f }, 8.4f, Palette::kInkWhite, Face::ArchivoCond);
+    // Osc Mod 2x3 legends + Osc Mix captions & Noise3 Shift label
+    drawDestWindowLabels(g, 784.0f, 650.0f, "FILT", "DIST", "DM", "FM", "DFM", "RM", 28.0f, 28.0f);
+    drawPanelCaption(g, "Osc1",   { 856.0f, 684.0f, 28.0f, 11.0f }, 8.0f, Palette::kInkWhite, Face::ArchivoCond);
+    drawPanelCaption(g, "Osc2",   { 932.0f, 684.0f, 28.0f, 11.0f }, 8.0f, Palette::kInkWhite, Face::ArchivoCond);
+    drawPanelCaption(g, "Noise3", { 895.0f, 703.0f, 44.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
 
-    // AMP ENV & FILTER ADSR silhouettes + Filter icons & Single/Multi sub-bars
+    // AMP ENV & FILTER ADSR silhouettes, Exp icons, Invert icon, and Single/Multi Filter bars
     drawAdsrIcon(g, { 1202.0f, 300.0f }, false);
+    drawExpCurveIcon(g, { 1047.0f, 412.0f });
     drawAdsrIcon(g, { 1202.0f, 449.0f }, false);
-    drawFilterCutoffIcon(g, { 998.0f, 610.0f });
-    drawFilterResIcon(g, { 1232.0f, 610.0f });
+    drawExpCurveIcon(g, { 1047.0f, 558.0f });
+    drawPanelCaption(g, "Velocity", { 1384.0f, 533.0f, 56.0f, 12.0f }, 8.3f, Palette::kInkWhite, Face::ArchivoCond);
+    drawAdsrIcon(g, { 1498.0f, 558.0f }, true);
 
-    drawAmberSubBar(g, { 1102.0f, 586.0f, 118.0f, 16.0f }, "Single Filter");
-    drawPanelCaption(g, "LP / HP / BP", { 1102.0f, 614.0f, 60.0f, 12.0f }, 8.2f, Palette::kInkWhite, Face::ArchivoCond);
-    drawPanelCaption(g, "BR / CLS / DST", { 1102.0f, 627.0f, 60.0f, 12.0f }, 8.0f, Palette::kInkWhite, Face::ArchivoCond);
-    drawPanelCaption(g, "24 / 12 / 6dB", { 1166.0f, 620.0f, 56.0f, 13.0f }, 8.2f, Palette::kInkWhite, Face::ArchivoCond);
+    drawFilterCutoffIcon(g, { 996.0f, 608.0f });
+    drawFilterResIcon(g,    { 1254.0f, 608.0f });
 
-    drawAmberSubBar(g, { 1376.0f, 586.0f, 170.0f, 16.0f }, "Multi Filter");
-    drawPanelCaption(g, "VELOCITY", { 1384.0f, 514.0f, 60.0f, 12.0f }, 8.5f, Palette::kInkWhite, Face::ArchivoCond);
+    drawAmberSubBar(g, { 1094.0f, 580.0f, 146.0f, 16.0f }, "Single Filter");
+    drawPanelCaption(g, "24dB", { 1112.0f, 612.0f, 32.0f, 12.0f }, 8.1f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "12dB", { 1112.0f, 628.0f, 32.0f, 12.0f }, 8.1f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawPanelCaption(g, "6dB",  { 1112.0f, 644.0f, 32.0f, 12.0f }, 8.1f, Palette::kInkWhite, Face::ArchivoCond, juce::Justification::centredLeft);
+    drawDestWindowLabels(g, 1194.0f, 634.0f, "BP", "HP", "LP", "BR", "CLS", "DST", 22.0f, 26.0f);
+
+    drawPanelCaption(g, "Osc2Byp", { 1331.0f, 693.0f, 50.0f, 11.0f }, 7.8f, Palette::kInkShiftGrey, Face::ArchivoCond);
+
+    drawAmberSubBar(g, { 1384.0f, 580.0f, 164.0f, 16.0f }, "Multi Filter");
+    drawPanelCaption(g, "Filt.Env", { 1491.0f, 703.0f, 48.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
 
     // Subtle silkscreen tagline right-aligned on dark bottom lip
     drawPanelCaption(g, "ADVANCED SUBTRACTIVE SYNTHESIZER", { 1190.0f, 728.5f, 364.0f, 13.0f },
                      8.6f, Palette::kInkWhite, Face::Michroma, juce::Justification::centredRight, 0.14f);
 
-    // 12. Authentic Nord Lead 3 Left-Hand Cheek Overlay: Dark Slate Lexan + Iconic Diagonal Red Corner Slash!
+    // 12. Authentic Nord Lead 3 Left-Hand Cheek Overlay: Dark Slate Lexan + Iconic Diagonal Red Corner Slash
     {
         juce::Path cheekLexan;
-        constexpr float x0 = 38.0f;
-        constexpr float x1 = 240.0f;
+        constexpr float x0 = 36.0f;
+        constexpr float x1 = 242.0f;
         constexpr float y0 = 746.0f;
-        constexpr float yDiagLeft = 876.0f;
-        constexpr float yDiagRight = 934.0f;
-        constexpr float r = 8.0f;
+        constexpr float yDiagLeft = 892.0f;
+        constexpr float yDiagRight = 938.0f;
+        constexpr float r = 7.0f;
 
         cheekLexan.startNewSubPath(x0 + r, y0);
         cheekLexan.lineTo(x1 - r, y0);
         cheekLexan.quadraticTo(x1, y0, x1, y0 + r);
         cheekLexan.lineTo(x1, yDiagRight - r);
-        cheekLexan.quadraticTo(x1, yDiagRight, x1 - r, yDiagRight - 2.0f);
-        cheekLexan.lineTo(x0 + r, yDiagLeft + 2.0f);
+        cheekLexan.quadraticTo(x1, yDiagRight, x1 - r, yDiagRight - 1.5f);
+        cheekLexan.lineTo(x0 + r, yDiagLeft + 1.5f);
         cheekLexan.quadraticTo(x0, yDiagLeft, x0, yDiagLeft - r);
         cheekLexan.lineTo(x0, y0 + r);
         cheekLexan.quadraticTo(x0, y0, x0 + r, y0);
@@ -935,35 +1145,12 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
         g.setGradientFill(cheekGrad);
         g.fillPath(cheekLexan);
 
-        // Sweeping steel-grey accent band behind the wooden Pitch Stick (signature NL3 keyboard graphic!)
-        g.saveState();
-        g.reduceClipRegion(cheekLexan);
-        juce::Path greyAccent;
-        greyAccent.startNewSubPath(x0, y0);
-        greyAccent.lineTo(x1, y0);
-        greyAccent.lineTo(x1, 838.0f);
-        greyAccent.quadraticTo(174.0f, 832.0f, 146.0f, 824.0f);
-        greyAccent.lineTo(x0, 824.0f);
-        greyAccent.closeSubPath();
-        juce::ColourGradient accGrad(juce::Colour(Palette::kModuleGreyHi).withAlpha(0.75f), x0, y0,
-                                     juce::Colour(Palette::kModuleGreyLo).withAlpha(0.65f), x0, 838.0f, false);
-        g.setGradientFill(accGrad);
-        g.fillPath(greyAccent);
-        g.restoreState();
+        g.setColour(juce::Colours::white.withAlpha(0.08f));
+        g.strokePath(cheekLexan, juce::PathStrokeType(0.9f));
 
         // Crisp Pitch Stick & Mod Wheel silkscreen labels
-        drawPanelCaption(g, "Pitch Stick", { 54.0f, 759.0f, 114.0f, 15.0f }, 10.2f, Palette::kInkWhite, Face::ArchivoSemi);
-        drawPanelCaption(g, "Mod Wheel",   { 168.0f, 781.0f, 66.0f, 14.0f }, 9.2f,  Palette::kInkWhite, Face::ArchivoSemi);
-
-        // Subtle left-right bend arrows below the horizontal Pitch Stick slot
-        g.setColour(juce::Colour(Palette::kAmber).withAlpha(0.75f));
-        g.drawLine(76.0f, 830.0f, 146.0f, 830.0f, 1.0f);
-        juce::Path arrL, arrR;
-        arrL.addTriangle(72.0f, 830.0f, 78.0f, 826.5f, 78.0f, 833.5f);
-        arrR.addTriangle(150.0f, 830.0f, 144.0f, 826.5f, 144.0f, 833.5f);
-        g.fillPath(arrL);
-        g.fillPath(arrR);
-        g.fillRect(110.2f, 826.5f, 1.6f, 7.0f);
+        drawPanelCaption(g, "Pitch Stick", { 52.0f, 756.0f, 108.0f, 14.0f }, 9.8f, Palette::kInkWhite, Face::ArchivoSemi);
+        drawPanelCaption(g, "Mod Wheel",   { 166.0f, 756.0f, 68.0f, 14.0f }, 9.4f, Palette::kInkWhite, Face::ArchivoSemi);
     }
 }
 
@@ -1050,8 +1237,8 @@ void Nl3Panel::paintDynamicDisplaysAndBrandLeds(juce::Graphics& g) {
     g.drawRoundedRectangle(sevenSegRect_, 3.5f, 0.85f);
 
     for (int d = 0; d < 3; ++d) {
-        const juce::Rectangle<float> dr(sevenSegRect_.getX() + 10.0f + float(d) * 26.0f,
-                                        sevenSegRect_.getY() + 6.5f, 18.0f, 31.0f);
+        const juce::Rectangle<float> dr(sevenSegRect_.getX() + 11.0f + float(d) * 26.5f,
+                                        sevenSegRect_.getY() + 6.0f, 18.0f, 30.0f);
         const uint8_t segVal = state_.hw.romLoaded ? state_.hw.sevenSegRaw[size_t(d)] : 0xFFu;
         drawSevenSegDigit(g, dr, segVal);
     }
@@ -1069,30 +1256,12 @@ void Nl3Panel::paintDynamicDisplaysAndBrandLeds(juce::Graphics& g) {
                          8.6f, active ? 0xFFFFFFFFu : 0xFFE2B8B8u, Face::Mono, juce::Justification::centredLeft);
     }
 
-    // 5. Top-left MIDI In LED + Octave Shift 5 LEDs + Keyboard Split/Focus + Filter Velocity LED
-    const bool midiLit = (state_.hw.midiRxCount > 0) && state_.hw.romLoaded;
-    drawLedDot(g, 168.0f, 124.0f, 3.2f, midiLit, LedColor::Red);
-
-    static constexpr const char* kOctLbls[5] = { "-2", "-1", "0", "+1", "+2" };
-    for (int i = 0; i < 5; ++i) {
-        const float lx = 78.0f + float(i) * 26.0f;
-        drawLedDot(g, lx, 200.0f, 2.8f, i == 2, LedColor::Green);
-        drawPanelCaption(g, kOctLbls[i], { lx - 10.0f, 207.0f, 20.0f, 11.0f }, 8.0f, Palette::kInkMuted, Face::ArchivoCond);
-    }
-
+    // 5. All verified hardware status, Shift, Octave, Morph, and Filter Slope LEDs (live from $13B840)
     const bool booted = state_.hw.romLoaded;
-    drawLedDot(g, 416.0f, 124.0f, 3.0f, booted && state_.hw.isLedOn(nl3::hw::LED_KB_SPLIT), LedColor::Red);
-    drawLedDot(g, 416.0f, 154.0f, 3.0f, booted && state_.hw.isLedOn(nl3::hw::LED_KB_FOCUS), LedColor::Green);
-    drawLedDot(g, 1414.0f, 500.0f, 3.2f, booted && state_.hw.isLedOn(nl3::hw::LED_FLT_VEL), LedColor::Green);
-
-    // 6. Morph Assign active-latch green LEDs directly beside VEL / KBD / A.T. / WHL
-    static constexpr int kMorphIds[4] = {
-        nl3::hw::BTN_MORPH_VEL, nl3::hw::BTN_MORPH_KB,
-        nl3::hw::BTN_MORPH_AT,  nl3::hw::BTN_MORPH_WHEEL
-    };
-    static constexpr float kMorphY[4] = { 337.0f, 393.0f, 449.0f, 505.0f };
-    for (int i = 0; i < 4; ++i) {
-        drawLedDot(g, 62.0f, kMorphY[i], 3.3f, latchedMorphBtnId_ == kMorphIds[i], LedColor::Green);
+    for (const auto& led : statusLeds_) {
+        const bool hwLit = booted && state_.hw.isLedOn(led.ledId);
+        const bool latchLit = (led.morphBtnId >= 0) && (latchedMorphBtnId_ == led.morphBtnId);
+        drawLedDot(g, led.x, led.y, led.radius, hwLit || latchLit, led.color);
     }
 }
 
@@ -1104,7 +1273,7 @@ void Nl3Panel::paintPitchAndMod(juce::Graphics& g) {
 void Nl3Panel::paintKeybed(juce::Graphics& g) {
     // Deep obsidian keybed tray right of the left performance cheek, framed cleanly to the right wood cheek
     const juce::Rectangle<float> tray(246.0f, 744.0f, float(kLogicalW) - 272.0f, float(kLogicalHBase) - 754.0f);
-    g.setColour(juce::Colour(0xFF0C0D11u));
+    g.setColour(juce::Colour(0xFF0A0B0Eu));
     g.fillRect(tray);
 
     // Authentic Nord Lead 3 red bent-metal overhang lip above the 49-key keybed
@@ -1113,9 +1282,9 @@ void Nl3Panel::paintKeybed(juce::Graphics& g) {
     g.setGradientFill(redLip);
     g.fillRect(246.0f, 744.0f, float(kLogicalW) - 272.0f, 6.0f);
 
-    // Crimson velvet felt strip tucked beneath the red overhang
-    juce::ColourGradient felt(juce::Colour(0xFF4A060Au), 0.0f, keybedRect_.getY() - 5.0f,
-                              juce::Colour(0xFFA8151Eu), 0.0f, keybedRect_.getY(), false);
+    // Deep crimson velvet felt strip tucked beneath the red overhang
+    juce::ColourGradient felt(juce::Colour(0xFF3E0408u), 0.0f, keybedRect_.getY() - 5.0f,
+                              juce::Colour(0xFF9C121Bu), 0.0f, keybedRect_.getY(), false);
     g.setGradientFill(felt);
     g.fillRect(keybedRect_.getX(), keybedRect_.getY() - 5.0f, keybedRect_.getWidth(), 5.0f);
 
@@ -1123,7 +1292,7 @@ void Nl3Panel::paintKeybed(juce::Graphics& g) {
     const float bkW = wkW * 0.62f;
     const float bkH = keybedRect_.getHeight() * 0.61f;
 
-    // 1. Sculpted semi-weighted warm-ivory white keys
+    // 1. Sculpted semi-weighted warm-ivory white keys with refined depressed-key lighting
     int whiteIdx = 0;
     for (int i = 0; i < kNumKeys; ++i) {
         const int note = kFirstMidiNote + i;
@@ -1132,44 +1301,57 @@ void Nl3Panel::paintKeybed(juce::Graphics& g) {
         const bool held = state_.heldNotes[size_t(note)];
         const juce::Rectangle<float> r(keybedRect_.getX() + float(whiteIdx) * wkW + 0.5f,
                                        keybedRect_.getY(), wkW - 1.2f, keybedRect_.getHeight());
-        const juce::Colour topC(held ? 0xFFF2C2BEu : 0xFFFDFBF6u);
-        const juce::Colour midC(held ? 0xFFE89E96u : 0xFFF3EFE5u);
-        const juce::Colour botC(held ? 0xFFD4726Au : 0xFFDCD6C8u);
+        const juce::Colour topC(held ? 0xFFEAE2DAu : 0xFFFDFBF6u);
+        const juce::Colour midC(held ? 0xFFDFD5CBu : 0xFFF3EFE5u);
+        const juce::Colour botC(held ? 0xFFC8BCB2u : 0xFFDDD7C9u);
 
         juce::ColourGradient kg(topC, r.getX(), r.getY(), botC, r.getX(), r.getBottom(), false);
-        kg.addColour(0.86, midC);
+        kg.addColour(0.84, midC);
         g.setGradientFill(kg);
-        g.fillRoundedRectangle(r, 3.0f);
+        g.fillRoundedRectangle(r, 2.8f);
 
-        // Tactile front key bevel lip
-        g.setColour(juce::Colour(held ? 0xFFB03E36u : 0xFFBDB6A6u));
-        g.fillRect(r.getX() + 1.0f, r.getBottom() - (held ? 3.0f : 6.0f),
-                   r.getWidth() - 2.0f, held ? 2.5f : 5.0f);
+        // Subtle left-edge key bevel sheen
+        g.setColour(juce::Colours::white.withAlpha(held ? 0.14f : 0.36f));
+        g.fillRect(r.getX() + 1.0f, r.getY() + 2.0f, 1.4f, r.getHeight() - 9.0f);
+
+        // Tactile front key bevel lip + sleek glowing Nord-red LED accent on held keys
+        g.setColour(juce::Colour(held ? 0xFFA2968Cu : 0xFFBEB7A8u));
+        g.fillRect(r.getX() + 1.0f, r.getBottom() - (held ? 3.5f : 6.0f),
+                   r.getWidth() - 2.0f, held ? 3.0f : 5.0f);
 
         if (held) {
-            g.setColour(juce::Colour(Palette::kLedRedCore).withAlpha(0.82f));
-            g.fillRect(r.getX() + 2.0f, r.getY() + 1.0f, r.getWidth() - 4.0f, 3.5f);
+            juce::ColourGradient redGlow(juce::Colour(Palette::kLedRedCore).withAlpha(0.0f),
+                                         r.getCentreX(), r.getBottom() - 28.0f,
+                                         juce::Colour(Palette::kLedRedCore).withAlpha(0.26f),
+                                         r.getCentreX(), r.getBottom() - 2.0f, false);
+            g.setGradientFill(redGlow);
+            g.fillRect(r.getX() + 1.0f, r.getBottom() - 28.0f, r.getWidth() - 2.0f, 26.0f);
+
+            g.setColour(juce::Colour(Palette::kLedRedCore));
+            g.fillRoundedRectangle(r.getX() + 4.0f, r.getBottom() - 6.5f, r.getWidth() - 8.0f, 3.6f, 1.5f);
+            g.setColour(juce::Colour(Palette::kLedRedHot).withAlpha(0.85f));
+            g.fillRect(r.getX() + 7.0f, r.getBottom() - 5.4f, r.getWidth() - 14.0f, 1.4f);
         }
 
         if (note % 12 == 0) {
             const int oct = (note / 12) - 1;
             drawPanelCaption(g, "C" + juce::String(oct),
-                             { r.getX(), r.getBottom() - 22.0f, r.getWidth(), 12.0f },
-                             9.2f, held ? 0xFF6B1410u : 0xFF888276u, Face::ArchivoSemi);
+                             { r.getX(), r.getBottom() - 24.0f, r.getWidth(), 12.0f },
+                             9.2f, held ? 0xFF8C1D18u : 0xFF888276u, Face::ArchivoSemi);
         }
 
-        g.setColour(juce::Colour(0xFF28282Eu));
-        g.drawRoundedRectangle(r, 3.0f, 0.7f);
+        g.setColour(juce::Colour(0xFF222328u));
+        g.drawRoundedRectangle(r, 2.8f, 0.7f);
         ++whiteIdx;
     }
 
     // Soft overhang cast shadow onto tops of white keys
-    juce::ColourGradient topShadow(juce::Colours::black.withAlpha(0.46f), 0.0f, keybedRect_.getY(),
-                                   juce::Colours::transparentBlack, 0.0f, keybedRect_.getY() + 15.0f, false);
+    juce::ColourGradient topShadow(juce::Colours::black.withAlpha(0.50f), 0.0f, keybedRect_.getY(),
+                                   juce::Colours::transparentBlack, 0.0f, keybedRect_.getY() + 16.0f, false);
     g.setGradientFill(topShadow);
-    g.fillRect(keybedRect_.getX(), keybedRect_.getY(), keybedRect_.getWidth(), 15.0f);
+    g.fillRect(keybedRect_.getX(), keybedRect_.getY(), keybedRect_.getWidth(), 16.0f);
 
-    // 2. Glossy contoured 3D ebony black keys with angled front face & drop shadows
+    // 2. Glossy contoured 3D ebony black keys with angled front face & directional drop shadows
     whiteIdx = 0;
     for (int i = 0; i < kNumKeys; ++i) {
         const int note = kFirstMidiNote + i;
@@ -1181,25 +1363,25 @@ void Nl3Panel::paintKeybed(juce::Graphics& g) {
         const float bx = keybedRect_.getX() + float(whiteIdx) * wkW - bkW * 0.5f;
         const juce::Rectangle<float> r(bx, keybedRect_.getY(), bkW, bkH);
 
-        g.setColour(juce::Colours::black.withAlpha(held ? 0.26f : 0.44f));
-        g.fillRoundedRectangle(r.translated(2.5f, 3.5f), 2.5f);
+        g.setColour(juce::Colours::black.withAlpha(held ? 0.24f : 0.44f));
+        g.fillRoundedRectangle(r.translated(2.8f, 3.6f), 2.5f);
 
-        juce::ColourGradient bg(juce::Colour(held ? 0xFF4C191Du : 0xFF292B33u), r.getX(), r.getY(),
-                                juce::Colour(held ? 0xFF22090Cu : 0xFF101116u), r.getX(), r.getBottom(), false);
+        juce::ColourGradient bg(juce::Colour(held ? 0xFF3A181Cu : 0xFF282B33u), r.getX(), r.getY(),
+                                juce::Colour(held ? 0xFF1A090Cu : 0xFF0E0F14u), r.getX(), r.getBottom(), false);
         g.setGradientFill(bg);
         g.fillRoundedRectangle(r, 2.5f);
 
-        const auto topFace = r.reduced(3.0f, 2.0f).withTrimmedBottom(held ? 8.0f : 15.0f);
-        juce::ColourGradient ridge(juce::Colour(held ? 0xFF8C282Eu : 0xFF3E414Cu), topFace.getX(), topFace.getY(),
-                                   juce::Colour(held ? 0xFF4A1418u : 0xFF1D1F26u), topFace.getX(), topFace.getBottom(), false);
+        const auto topFace = r.reduced(3.0f, 2.0f).withTrimmedBottom(held ? 9.0f : 15.0f);
+        juce::ColourGradient ridge(juce::Colour(held ? 0xFF562026u : 0xFF3E414Cu), topFace.getX(), topFace.getY(),
+                                   juce::Colour(held ? 0xFF2D0F13u : 0xFF1B1D24u), topFace.getX(), topFace.getBottom(), false);
         g.setGradientFill(ridge);
         g.fillRoundedRectangle(topFace, 1.5f);
 
-        g.setColour(held ? juce::Colour(Palette::kLedRedCore).withAlpha(0.90f)
-                         : juce::Colours::white.withAlpha(0.18f));
-        g.fillRect(topFace.getX() + 1.0f, topFace.getBottom() - 1.5f, topFace.getWidth() - 2.0f, 1.8f);
+        g.setColour(held ? juce::Colour(Palette::kLedRedCore)
+                         : juce::Colours::white.withAlpha(0.19f));
+        g.fillRect(topFace.getX() + 1.5f, topFace.getBottom() - 2.0f, topFace.getWidth() - 3.0f, held ? 2.6f : 1.6f);
 
-        g.setColour(juce::Colours::black.withAlpha(0.82f));
+        g.setColour(juce::Colours::black.withAlpha(0.84f));
         g.drawRoundedRectangle(r, 2.5f, 0.8f);
     }
 
@@ -1314,8 +1496,9 @@ void Nl3Panel::paintInspector(juce::Graphics& g) {
 }
 
 void Nl3Panel::paint(juce::Graphics& g) {
-    ensureStaticBackground();
-    g.drawImageAt(staticBg_, 0, 0);
+    ensureStaticBackground(g.getInternalContext().getPhysicalPixelScaleFactor());
+    g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+    g.drawImage(staticBg_, juce::Rectangle<float>(0.0f, 0.0f, float(kLogicalW), float(kLogicalHBase)));
 
     paintTopBar(g);
     paintDynamicDisplaysAndBrandLeds(g);
@@ -1330,8 +1513,8 @@ void Nl3Panel::paint(juce::Graphics& g) {
                                hoveredEnc_ == int(i),
                                dragKind_ == DragKind::Encoder && dragIndex_ == int(i));
         drawPanelCaption(g, enc.label,
-                         { enc.center.x - 40.0f, enc.center.y + kEncRingR + 4.0f, 80.0f, 13.0f },
-                         9.6f, Palette::kInkWhite, Face::ArchivoSemi);
+                         { enc.center.x - 40.0f, enc.center.y + kEncRingR + 3.5f, 80.0f, 13.0f },
+                         9.5f, Palette::kInkWhite, Face::ArchivoSemi);
     }
 
     // 2. 4 Continuous Analog Pots (Master Level, Arp Rate, Glide Rate, Unison Detune)
@@ -1342,12 +1525,12 @@ void Nl3Panel::paint(juce::Graphics& g) {
                       pot.masterWedgeArc);
         if (!pot.masterWedgeArc) {
             drawPanelCaption(g, pot.label,
-                             { pot.center.x - 32.0f, pot.center.y + pot.radius + 7.0f, 64.0f, 13.0f },
-                             9.4f, Palette::kInkWhite, Face::ArchivoSemi);
+                             { pot.center.x - 32.0f, pot.center.y + pot.radius + 7.0f, 64.0f, 12.0f },
+                             9.2f, Palette::kInkWhite, Face::ArchivoSemi);
         }
     }
 
-    // 3. 2x3 Triangular Green LED Selector Windows (LFO 1/2 Wave + OSC 1/2 Wave)
+    // 3. All 10 Hardware 2x3 Triangular Green LED Selector Windows
     for (const auto& tw : triWindows_) {
         const int activeIdx = booted ? state_.hw.ledGroup6Index(tw.groupBase) : -1;
         drawTriLedWindow2x3(g, tw.center, activeIdx);

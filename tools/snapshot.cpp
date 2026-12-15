@@ -101,6 +101,10 @@ int main(int argc, char** argv) {
             std::printf("ERROR: expected 26 encoders, got %zu\n", ed->panel().encoderCount());
             return false;
         }
+        if (ed->panel().triWindowCount() != 10) {
+            std::printf("ERROR: expected 10 2x3 LED windows, got %zu\n", ed->panel().triWindowCount());
+            return false;
+        }
 
         juce::Image img(juce::Image::ARGB, w, h, true);
         {
