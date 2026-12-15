@@ -46,76 +46,157 @@ enum EncId : int {
     ENC_MOD_ENV_ATK = 31,  // Ring 0x060
 };
 
-// Verified Front-Panel Hardware Button IDs ($10c062, $11d85a, $128366)
+// Verified Front-Panel Hardware Button IDs (empirically verified via OS v1.20 MIDI CC & LCD probe)
 enum BtnId : int {
     BTN_MORPH_VEL    = 0,
     BTN_LFO2_DEST    = 1,
     BTN_MOD_ENV_DEST = 2,
-    BTN_FLT_MODE     = 3,
-    BTN_MORPH_CLEAR  = 8,
+    BTN_FLT_SLOPE    = 3,   // 6dB / 12dB / 24dB slope selector (CC 58)
+    BTN_FLT_MODE     = 3,   // Legacy alias
+    BTN_MONITOR      = 8,   // Monitor / Copy / Mute (Shift = Paste)
+    BTN_MORPH_CLEAR  = 8,   // Legacy alias
     BTN_SHIFT        = 9,
-    BTN_OSC_MOD_TYPE = 10,
-    BTN_FLT_KB_TRK   = 11,
+    BTN_OSC_MOD_TYPE = 10,  // Osc Mod 6-mode selector (CC 105)
+    BTN_FLT_VEL      = 11,  // Filter Envelope Velocity on/off (CC 45)
     BTN_MORPH_AT     = 16,
     BTN_LFO1_DEST    = 17,
-    BTN_OSC_SYNC     = 18,
-    BTN_FLT_DIST     = 19,
+    BTN_OSC2_PARTIAL = 18,  // Osc 2 Partial No. (CC 104, Shift = KBT Off Hz)
+    BTN_OSC_SYNC     = 18,  // Legacy alias
+    BTN_FLT_KB_TRK   = 19,  // Filter KBT on/off (CC 46, Shift = Osc2 Bypass)
+    BTN_FLT_DIST     = 19,  // Legacy alias
     BTN_MORPH_KB     = 24,
-    BTN_LFO2_WAVE    = 25,
-    BTN_OSC2_WAVE    = 26,
-    BTN_FLT_TYPE     = 27,
+    BTN_LFO2_WAVE    = 25,  // Shift = Env / KBS
+    BTN_OSC2_WAVE    = 26,  // Shift = Osc 2 Sync
+    BTN_FLT_TYPE     = 27,  // Single Filter 6-type selector (CC 44)
     BTN_OCT_UP       = 34,
-    BTN_SOUND_MENU   = 35, // + Shift = Init FM Sound!
-    BTN_SYNTH_MENU   = 36, // + Shift = Init Sound!
-    BTN_PERF_MODE    = 37,
-    BTN_STORE        = 38,
+    BTN_SYNTH_MENU   = 35,  // Synth Menu (Master Tune; Shift = Init FM Sound)
+    BTN_SOUND_MENU   = 36,  // Sound Menu (ARP Range; Shift = Init Sound)
+    BTN_PERF_MODE    = 37,  // Performance Mode (Shift = New Perf)
+    BTN_KB_HOLD      = 38,  // Keyboard Hold
+    BTN_NAV_UP       = 39,  // Navigator Up
     BTN_MORPH_WHEEL  = 40,
-    BTN_LFO1_WAVE    = 41,
-    BTN_OSC1_WAVE    = 42,
-    BTN_FLT_MULTI    = 43,
-    BTN_SYS_MENU     = 49,
-    BTN_BANK         = 50,
-    BTN_MIDI_MENU    = 51,
-    BTN_NAV_DOWN     = 52,
-    BTN_ARP_RUN      = 53,
-    BTN_VIBRATO      = 54,
-    BTN_OCT_DOWN     = 58,
-    BTN_NAV_UP       = 59,
-    BTN_ARP_RANGE    = 60,
-    BTN_MONO         = 61, // + Shift = Legato
-    BTN_UNISON       = 62,
-    BTN_KB_HOLD      = 63,
+    BTN_LFO1_WAVE    = 41,  // Shift = Env / KBS
+    BTN_OSC1_WAVE    = 42,  // Shift = Osc 1 Sync
+    BTN_FLT_MULTI    = 43,  // Multi Filter 6-mode selector (Shift = Filt.Env)
+    BTN_CLOCK_MENU   = 49,  // Master Clock (BPM / Int / Ext)
+    BTN_SYS_MENU     = 49,  // Legacy alias
+    BTN_KB_SPLIT     = 50,  // Keyboard Split (Shift = Set Split)
+    BTN_BANK         = 50,  // Legacy alias
+    BTN_MIDI_MENU    = 51,  // MIDI Menu (Shift = Dump Slot)
+    BTN_CHORD_MEM    = 52,  // Chord Memory (CC 112, Shift = Stack)
+    BTN_GLIDE        = 53,  // Glide Off / On / Auto (CC 65)
+    BTN_LEGATO       = 54,  // Voice Legato (CC 111)
+    BTN_NAV_RIGHT    = 55,  // Navigator Right
+    BTN_OCT_DOWN     = 58,  // Octave Down (Shift = Note Trig)
+    BTN_STORE        = 59,  // Store Program / Performance
+    BTN_VIBRATO      = 60,  // Vibrato Off / Wheel / A.Touch (CC 56, Shift = Edit)
+    BTN_MONO         = 61,  // Voice Mono (CC 15, Shift = Lo / Hi priority)
+    BTN_UNISON       = 62,  // Stereo Unison (CC 16)
+    BTN_ACTIVE_DEV   = 63,  // Active Device (P.Stick / S.Pedal; Shift = Wheel)
+    BTN_NAV_DOWN     = 73,  // Navigator Down (Shift = Category sort)
     BTN_SLOT_A       = 74,
-    BTN_GLIDE        = 75,
+    BTN_ARP_RUN      = 75,  // Arpeggio Run (CC 47, Shift = Arp Edit)
     BTN_SLOT_B       = 76,
     BTN_SLOT_C       = 77,
     BTN_SLOT_D       = 78,
+    BTN_NAV_LEFT     = 79,  // Navigator Left
 };
 
-// Verified Front-Panel Status LED IDs ($10cc28..$10ce60, $11cbb2..$11d240)
+// Verified Front-Panel Status & Selector LED IDs (OS v1.20 SRAM $13B840)
 enum LedId : uint16_t {
+    // 2x3 Triangular Green Selector Group Bases (pass to UiSnapshot::ledGroup6Index)
+    GRP_LFO1_WAVE    = 0x020,
+    GRP_LFO2_WAVE    = 0x050,
+    GRP_LFO1_DEST    = 0x080,
+    GRP_LFO2_DEST    = 0x0B0,
+    GRP_MOD_ENV_DEST = 0x0E0,
+    GRP_OSC1_WAVE    = 0x110,
+    GRP_OSC2_WAVE    = 0x140,
+    GRP_FLT_TYPE     = 0x170,
+    GRP_FLT_MULTI    = 0x1A0,
+    GRP_OSC_MOD      = 0x1D0,
+
+    // Morph Assign Green LEDs
+    LED_MORPH_VEL    = 0x026,
+    LED_MORPH_KB     = 0x056,
+    LED_MORPH_AT     = 0x086,
+    LED_MORPH_WHEEL  = 0x0B6,
+
+    // LFO 1 / LFO 2 / Mod Env Dest 1/2 & Shift LEDs
+    LED_LFO1_CLK     = 0x0E6,
+    LED_LFO1_ENV     = 0x265,
+    LED_LFO1_KBS     = 0x146,
+    LED_LFO1_MONO    = 0x1D6,
+    LED_LFO1_INV     = 0x266,
+    LED_LFO1_D1      = 0x202,
+    LED_LFO1_D2      = 0x232,
+
+    LED_LFO2_CLK     = 0x116,
+    LED_LFO2_ENV     = 0x203,
+    LED_LFO2_KBS     = 0x176,
+    LED_LFO2_MONO    = 0x206,
+    LED_LFO2_INV     = 0x027,
+    LED_LFO2_D1      = 0x201,
+    LED_LFO2_D2      = 0x231,
+
+    LED_MOD_EXP      = 0x207,
+    LED_MOD_REL      = 0x1A6,
+    LED_MOD_REP      = 0x236,
+    LED_MOD_INV      = 0x057,
+    LED_MOD_D1       = 0x200,
+    LED_MOD_D2       = 0x230,
+
+    // Oscillator & Amp / Filter Shift + Status LEDs
+    LED_OSC1_SYNC    = 0x087,
+    LED_OSC2_PARTIAL = 0x0B7,
+    LED_OSC2_KBT_OFF = 0x177,
+    LED_OSC2_SYNC    = 0x1D7,
+    LED_OSC_NOISE3   = 0x1A7,
+    LED_AMP_EXP      = 0x233,
+    LED_FLT_EXP      = 0x264,
+    LED_FLT_INV      = 0x0E7,
+    LED_FLT_VEL      = 0x235,
+    LED_FLT_KB_TRK   = 0x267,
+    LED_FLT_OSC2_BYP = 0x263,
+    LED_FLT_SLOPE_6  = 0x204,
+    LED_FLT_SLOPE_12 = 0x205,
+    LED_FLT_SLOPE_24 = 0x234,
+    LED_FLT2_ENV     = 0x117,
+
+    // Upper Performance Band & Program / Display Status LEDs
+    LED_MIDI_IN      = 0x285,
+    LED_ACT_PSTICK   = 0x29C,
+    LED_ACT_SPEDAL   = 0x28C,
+    LED_ACT_WHEEL    = 0x27C,
+    LED_OCT_M2       = 0x280,
+    LED_OCT_M1       = 0x288,
+    LED_OCT_0        = 0x290,
+    LED_OCT_P1       = 0x298,
+    LED_OCT_P2       = 0x271,
+    LED_VIB_WHEEL    = 0x279,
+    LED_VIB_AT       = 0x281,
+    LED_ARP_CLOCK    = 0x278,
+    LED_ARP_RUN      = 0x27B,
+    LED_CHORD_MEM    = 0x282,
+    LED_KB_HOLD      = 0x289,
+    LED_GLIDE_ON     = 0x292,
+    LED_GLIDE_AUTO   = 0x28A,
+    LED_MONO         = 0x293,
+    LED_MONO_LO      = 0x29D,
+    LED_MONO_HI      = 0x283,
+    LED_LEGATO       = 0x27D,
+    LED_UNISON       = 0x29B,
+    LED_STORE        = 0x270,
+    LED_PERF_MODE    = 0x275,
+    LED_KB_SPLIT     = 0x28D,
     LED_SLOT_A       = 0x299,
     LED_SLOT_B       = 0x27A,
     LED_SLOT_C       = 0x273,
     LED_SLOT_D       = 0x28B,
-    LED_PERF_MODE    = 0x275,
-    LED_STORE        = 0x28D,
-    LED_BANK         = 0x289,
-    LED_KB_HOLD      = 0x27C,
-    LED_KB_SPLIT     = 0x29C,
-    LED_KB_FOCUS     = 0x28C,
-    LED_ARP_RUN      = 0x278,
-    LED_VIBRATO      = 0x27D,
-    LED_MONO         = 0x293,
-    LED_GLIDE        = 0x27B,
-    LED_UNISON       = 0x29B,
-    LED_FLT_KB_TRK   = 0x235,
-    LED_FLT_DIST     = 0x267,
-    LED_FLT_VEL      = 0x263,
-    LED_OSC1_KBT     = 0x087,
-    LED_OSC2_KBT     = 0x1D7,
-    LED_OSC_SYNC     = 0x0B7,
-    LED_OSC_DUAL     = 0x177,
+    LED_CLOCK_MENU   = 0x295,
+    LED_MIDI_MENU    = 0x291,
+    LED_SYNTH_MENU   = 0x272,
+    LED_SOUND_MENU   = 0x29A,
 };
 
 } // namespace hw

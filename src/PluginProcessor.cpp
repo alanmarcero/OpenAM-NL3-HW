@@ -71,6 +71,8 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath)
     board_.setUnisonAmt(unisonAmt_);
     board_.setPitchStick(0.0f);
     board_.setModWheel(0.0f);
+    buttonHoldSamples_.fill(0);
+    buttonPendingRelease_.fill(false);
 
     bool ok = board_.boot(8000);
     if (ok) {
@@ -115,7 +117,8 @@ bool OpenNl3Processor::importSysexFromFile(const juce::File& file) {
 
 void OpenNl3Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
     std::lock_guard<std::mutex> lk(boardMutex_);
-    board_.setHostSampleRate(sampleRate > 0.0 ? sampleRate : 48000.0);
+    hostSampleRate_ = (sampleRate > 0.0) ? sampleRate : 48000.0;
+    board_.setHostSampleRate(hostSampleRate_);
     publishSnapshotLocked();
 }
 
@@ -148,6 +151,12 @@ void OpenNl3Processor::setPanelButton(int hwBtnId, bool pressed) {
     c.type = PendingCmd::BtnSet;
     c.id = hwBtnId;
     c.iVal = pressed ? 1 : 0;
+    enqueueCmd(c);
+}
+
+void OpenNl3Processor::releaseShiftAfterCombo() {
+    PendingCmd c;
+    c.type = PendingCmd::ShiftDeferredRelease;
     enqueueCmd(c);
 }
 
@@ -286,9 +295,31 @@ void OpenNl3Processor::flushCommandsLocked() {
             case PendingCmd::DialTurn:
                 board_.turnDial(c.iVal);
                 break;
-            case PendingCmd::BtnSet:
-                board_.setButton(c.id, c.iVal != 0);
+            case PendingCmd::BtnSet: {
+                const bool validIdx = (c.id >= 0 && c.id < 80);
+                if (!validIdx) break;
+                const auto idx = static_cast<size_t>(c.id);
+                if (c.iVal != 0) {
+                    board_.setButton(c.id, true);
+                    buttonPendingRelease_[idx] = false;
+                    buttonHoldSamples_[idx] = std::max(256, static_cast<int>(hostSampleRate_ * 0.030));
+                    break;
+                }
+                if (buttonHoldSamples_[idx] > 0) {
+                    buttonPendingRelease_[idx] = true;
+                    break;
+                }
+                board_.setButton(c.id, false);
+                buttonPendingRelease_[idx] = false;
                 break;
+            }
+            case PendingCmd::ShiftDeferredRelease: {
+                const auto shiftIdx = static_cast<size_t>(nl3::hw::BTN_SHIFT);
+                const int minShiftTail = std::max(512, static_cast<int>(hostSampleRate_ * 0.055));
+                buttonHoldSamples_[shiftIdx] = std::max(buttonHoldSamples_[shiftIdx], minShiftTail);
+                buttonPendingRelease_[shiftIdx] = true;
+                break;
+            }
             case PendingCmd::PitchStick:
                 pitchStick_ = c.fVal;
                 board_.setPitchStick(c.fVal);
@@ -322,8 +353,8 @@ void OpenNl3Processor::flushCommandsLocked() {
                 break;
             case PendingCmd::InitSound:
                 board_.triggerInitSound(c.iVal != 0);
-                setToastLocked(c.iVal ? "Initialized FM Sound (Shift + Sound)"
-                                      : "Initialized Sawtooth Patch (Shift + Synth)");
+                setToastLocked(c.iVal ? "Initialized FM Sound (Shift + Synth)"
+                                      : "Initialized Sawtooth Patch (Shift + Sound)");
                 break;
         }
     }
@@ -359,6 +390,7 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
 
     // Synthesize stereo audio via real MC68331 + 6x Motorola DSP56362 silicon
     board_.processAudio(outL, outR, numSamples);
+    advanceButtonDwellLocked(numSamples);
 
     // Collect MIDI OUT bytes from MC68331 QSM SCI TX (optional outgoing CC/SysEx)
     midiMessages.clear();
@@ -392,6 +424,18 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     }
 
     publishSnapshotLocked();
+}
+
+void OpenNl3Processor::advanceButtonDwellLocked(int numSamples) {
+    for (size_t i = 0; i < buttonHoldSamples_.size(); ++i) {
+        if (buttonHoldSamples_[i] <= 0) continue;
+        buttonHoldSamples_[i] -= numSamples;
+        if (buttonHoldSamples_[i] > 0) continue;
+        buttonHoldSamples_[i] = 0;
+        if (!buttonPendingRelease_[i]) continue;
+        board_.setButton(static_cast<int>(i), false);
+        buttonPendingRelease_[i] = false;
+    }
 }
 
 void OpenNl3Processor::setToastLocked(const juce::String& msg) {
