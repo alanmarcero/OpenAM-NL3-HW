@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace nl3ui {
 
@@ -33,6 +34,11 @@ struct FontResources {
 };
 
 juce::SharedResourcePointer<FontResources> gFonts;
+
+template <size_t... Is>
+constexpr std::array<uint32_t, sizeof...(Is)> makeIndexArray(std::index_sequence<Is...>) {
+    return { static_cast<uint32_t>(Is)... };
+}
 
 static constexpr uint8_t kFont5x7[95][7] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // ' '
@@ -1176,201 +1182,183 @@ void drawHd44780Lcd(juce::Graphics& g, juce::Rectangle<float> bezelBounds,
     g.fillRect(screen.getX(), screen.getY(), screen.getWidth(), screen.getHeight() * 0.44f);
 }
 
-void drawWoodenPitchStick(juce::Graphics& g, juce::Rectangle<float> b, float normMinus1To1, bool dragging) {
-    // Authentic Clavia Nord Lead 3 VERTICAL sculpted Scandinavian honey-beech Pitch Stick
-    // protruding from a deep recessed horizontal black slot and tilting/deflecting left/right
-    const float slotW = std::min(b.getWidth() - 4.0f, 96.0f);
-    const float slotH = 26.0f;
-    const juce::Rectangle<float> slotFrame(b.getCentreX() - slotW * 0.5f, b.getCentreY() + 14.0f, slotW, slotH);
-
-    // Outer recessed milled aluminum bezel around horizontal travel slot
-    g.setColour(juce::Colour(0xFF0A0C10u));
-    g.fillRoundedRectangle(slotFrame.expanded(2.0f), 5.0f);
-    g.setColour(juce::Colours::white.withAlpha(0.16f));
-    g.drawRoundedRectangle(slotFrame.expanded(2.0f), 5.0f, 0.9f);
-
-    juce::ColourGradient slotGrad(juce::Colour(0xFF020305u), slotFrame.getX(), slotFrame.getY(),
-                                  juce::Colour(0xFF181B22u), slotFrame.getX(), slotFrame.getBottom(), false);
+void drawWoodenPitchStick(juce::Graphics& g, juce::Rectangle<float> slot, float normMinus1To1, bool dragging) {
+    // Authentic Clavia horizontal carved Scandinavian beechwood U-saddle Pitch Stick
+    g.setColour(juce::Colour(0xFF06070Au));
+    g.fillRoundedRectangle(slot.expanded(1.2f), 2.5f);
+    juce::ColourGradient slotGrad(juce::Colour(0xFF050608u), slot.getX(), slot.getY(),
+                                  juce::Colour(0xFF161920u), slot.getX(), slot.getBottom(), false);
     g.setGradientFill(slotGrad);
-    g.fillRoundedRectangle(slotFrame, 3.5f);
+    g.fillRoundedRectangle(slot, 2.0f);
 
-    // Subtle brass center-zero tick & delicate left/right deflection chevrons below slot
-    const float tickY = slotFrame.getBottom() + 7.5f;
-    g.setColour(juce::Colour(Palette::kAmber).withAlpha(0.82f));
-    g.fillRect(b.getCentreX() - 0.9f, tickY - 3.5f, 1.8f, 7.0f);
+    g.setColour(dragging ? juce::Colour(Palette::kAmber) : juce::Colours::white.withAlpha(0.16f));
+    g.drawRoundedRectangle(slot, 2.0f, dragging ? 1.15f : 0.85f);
 
-    g.setColour(juce::Colour(Palette::kInkMuted).withAlpha(0.55f));
-    juce::Path arrL, arrR;
-    arrL.addTriangle(slotFrame.getX() + 2.0f, tickY, slotFrame.getX() + 7.5f, tickY - 3.0f, slotFrame.getX() + 7.5f, tickY + 3.0f);
-    arrR.addTriangle(slotFrame.getRight() - 2.0f, tickY, slotFrame.getRight() - 7.5f, tickY - 3.0f, slotFrame.getRight() - 7.5f, tickY + 3.0f);
-    g.fillPath(arrL);
-    g.fillPath(arrR);
+    // Subtle zero-crossing center tick below horizontal slot
+    const float midX = slot.getCentreX();
+    g.setColour(juce::Colour(Palette::kInkWhite).withAlpha(0.55f));
+    g.fillRect(midX - 0.75f, slot.getBottom() + 3.5f, 1.5f, 4.5f);
 
-    // Sculpted vertical Scandinavian beechwood paddle geometry (taller than wide, contoured hourglass waist)
-    const float clamped = std::clamp(normMinus1To1, -1.0f, 1.0f);
-    const float maxTravel = (slotW - 40.0f) * 0.44f;
-    const float baseCx = slotFrame.getCentreX() + clamped * (maxTravel * 0.55f);
-    const float topCx  = slotFrame.getCentreX() + clamped * maxTravel;
-    const float baseY  = slotFrame.getBottom() - 2.5f;
-    const float topY   = b.getY() + 6.0f;
-    const float midY   = topY + (baseY - topY) * 0.48f;
-    const float neckY  = slotFrame.getY() + 2.0f;
+    // Sculpted rectangular Scandinavian beechwood U-saddle block (W:H ~= 1.82:1)
+    const float bend = std::clamp(normMinus1To1, -1.0f, 1.0f);
+    const float woodH = slot.getHeight() - 4.5f;
+    const float woodW = std::min(slot.getWidth() * 0.61f, woodH * 1.82f);
+    const float maxVisualTravel = (slot.getWidth() - woodW) * 0.44f;
+    const float cx = midX + bend * maxVisualTravel;
+    const juce::Rectangle<float> wood(cx - woodW * 0.5f, slot.getCentreY() - woodH * 0.5f, woodW, woodH);
 
-    auto makeStickPath = [&](float dx, float dy) {
-        juce::Path p;
-        // Flared wood shoulder seated inside horizontal slot -> contoured waist -> smooth sculpted top crown
-        p.startNewSubPath(baseCx - 19.0f + dx, baseY + dy);
-        p.lineTo(baseCx - 19.0f + dx, neckY + 4.5f + dy);
-        p.quadraticTo(baseCx - 12.5f + dx, neckY + dy, baseCx - 11.4f + dx, midY + 4.0f + dy);
-        p.quadraticTo(topCx - 10.6f + dx, topY + 14.0f + dy, topCx - 13.8f + dx, topY + 4.0f + dy);
-        p.quadraticTo(topCx + dx, topY - 1.2f + dy, topCx + 13.8f + dx, topY + 4.0f + dy);
-        p.quadraticTo(topCx + 10.6f + dx, topY + 14.0f + dy, baseCx + 11.4f + dx, midY + 4.0f + dy);
-        p.quadraticTo(baseCx + 12.5f + dx, neckY + dy, baseCx + 19.0f + dx, neckY + 4.5f + dy);
-        p.lineTo(baseCx + 19.0f + dx, baseY + dy);
-        p.closeSubPath();
-        return p;
-    };
+    // Dynamic cast shadow inside dark recessed cutout
+    g.setColour(juce::Colours::black.withAlpha(0.72f));
+    g.fillRoundedRectangle(wood.translated(3.2f - bend * 2.4f, 2.4f), 2.2f);
 
-    // Grounded 3D cast shadow shifting realistically with stick deflection
-    g.setColour(juce::Colours::black.withAlpha(0.56f));
-    g.fillPath(makeStickPath(4.0f - clamped * 2.5f, 4.5f));
+    // 3D outer side flank depth (toasted beechwood right wall)
+    const float flankW = std::max(3.5f, woodW * 0.11f);
+    juce::ColourGradient flankGrad(juce::Colour(0xFF8C5320u), wood.getRight() - flankW, wood.getY(),
+                                   juce::Colour(0xFF562D0Cu), wood.getRight(), wood.getBottom(), false);
+    g.setGradientFill(flankGrad);
+    g.fillRoundedRectangle(wood, 2.2f);
 
-    const juce::Path woodPath = makeStickPath(0.0f, 0.0f);
-    const auto woodBounds = woodPath.getBounds();
+    // Concave U-shaped finger saddle top face (raised left & right cheeks, scooped honey-beech valley)
+    const juce::Rectangle<float> face(wood.getX(), wood.getY(), woodW - flankW * 0.65f, woodH);
+    const uint32_t crestHex = dragging ? 0xFFF9DDAAu : 0xFFF3D196u;
+    const uint32_t valleyHex = dragging ? 0xFFD99A4Eu : 0xFFCC8C40u;
+    juce::ColourGradient saddleGrad(juce::Colour(0xFFE4B069u), face.getX(), face.getY(),
+                                    juce::Colour(0xFFA76726u), face.getRight(), face.getY(), false);
+    saddleGrad.addColour(0.11, juce::Colour(crestHex));
+    saddleGrad.addColour(0.26, juce::Colour(0xFFB4732Fu));
+    saddleGrad.addColour(0.52, juce::Colour(valleyHex));
+    saddleGrad.addColour(0.80, juce::Colour(0xFFE6B46Cu));
+    saddleGrad.addColour(0.91, juce::Colour(crestHex));
+    g.setGradientFill(saddleGrad);
+    g.fillRoundedRectangle(face, 2.0f);
 
-    // Warm golden Scandinavian beechwood body shading (lit from top-left, warmer deep amber at base)
-    const uint32_t hiHex  = dragging ? 0xFFF5CC94u : 0xFFEBC286u;
-    const uint32_t midHex = dragging ? 0xFFDC9E5Eu : 0xFFD29454u;
-    const uint32_t loHex  = 0xFF8C5222u;
-    juce::ColourGradient woodGrad(juce::Colour(hiHex), woodBounds.getX(), woodBounds.getY(),
-                                  juce::Colour(loHex), woodBounds.getRight(), woodBounds.getBottom(), false);
-    woodGrad.addColour(0.40, juce::Colour(midHex));
-    woodGrad.addColour(0.76, juce::Colour(0xFFA86A32u));
-    g.setGradientFill(woodGrad);
-    g.fillPath(woodPath);
-
-    // Sculpted concave thumb scoop & natural vertical beechwood grain clipped to stick silhouette
     g.saveState();
-    g.reduceClipRegion(woodPath);
+    juce::Path faceClip;
+    faceClip.addRoundedRectangle(face, 2.0f);
+    g.reduceClipRegion(faceClip);
 
-    // Fine vertical natural beechwood grain streaks
-    for (int i = 0; i < 14; ++i) {
-        const float u = float(i) / 13.0f;
-        const float gxTop = topCx - 14.5f + u * 29.0f;
-        const float gxBot = baseCx - 18.5f + u * 37.0f;
-        g.setColour((i & 1) ? juce::Colour(0xFF663612u).withAlpha(0.22f)
-                            : juce::Colour(0xFFFFE8C0u).withAlpha(0.17f));
-        g.drawLine(gxTop, topY, gxBot, baseY, (i % 3 == 0) ? 1.25f : 0.9f);
-    }
+    struct WoodFiber { float u; float bend; float width; bool dark; };
+    static constexpr std::array<WoodFiber, 11> kGrainFibers = {{
+        { -0.22f,  2.2f, 0.90f, true  }, { -0.07f,  1.4f, 0.75f, false },
+        {  0.06f,  2.8f, 1.05f, true  }, {  0.17f,  1.1f, 0.70f, false },
+        {  0.31f,  3.1f, 0.95f, true  }, {  0.46f,  1.9f, 0.80f, false },
+        {  0.58f,  2.5f, 1.05f, true  }, {  0.71f,  1.3f, 0.70f, false },
+        {  0.86f,  2.9f, 0.95f, true  }, {  1.02f,  1.7f, 0.75f, false },
+        {  1.18f,  2.1f, 0.90f, true  },
+    }};
+    std::for_each(kGrainFibers.begin(), kGrainFibers.end(), [&](const WoodFiber& f) {
+        const float x0 = face.getX() + f.u * face.getWidth();
+        g.setColour(f.dark ? juce::Colour(0x286B3610u) : juce::Colour(0x1EFFECC8u));
+        juce::Path fiber;
+        fiber.startNewSubPath(x0 - 7.5f, face.getBottom() + 1.0f);
+        fiber.quadraticTo(x0 + f.bend, face.getCentreY(), x0 + 8.5f, face.getY() - 1.0f);
+        g.strokePath(fiber, juce::PathStrokeType(f.width));
+    });
 
-    // Smooth curved concave thumb cradle shading (organic wood dish, no harsh straight line)
-    const juce::Rectangle<float> headScoop(topCx - 12.0f, topY + 1.5f, 24.0f, 28.0f);
-    juce::ColourGradient scoopGrad(juce::Colour(0xFFFFEAC4u).withAlpha(0.46f), headScoop.getX(), headScoop.getY(),
-                                   juce::Colour(0xFF7B441Au).withAlpha(0.32f), headScoop.getRight(), headScoop.getBottom(), false);
-    scoopGrad.addColour(0.62, juce::Colours::transparentBlack);
-    g.setGradientFill(scoopGrad);
-    g.fillRoundedRectangle(headScoop, 8.0f);
+    juce::ColourGradient vertLight(juce::Colour(0x3CFFF6E0u), face.getX(), face.getY(),
+                                   juce::Colour(0x34461E06u), face.getX(), face.getBottom(), false);
+    vertLight.addColour(0.45, juce::Colours::transparentBlack);
+    g.setGradientFill(vertLight);
+    g.fillRect(face);
 
-    // Soft curved top lip catchlight & sculpted saddle contour highlight
-    juce::Path crownHighlight;
-    crownHighlight.startNewSubPath(topCx - 11.5f, topY + 2.8f);
-    crownHighlight.quadraticTo(topCx, topY + 0.5f, topCx + 11.5f, topY + 2.8f);
-    g.setColour(juce::Colour(0xFFFFF4DCu).withAlpha(0.55f));
-    g.strokePath(crownHighlight, juce::PathStrokeType(1.4f));
-
-    juce::Path saddleGlow;
-    saddleGlow.startNewSubPath(topCx - 9.8f, topY + 27.5f);
-    saddleGlow.quadraticTo(topCx, topY + 30.2f, topCx + 9.8f, topY + 27.5f);
-    g.setColour(juce::Colour(0xFFFFE8C2u).withAlpha(0.32f));
-    g.strokePath(saddleGlow, juce::PathStrokeType(1.6f));
-
-    // Deep bevel shadow where flared wood shoulder enters recessed slot
-    juce::ColourGradient slotDip(juce::Colours::transparentBlack, baseCx, neckY - 3.0f,
-                                 juce::Colours::black.withAlpha(0.46f), baseCx, baseY, false);
-    g.setGradientFill(slotDip);
-    g.fillRect(woodBounds.getX(), neckY - 3.0f, woodBounds.getWidth(), baseY - neckY + 5.0f);
+    juce::Path topLip;
+    topLip.startNewSubPath(face.getX() + 2.0f, face.getY() + 1.4f);
+    topLip.quadraticTo(face.getCentreX(), face.getY() + 3.2f, face.getRight() - 2.0f, face.getY() + 1.4f);
+    g.setColour(juce::Colour(0x74FFF6E2u));
+    g.strokePath(topLip, juce::PathStrokeType(1.1f));
     g.restoreState();
 
-    // Subtle crisp edge outline grounding wood against dark slate cheek
-    g.setColour(juce::Colour(0xFF4E270Cu).withAlpha(0.78f));
-    g.strokePath(woodPath, juce::PathStrokeType(1.0f));
+    g.setColour(dragging ? juce::Colour(0xCCFCE0AAu) : juce::Colour(0xB84A260Bu));
+    g.drawRoundedRectangle(wood, 2.2f, 0.95f);
 }
 
-void drawStoneModWheel(juce::Graphics& g, juce::Rectangle<float> b, float norm0To1, bool dragging) {
-    // Authentic Clavia Nord Lead 3 speckled grey granite Stone Modulation Wheel
-    g.setColour(juce::Colour(0xFF07090Cu));
-    g.fillRoundedRectangle(b.expanded(1.5f), 8.0f);
-    g.setColour(juce::Colours::white.withAlpha(0.16f));
-    g.drawRoundedRectangle(b.expanded(1.5f), 8.0f, 0.95f);
+void drawStoneModWheel(juce::Graphics& g, juce::Rectangle<float> slot, float norm0To1, bool dragging) {
+    // Authentic Clavia narrow arched pale Swedish stone Modulation Wheel with carved V-notch
+    g.setColour(juce::Colour(0xFF050608u));
+    g.fillRoundedRectangle(slot.expanded(1.2f), 2.5f);
+    g.setColour(dragging ? juce::Colour(Palette::kAmber) : juce::Colours::white.withAlpha(0.16f));
+    g.drawRoundedRectangle(slot.expanded(1.2f), 2.5f, dragging ? 1.15f : 0.85f);
 
-    const auto wheel = b.reduced(4.0f, 4.5f);
-    const float wRad = 6.5f;
+    const juce::Rectangle<float> wheel = slot.reduced(2.2f, 3.0f);
+    const float xL = wheel.getX();
+    const float xR = wheel.getRight();
+    const float yT = wheel.getY();
+    const float yB = wheel.getBottom();
+    const float yM = wheel.getCentreY();
+    const float tipR = wheel.getWidth() * 0.42f;
 
-    // Granite cylindrical wheel lighting (luminous convex crown, deep top/bottom roll-off into recess)
-    const uint32_t peakHex = dragging ? 0xFFDEDFE4u : 0xFFCED2D8u;
-    juce::ColourGradient cyl(juce::Colour(0xFF3E4249u), wheel.getX(), wheel.getY(),
-                             juce::Colour(0xFF2B2E34u), wheel.getX(), wheel.getBottom(), false);
-    cyl.addColour(0.16, juce::Colour(0xFF9EA3ACu));
-    cyl.addColour(0.36, juce::Colour(peakHex));
-    cyl.addColour(0.62, juce::Colour(0xFFA8ADB6u));
-    cyl.addColour(0.86, juce::Colour(0xFF595E67u));
-    g.setGradientFill(cyl);
-    g.fillRoundedRectangle(wheel, wRad);
+    juce::Path stonePath;
+    stonePath.startNewSubPath(xL + 2.6f, yT + tipR);
+    stonePath.quadraticTo(xL + wheel.getWidth() * 0.48f, yT - 0.5f, xR - 1.2f, yT + tipR);
+    stonePath.lineTo(xR - 0.8f, yB - tipR);
+    stonePath.quadraticTo(xL + wheel.getWidth() * 0.48f, yB + 0.5f, xL + 2.6f, yB - tipR);
+    stonePath.quadraticTo(xL - 1.2f, yM, xL + 2.6f, yT + tipR);
+    stonePath.closeSubPath();
 
-    // Horizontal cylindrical side curvature shading
-    juce::ColourGradient sideGrad(juce::Colours::black.withAlpha(0.34f), wheel.getX(), wheel.getY(),
-                                  juce::Colours::black.withAlpha(0.34f), wheel.getRight(), wheel.getY(), false);
-    sideGrad.addColour(0.30, juce::Colours::white.withAlpha(0.18f));
-    sideGrad.addColour(0.62, juce::Colours::transparentWhite);
-    g.setGradientFill(sideGrad);
-    g.fillRoundedRectangle(wheel, wRad);
+    g.setColour(juce::Colour(0xB0000000u));
+    g.fillPath(stonePath, juce::AffineTransform::translation(1.4f, 0.8f));
 
-    // Rich natural granite mineral speckles that scroll authentically with wheel rotation
     g.saveState();
-    juce::Path clipP;
-    clipP.addRoundedRectangle(wheel, wRad);
-    g.reduceClipRegion(clipP);
+    g.reduceClipRegion(stonePath);
+
+    const uint32_t crownHex = dragging ? 0xFFEAECE8u : 0xFFDFE2DDu;
+    juce::ColourGradient cylGrad(juce::Colour(0xFF7B7F7Du), xL, yT,
+                                 juce::Colour(0xFF666A68u), xL, yB, false);
+    cylGrad.addColour(0.14, juce::Colour(0xFFC5C8C3u));
+    cylGrad.addColour(0.38, juce::Colour(crownHex));
+    cylGrad.addColour(0.68, juce::Colour(0xFFC2C6C1u));
+    cylGrad.addColour(0.88, juce::Colour(0xFF999D99u));
+    g.setGradientFill(cylGrad);
+    g.fillRect(wheel.expanded(2.0f));
+
+    juce::ColourGradient rimGrad(juce::Colour(0x38FFFFFFu), xL, yM,
+                                 juce::Colour(0x58242827u), xR, yM, false);
+    rimGrad.addColour(0.36, juce::Colour(0x46FFFFFFu));
+    rimGrad.addColour(0.65, juce::Colours::transparentWhite);
+    g.setGradientFill(rimGrad);
+    g.fillRect(wheel.expanded(2.0f));
+
     const float clamped = std::clamp(norm0To1, 0.0f, 1.0f);
-    const float scrollY = (1.0f - clamped) * 72.0f;
-    for (int i = 0; i < 160; ++i) {
-        const uint32_t h = static_cast<uint32_t>(i * 747796405u + 2891336453u);
+    const float scrollY = (1.0f - clamped) * 68.0f;
+    static constexpr auto kSpeckIndices = makeIndexArray(std::make_index_sequence<96>{});
+    std::for_each(kSpeckIndices.begin(), kSpeckIndices.end(), [&](uint32_t idx) {
+        const uint32_t h = idx * 747796405u + 2891336453u;
         const float fx = float(h & 255u) / 255.0f;
         const float fy = float((h >> 8) & 255u) / 255.0f;
-        const float px = wheel.getX() + 1.2f + fx * (wheel.getWidth() - 2.4f);
-        const float py = wheel.getY() + std::fmod(fy * wheel.getHeight() + scrollY, wheel.getHeight());
+        const float sx = xL + 1.0f + fx * (wheel.getWidth() - 2.0f);
+        const float sy = yT + std::fmod(fy * wheel.getHeight() + scrollY, wheel.getHeight());
         const uint32_t kind = (h >> 16) & 3u;
-        juce::Colour speck = juce::Colour(0xFF282B31u).withAlpha(0.45f);
-        if (kind == 1u) speck = juce::Colours::white.withAlpha(0.36f);
-        if (kind == 2u) speck = juce::Colour(0xFF565B64u).withAlpha(0.40f);
+        const juce::Colour speck = (kind == 0u) ? juce::Colour(0x4C3E4240u)
+                                 : (kind == 1u) ? juce::Colour(0x58F7F9F5u)
+                                                : juce::Colour(0x406E7270u);
         g.setColour(speck);
-        const float sz = (h & 0x40000u) ? 1.9f : 1.15f;
-        g.fillEllipse(px, py, sz, sz);
-    }
+        const float sz = (h & 0x40000u) ? 1.50f : 0.95f;
+        g.fillEllipse(sx, sy, sz, sz);
+    });
 
-    // Iconic sculpted chamfered concave finger notch across the granite wheel
-    const float markerY = wheel.getBottom() - 16.0f - clamped * (wheel.getHeight() - 32.0f);
-    const juce::Rectangle<float> notch(wheel.getX() + 1.0f, markerY - 5.0f, wheel.getWidth() - 2.0f, 10.0f);
-    juce::ColourGradient notchGrad(juce::Colour(0xFF22252Bu).withAlpha(0.72f), notch.getX(), notch.getY(),
-                                   juce::Colours::white.withAlpha(0.42f), notch.getX(), notch.getBottom(), false);
-    notchGrad.addColour(0.55, juce::Colour(0xFF60656Fu).withAlpha(0.55f));
-    g.setGradientFill(notchGrad);
-    g.fillRoundedRectangle(notch, 2.5f);
+    const float topY = slot.getY() + 16.0f;
+    const float botY = slot.getBottom() - 16.0f;
+    const float ny = botY - clamped * (botY - topY);
+    const float notchX = xL + 2.4f;
+    const float notchW = wheel.getWidth() - 4.8f;
 
-    // Crisp horizontal top & bottom bevel lines defining the tactile granite ridge
-    g.setColour(juce::Colours::black.withAlpha(0.55f));
-    g.fillRect(wheel.getX() + 1.5f, markerY - 5.2f, wheel.getWidth() - 3.0f, 1.4f);
-    g.setColour(juce::Colours::white.withAlpha(0.68f));
-    g.fillRect(wheel.getX() + 1.5f, markerY + 4.0f, wheel.getWidth() - 3.0f, 1.3f);
+    g.setColour(juce::Colour(0x64626664u));
+    g.fillRoundedRectangle(notchX - 0.5f, ny - 2.3f, notchW + 1.0f, 1.1f, 0.55f);
+    g.setColour(juce::Colour(0xC4424644u));
+    g.fillRoundedRectangle(notchX, ny - 1.3f, notchW, 2.0f, 0.95f);
+    g.setColour(juce::Colour(0xE0F7F9F5u));
+    g.fillRoundedRectangle(notchX, ny + 0.8f, notchW, 1.2f, 0.6f);
+
+    juce::ColourGradient topAO(juce::Colour(0x98000000u), xL, yT, juce::Colours::transparentBlack, xL, yT + 9.0f, false);
+    g.setGradientFill(topAO);
+    g.fillRect(xL - 2.0f, yT, wheel.getWidth() + 4.0f, 10.0f);
+    juce::ColourGradient botAO(juce::Colours::transparentBlack, xL, yB - 9.0f, juce::Colour(0x98000000u), xL, yB, false);
+    g.setGradientFill(botAO);
+    g.fillRect(xL - 2.0f, yB - 10.0f, wheel.getWidth() + 4.0f, 10.0f);
     g.restoreState();
 
-    // Inner slot cast shadow at top and bottom of wheel opening
-    juce::ColourGradient topLip(juce::Colours::black.withAlpha(0.62f), wheel.getX(), wheel.getY(),
-                                juce::Colours::transparentBlack, wheel.getX(), wheel.getY() + 10.0f, false);
-    g.setGradientFill(topLip);
-    g.fillRoundedRectangle(wheel, wRad);
-
-    g.setColour(juce::Colours::black.withAlpha(0.55f));
-    g.drawRoundedRectangle(wheel, wRad, 0.9f);
+    g.setColour(juce::Colour(0x88242826u));
+    g.strokePath(stonePath, juce::PathStrokeType(0.85f));
 }
 
 void drawSegmentedMeter(juce::Graphics& g, juce::Rectangle<float> bounds, float level0To1, int numSegments) {

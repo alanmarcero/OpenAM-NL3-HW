@@ -386,10 +386,10 @@ void Nl3Panel::buildLayout() {
 
     // =========================================================================
     // BOTTOM KEYBOARD & AUTHENTIC CLAVIA LEFT-HAND PERFORMANCE CHEEK
-    // Sculpted vertical Scandinavian honey-beech Pitch Stick + Granite Stone Mod Wheel
+    // Staggered horizontal beechwood U-saddle Pitch Stick + Slim Stone Mod Wheel
     // =========================================================================
-    pitchStickRect_ = { 54.0f,  776.0f, 104.0f, 124.0f };
-    modWheelRect_   = { 178.0f, 780.0f,  44.0f, 134.0f };
+    pitchStickRect_ = {  56.0f, 774.0f,  96.0f,  36.0f };
+    modWheelRect_   = { 190.0f, 795.0f,  24.0f, 126.0f };
     keybedRect_     = { 250.0f, 755.0f, 1320.0f, 191.0f };
 
     // Collapsible Silicon Hardware Inspector drawer
@@ -541,7 +541,7 @@ void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
         repaint();
         return;
     }
-    if (modWheelRect_.expanded(8.0f, 6.0f).contains(p)) {
+    if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
         processor_.setModWheel(0.0f);
         state_.modWheel = 0.0f;
         repaint();
@@ -598,9 +598,9 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
         return;
     }
 
-    if (modWheelRect_.expanded(8.0f, 6.0f).contains(p)) {
+    if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
         dragKind_ = DragKind::ModWheel;
-        const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 12.0f) / (modWheelRect_.getHeight() - 24.0f), 0.0f, 1.0f);
+        const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 16.0f) / (modWheelRect_.getHeight() - 32.0f), 0.0f, 1.0f);
         processor_.setModWheel(norm);
         state_.modWheel = norm;
         repaint();
@@ -693,7 +693,8 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
     }
 
     if (dragKind_ == DragKind::PitchStick) {
-        const float norm = std::clamp(((p.x - pitchStickRect_.getCentreX()) / (pitchStickRect_.getWidth() * 0.36f)), -1.0f, 1.0f);
+        const float scale = fine ? 2.5f : 1.0f;
+        const float norm = std::clamp(((p.x - pitchStickRect_.getCentreX()) / (pitchStickRect_.getWidth() * 0.36f * scale)), -1.0f, 1.0f);
         processor_.setPitchStick(norm);
         state_.pitchStick = norm;
         repaint();
@@ -701,7 +702,7 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
     }
 
     if (dragKind_ == DragKind::ModWheel) {
-        const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 12.0f) / (modWheelRect_.getHeight() - 24.0f), 0.0f, 1.0f);
+        const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 16.0f) / (modWheelRect_.getHeight() - 32.0f), 0.0f, 1.0f);
         processor_.setModWheel(norm);
         state_.modWheel = norm;
         repaint();
@@ -748,7 +749,7 @@ void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelD
         repaint();
         return;
     }
-    if (modWheelRect_.expanded(8.0f, 6.0f).contains(p)) {
+    if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
         const float next = std::clamp(state_.modWheel + float(dir) * 0.05f, 0.0f, 1.0f);
         processor_.setModWheel(next);
         state_.modWheel = next;
@@ -1184,9 +1185,9 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
         g.setColour(juce::Colours::white.withAlpha(0.08f));
         g.strokePath(cheekLexan, juce::PathStrokeType(0.9f));
 
-        // Crisp Pitch Stick & Mod Wheel silkscreen labels
-        drawPanelCaption(g, "Pitch Stick", { 52.0f, 756.0f, 108.0f, 14.0f }, 9.8f, Palette::kInkWhite, Face::ArchivoSemi);
-        drawPanelCaption(g, "Mod Wheel",   { 166.0f, 756.0f, 68.0f, 14.0f }, 9.4f, Palette::kInkWhite, Face::ArchivoSemi);
+        // Crisp staggered Pitch Stick & Mod Wheel silkscreen labels
+        drawPanelCaption(g, "Pitch Stick", { 56.0f, 756.0f, 96.0f, 14.0f }, 9.8f, Palette::kInkWhite, Face::ArchivoSemi);
+        drawPanelCaption(g, "Mod Wheel",   { 168.0f, 777.0f, 68.0f, 14.0f }, 9.4f, Palette::kInkWhite, Face::ArchivoSemi);
     }
 }
 
