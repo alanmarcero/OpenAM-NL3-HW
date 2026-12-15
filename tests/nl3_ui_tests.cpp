@@ -1,0 +1,344 @@
+#include "PluginEditor.h"
+#include "PluginProcessor.h"
+
+#include <cmath>
+#include <iostream>
+#include <memory>
+
+namespace {
+
+int gFailures = 0;
+
+void check(bool cond, const char* msg, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << " (nl3_ui_tests.cpp:" << line << ")\n";
+        ++gFailures;
+        return;
+    }
+    std::cout << "[PASS] " << msg << "\n";
+}
+
+#define CHECK(cond, msg) check((cond), (msg), __LINE__)
+
+class SpyPeer : public juce::ComponentPeer {
+public:
+    SpyPeer(juce::Component& comp, int styleFlags, int& repaintCounter)
+        : ComponentPeer(comp, styleFlags), repaintCounter_(repaintCounter) {}
+
+    void* getNativeHandle() const override { return nullptr; }
+    void setVisible(bool) override {}
+    void setTitle(const juce::String&) override {}
+    void setBounds(const juce::Rectangle<int>& b, bool) override { bounds_ = b; }
+    juce::Rectangle<int> getBounds() const override { return bounds_; }
+    juce::Point<float> localToGlobal(juce::Point<float> p) override { return p; }
+    juce::Point<float> globalToLocal(juce::Point<float> p) override { return p; }
+    void setMinimised(bool) override {}
+    bool isMinimised() const override { return false; }
+    bool isShowing() const override { return true; }
+    void setFullScreen(bool) override {}
+    bool isFullScreen() const override { return false; }
+    void setIcon(const juce::Image&) override {}
+    bool contains(juce::Point<int> p, bool) const override { return bounds_.withZeroOrigin().contains(p); }
+    OptionalBorderSize getFrameSizeIfPresent() const override {
+        return OptionalBorderSize{ juce::BorderSize<int>{} };
+    }
+    juce::BorderSize<int> getFrameSize() const override { return {}; }
+    bool setAlwaysOnTop(bool) override { return false; }
+    void toFront(bool) override {}
+    void toBehind(ComponentPeer*) override {}
+    bool isFocused() const override { return true; }
+    void grabFocus() override {}
+    void repaint(const juce::Rectangle<int>&) override { ++repaintCounter_; }
+    void performAnyPendingRepaintsNow() override {}
+    void setAlpha(float) override {}
+    juce::StringArray getAvailableRenderingEngines() override { return { "Spy" }; }
+    void textInputRequired(juce::Point<int>, juce::TextInputTarget&) override {}
+
+private:
+    juce::Rectangle<int> bounds_{ 0, 0, 1600, 960 };
+    int& repaintCounter_;
+};
+
+class SpyHost : public juce::Component {
+public:
+    explicit SpyHost(int& repaintCounter) : repaintCounter_(repaintCounter) {
+        setVisible(true);
+        setBounds(0, 0, nl3ui::Nl3Panel::kLogicalW, nl3ui::Nl3Panel::kLogicalHBase);
+    }
+
+protected:
+    juce::ComponentPeer* createNewPeer(int styleFlags, void*) override {
+        return new SpyPeer(*this, styleFlags, repaintCounter_);
+    }
+
+private:
+    int& repaintCounter_;
+};
+
+juce::MouseEvent makeMouseEvent(juce::Component& comp,
+                                juce::Point<float> pos,
+                                juce::ModifierKeys mods = juce::ModifierKeys()) {
+    const auto src = juce::Desktop::getInstance().getMainMouseSource();
+    return juce::MouseEvent(src, pos, mods, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                            &comp, &comp, juce::Time::getCurrentTime(),
+                            pos, juce::Time::getCurrentTime(), 1, false);
+}
+
+void pumpAudio(OpenNl3Processor& proc, int numBlocks) {
+    juce::AudioBuffer<float> buf(2, 512);
+    for (int i = 0; i < numBlocks; ++i) {
+        buf.clear();
+        juce::MidiBuffer midi;
+        proc.processBlock(buf, midi);
+    }
+}
+
+void testHoverRepaintGating() {
+    std::cout << "\n=== Nl3Panel Hover Repaint Gating ===\n";
+    OpenNl3Processor proc;
+    proc.prepareToPlay(48000.0, 512);
+
+    int repaints = 0;
+    SpyHost host(repaints);
+    host.addToDesktop(0);
+    nl3ui::Nl3Panel panel(proc);
+    panel.setBounds(0, 0, nl3ui::Nl3Panel::kLogicalW, nl3ui::Nl3Panel::kLogicalHBase);
+    host.addAndMakeVisible(panel);
+    repaints = 0;
+
+    panel.mouseMove(makeMouseEvent(panel, { 1420.0f, 150.0f }));
+    panel.mouseMove(makeMouseEvent(panel, { 1425.0f, 152.0f }));
+    CHECK(repaints == 0, "Empty panel mouseMove triggers 0 repaints");
+
+    panel.mouseExit(makeMouseEvent(panel, { -10.0f, -10.0f }));
+    CHECK(repaints == 0, "mouseExit without active hover triggers 0 repaints");
+
+    panel.mouseMove(makeMouseEvent(panel, { 1550.0f, 20.0f }));
+    CHECK(repaints == 1, "Entering Silicon util button triggers 1 repaint");
+    panel.mouseMove(makeMouseEvent(panel, { 1555.0f, 22.0f }));
+    CHECK(repaints == 1, "Jitter inside Silicon util button triggers 0 extra repaints");
+
+    panel.mouseMove(makeMouseEvent(panel, { 1142.0f, 215.0f }));
+    CHECK(repaints == 2, "Transitioning to Master Dial triggers 1 repaint");
+    panel.mouseMove(makeMouseEvent(panel, { 1145.0f, 218.0f }));
+    CHECK(repaints == 2, "Jitter inside Master Dial triggers 0 extra repaints");
+
+    panel.mouseMove(makeMouseEvent(panel, { 234.0f, 354.0f }));
+    CHECK(repaints == 3, "Transitioning to LFO1 Rate encoder triggers 1 repaint");
+    panel.mouseMove(makeMouseEvent(panel, { 236.0f, 356.0f }));
+    CHECK(repaints == 3, "Jitter inside LFO1 Rate encoder triggers 0 extra repaints");
+    panel.mouseMove(makeMouseEvent(panel, { 560.0f, 354.0f }));
+    CHECK(repaints == 4, "Transitioning to LFO1 Amount encoder triggers 1 repaint");
+
+    panel.mouseMove(makeMouseEvent(panel, { 106.0f, 126.0f }));
+    CHECK(repaints == 5, "Transitioning to Master Level pot triggers 1 repaint");
+    panel.mouseMove(makeMouseEvent(panel, { 108.0f, 128.0f }));
+    CHECK(repaints == 5, "Jitter inside Master Level pot triggers 0 extra repaints");
+
+    panel.mouseMove(makeMouseEvent(panel, { 695.0f, 228.0f }));
+    CHECK(repaints == 6, "Transitioning to Unison button triggers 1 repaint");
+    panel.mouseMove(makeMouseEvent(panel, { 700.0f, 230.0f }));
+    CHECK(repaints == 6, "Jitter inside Unison button triggers 0 extra repaints");
+
+    panel.mouseExit(makeMouseEvent(panel, { -10.0f, -10.0f }));
+    CHECK(repaints == 7, "mouseExit from hovered button triggers 1 repaint");
+    panel.mouseExit(makeMouseEvent(panel, { -10.0f, -10.0f }));
+    CHECK(repaints == 7, "Second mouseExit triggers 0 extra repaints");
+
+    host.removeChildComponent(&panel);
+    host.removeFromDesktop();
+}
+
+void testMidDragDestructorAndSecondaryClickSafety() {
+    std::cout << "\n=== Nl3Panel Mid-Drag Destructor & Secondary-Click Safety ===\n";
+    OpenNl3Processor proc;
+    proc.prepareToPlay(48000.0, 512);
+
+    const auto leftMods  = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+    const auto rightMods = juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier);
+    const auto bothMods  = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier |
+                                              juce::ModifierKeys::rightButtonModifier);
+
+    const juce::Point<float> keyC2Pos{ 270.0f, 900.0f };
+    const juce::Point<float> keyD2Pos{ 316.0f, 900.0f };
+    const juce::Point<float> stickRightPos{ 140.0f, 840.0f };
+    const juce::Point<float> unisonBtnPos{ 695.0f, 228.0f };
+    const juce::Point<float> shiftBtnPos{ 104.0f, 660.0f };
+    const juce::Point<float> morphVelPos{ 110.0f, 334.0f };
+    const juce::Point<float> emptyPos{ 1420.0f, 150.0f };
+
+    // 1. Editor close mid-keybed-drag + slide releases activeNote_
+    {
+        nl3ui::Nl3Panel panel(proc);
+        panel.mouseDown(makeMouseEvent(panel, keyC2Pos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(proc.getUiState().heldNotes[36], "Keybed press activates C2 (MIDI 36)");
+
+        panel.mouseDrag(makeMouseEvent(panel, keyD2Pos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(!proc.getUiState().heldNotes[36] && proc.getUiState().heldNotes[38],
+              "Keybed slide transitions C2 -> D2 (MIDI 38)");
+    }
+    pumpAudio(proc, 2);
+    CHECK(!proc.getUiState().heldNotes[36] && !proc.getUiState().heldNotes[38],
+          "~Nl3Panel releases active slid virtual keybed note");
+
+    // 2. Editor close mid-PitchStick-drag recenters PitchStick to 0.0
+    {
+        nl3ui::Nl3Panel panel(proc);
+        panel.mouseDown(makeMouseEvent(panel, stickRightPos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(proc.getUiState().pitchStick > 0.5f, "PitchStick press deflects right");
+    }
+    pumpAudio(proc, 2);
+    CHECK(std::fabs(proc.getUiState().pitchStick) < 0.001f,
+          "~Nl3Panel recenters PitchStick to 0.0");
+
+    // 3. Editor close releases momentary hardware button, latched SHIFT, and latched MORPH
+    {
+        nl3ui::Nl3Panel panel(proc);
+        panel.mouseDown(makeMouseEvent(panel, morphVelPos, leftMods));
+        panel.mouseUp(makeMouseEvent(panel, morphVelPos, leftMods));
+        panel.mouseDown(makeMouseEvent(panel, shiftBtnPos, leftMods));
+        panel.mouseUp(makeMouseEvent(panel, shiftBtnPos, leftMods));
+        panel.mouseDown(makeMouseEvent(panel, unisonBtnPos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(proc.isPanelButtonDown(nl3::hw::BTN_MORPH_VEL), "Latched MORPH_VEL pressed");
+        CHECK(proc.isPanelButtonDown(nl3::hw::BTN_SHIFT), "Latched SHIFT pressed");
+        CHECK(proc.isPanelButtonDown(nl3::hw::BTN_UNISON), "Momentary UNISON pressed");
+    }
+    pumpAudio(proc, 8);
+    CHECK(!proc.isPanelButtonDown(nl3::hw::BTN_UNISON), "~Nl3Panel releases momentary UNISON");
+    CHECK(!proc.isPanelButtonDown(nl3::hw::BTN_SHIFT), "~Nl3Panel releases latched SHIFT");
+    CHECK(!proc.isPanelButtonDown(nl3::hw::BTN_MORPH_VEL), "~Nl3Panel releases latched MORPH_VEL");
+
+    // 4. Normal left-button mouseUp (with leftButtonModifier in oldMods, matching JUCE) releases note & stick
+    {
+        nl3ui::Nl3Panel panel(proc);
+        panel.mouseDown(makeMouseEvent(panel, keyC2Pos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(proc.getUiState().heldNotes[36], "Keybed press activates C2");
+        panel.mouseUp(makeMouseEvent(panel, keyC2Pos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(!proc.getUiState().heldNotes[36], "Normal JUCE mouseUp (with leftMods) releases C2");
+
+        panel.mouseDown(makeMouseEvent(panel, stickRightPos, leftMods));
+        pumpAudio(proc, 2);
+        panel.mouseUp(makeMouseEvent(panel, stickRightPos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(std::fabs(proc.getUiState().pitchStick) < 0.001f,
+              "Normal JUCE mouseUp (with leftMods) recenters PitchStick");
+    }
+
+    // 5. Right-click alone on keybed or button does not trigger controls
+    {
+        nl3ui::Nl3Panel panel(proc);
+        panel.mouseDown(makeMouseEvent(panel, keyC2Pos, rightMods));
+        panel.mouseDown(makeMouseEvent(panel, unisonBtnPos, rightMods));
+        pumpAudio(proc, 2);
+        CHECK(!proc.getUiState().heldNotes[36], "Right-click on keybed does not play note");
+        CHECK(!proc.isPanelButtonDown(nl3::hw::BTN_UNISON), "Right-click on button does not press switch");
+    }
+
+    // 6. Right-click mid-drag must NOT clobber active drag before mouseUp
+    {
+        nl3ui::Nl3Panel panel(proc);
+        panel.mouseDown(makeMouseEvent(panel, keyC2Pos, leftMods));
+        pumpAudio(proc, 2);
+        panel.mouseDown(makeMouseEvent(panel, emptyPos, bothMods));
+        panel.mouseUp(makeMouseEvent(panel, keyC2Pos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(!proc.getUiState().heldNotes[36],
+              "Right-click mid-keybed-drag does not leave C2 stuck after mouseUp");
+
+        panel.mouseDown(makeMouseEvent(panel, stickRightPos, leftMods));
+        pumpAudio(proc, 2);
+        panel.mouseDown(makeMouseEvent(panel, emptyPos, bothMods));
+        panel.mouseUp(makeMouseEvent(panel, stickRightPos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(std::fabs(proc.getUiState().pitchStick) < 0.001f,
+              "Right-click mid-PitchStick-drag does not leave PitchStick deflected after mouseUp");
+
+        panel.mouseDown(makeMouseEvent(panel, unisonBtnPos, leftMods));
+        pumpAudio(proc, 2);
+        panel.mouseDown(makeMouseEvent(panel, emptyPos, bothMods));
+        panel.mouseUp(makeMouseEvent(panel, unisonBtnPos, leftMods));
+        pumpAudio(proc, 8);
+        CHECK(!proc.isPanelButtonDown(nl3::hw::BTN_UNISON),
+              "Right-click mid-button-drag does not leave UNISON stuck after mouseUp");
+    }
+
+    // 7. Overlapping second left mouseDown without mouseUp releases prior active drag
+    {
+        nl3ui::Nl3Panel panel(proc);
+        panel.mouseDown(makeMouseEvent(panel, keyC2Pos, leftMods));
+        pumpAudio(proc, 2);
+        panel.mouseDown(makeMouseEvent(panel, emptyPos, leftMods));
+        pumpAudio(proc, 2);
+        CHECK(!proc.getUiState().heldNotes[36],
+              "Overlapping left mouseDown releases prior active keybed note");
+    }
+}
+
+void testEditorQwertyLifecycleAndAspect() {
+    std::cout << "\n=== OpenNl3Editor QWERTY Lifecycle & Aspect Ratio ===\n";
+    OpenNl3Processor proc;
+    proc.prepareToPlay(48000.0, 512);
+
+    // 1. focusLost releases held QWERTY notes
+    {
+        OpenNl3Editor editor(proc);
+        CHECK(editor.panel().encoderCount() == 26, "Panel builds 26 infinite encoders");
+        CHECK(editor.panel().triWindowCount() == 10, "Panel builds 10 2x3 LED windows");
+        CHECK(editor.getWidth() == 1280 && editor.getHeight() == 768,
+              "Editor opens at 0.80x (1280x768)");
+
+        editor.panel().setInspectorVisible(true);
+        CHECK(editor.getWidth() == 1280 && editor.getHeight() == 877,
+              "Opening Silicon Inspector preserves 0.80x scale (1280x877)");
+        editor.panel().setInspectorVisible(false);
+        CHECK(editor.getWidth() == 1280 && editor.getHeight() == 768,
+              "Closing Silicon Inspector restores 1280x768");
+
+        editor.syncQwertyKeys([](int code) { return code == 'Q'; });
+        pumpAudio(proc, 2);
+        CHECK(proc.getUiState().heldNotes[60], "QWERTY 'Q' triggers C4 (MIDI 60)");
+
+        editor.focusLost(juce::Component::focusChangedDirectly);
+        pumpAudio(proc, 2);
+        CHECK(!proc.getUiState().heldNotes[60], "focusLost releases held QWERTY C4");
+
+        // Escape clears qwertyHeld_ so re-pressing 'Z' works cleanly
+        editor.syncQwertyKeys([](int code) { return code == 'Z'; });
+        pumpAudio(proc, 2);
+        CHECK(proc.getUiState().heldNotes[48], "QWERTY 'Z' triggers C3 (MIDI 48)");
+        editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        pumpAudio(proc, 2);
+        CHECK(!proc.getUiState().heldNotes[48], "Escape releases held QWERTY C3");
+        const bool retriggered = editor.syncQwertyKeys([](int code) { return code == 'Z'; });
+        pumpAudio(proc, 2);
+        CHECK(retriggered && proc.getUiState().heldNotes[48],
+              "QWERTY 'Z' retriggers cleanly after Escape panic");
+
+        // Hold E4 across editor destruction
+        editor.syncQwertyKeys([](int code) { return code == 'E'; });
+        pumpAudio(proc, 2);
+        CHECK(!proc.getUiState().heldNotes[48] && proc.getUiState().heldNotes[64],
+              "QWERTY transitions Z -> E (MIDI 64)");
+    }
+    pumpAudio(proc, 2);
+    CHECK(!proc.getUiState().heldNotes[64], "~OpenNl3Editor releases held QWERTY E4");
+}
+
+} // namespace
+
+int main() {
+    juce::ScopedJuceInitialiser_GUI gui;
+    testHoverRepaintGating();
+    testMidDragDestructorAndSecondaryClickSafety();
+    testEditorQwertyLifecycleAndAspect();
+
+    std::cout << "\n=== UI Summary: " << (gFailures == 0 ? "ALL PASSED" : "FAILED")
+              << " (" << gFailures << " failure(s)) ===\n";
+    return gFailures == 0 ? 0 : 1;
+}

@@ -345,6 +345,9 @@ public:
     // Hardware Front Panel Controls
     // Button IDs: 0..79 mapped to exact hardware matrix ($13B834..$13B83C)
     void setButton(int buttonIndex, bool pressed);
+    bool isButtonPressed(int buttonIndex) const {
+        return buttonIndex >= 0 && buttonIndex < int(buttonPressed.size()) && buttonPressed[size_t(buttonIndex)];
+    }
     // Encoder IDs: 0..31 mapped to exact quadrature encoder matrix ($13AB74)
     void turnEncoder(int encoderIndex, int steps);
     // Master Program / Navigator Rotary Dial ($13B898)

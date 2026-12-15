@@ -55,19 +55,7 @@ Nl3Panel::Nl3Panel(OpenNl3Processor& processor) : processor_(processor) {
 
 Nl3Panel::~Nl3Panel() {
     stopTimer();
-    if (dragKind_ == DragKind::PitchStick) {
-        processor_.setPitchStick(0.0f);
-        state_.pitchStick = 0.0f;
-    }
-    if (dragKind_ == DragKind::Button && dragIndex_ >= 0 && dragIndex_ < int(buttons_.size())) {
-        processor_.setPanelButton(buttons_[size_t(dragIndex_)].hwBtnId, false);
-    }
-    if (activeNote_ >= 0) {
-        processor_.sendVirtualNote(activeNote_, false, 0);
-        activeNote_ = -1;
-    }
-    dragKind_ = DragKind::None;
-    dragIndex_ = -1;
+    releaseActiveDrag(false);
     releaseLatchedShift(false);
     releaseLatchedMorph();
 }
@@ -87,6 +75,25 @@ void Nl3Panel::refreshState() {
 
 void Nl3Panel::timerCallback() {
     refreshState();
+}
+
+bool Nl3Panel::releaseActiveDrag(bool deferShiftRelease) {
+    const bool hadDrag = (dragKind_ != DragKind::None) || (activeNote_ >= 0);
+    if (dragKind_ == DragKind::PitchStick) {
+        processor_.setPitchStick(0.0f);
+        state_.pitchStick = 0.0f;
+    }
+    if (dragKind_ == DragKind::Button && dragIndex_ >= 0 && dragIndex_ < int(buttons_.size())) {
+        processor_.setPanelButton(buttons_[size_t(dragIndex_)].hwBtnId, false);
+        if (deferShiftRelease && shiftLatched_) releaseLatchedShift(true);
+    }
+    if (activeNote_ >= 0) {
+        processor_.sendVirtualNote(activeNote_, false, 0);
+        activeNote_ = -1;
+    }
+    dragKind_ = DragKind::None;
+    dragIndex_ = -1;
+    return hadDrag;
 }
 
 void Nl3Panel::releaseLatchedMorph() {
@@ -412,12 +419,14 @@ void Nl3Panel::openRomPicker() {
         "Select Clavia Nord Lead 3 OS ROM (.zip / .exe / .bin)",
         juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile("Downloads"),
         "*.zip;*.exe;*.bin");
+    juce::Component::SafePointer<Nl3Panel> safeThis(this);
     fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
+        [safeThis](const juce::FileChooser& fc) {
+            if (safeThis == nullptr) return;
             const auto f = fc.getResult();
             if (!f.existsAsFile()) return;
-            processor_.loadRomFromFile(f, true);
-            refreshState();
+            safeThis->processor_.loadRomFromFile(f, true);
+            safeThis->refreshState();
         });
 }
 
@@ -426,12 +435,14 @@ void Nl3Panel::openSysexPicker() {
         "Import Nord Lead 3 Patch / Bank SysEx (.syx)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
         "*.syx;*.mid");
+    juce::Component::SafePointer<Nl3Panel> safeThis(this);
     fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
+        [safeThis](const juce::FileChooser& fc) {
+            if (safeThis == nullptr) return;
             const auto f = fc.getResult();
             if (!f.existsAsFile()) return;
-            processor_.importSysexFromFile(f);
-            refreshState();
+            safeThis->processor_.importSysexFromFile(f);
+            safeThis->refreshState();
         });
 }
 
@@ -470,62 +481,58 @@ int Nl3Panel::velocityForKeyPos(int midiNote, juce::Point<float> pos) const {
     return juce::roundToInt(58.0f + frac * 66.0f);
 }
 
-void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
-    const auto pos = e.position;
-    const int prevEnc = hoveredEnc_;
-    const int prevPot = hoveredPot_;
-    const int prevBtn = hoveredBtn_;
-    const int prevUtil = hoveredUtil_;
-    const bool prevDial = hoveredDial_;
-
-    hoveredEnc_ = hoveredPot_ = hoveredBtn_ = hoveredUtil_ = -1;
-    hoveredDial_ = false;
-
+Nl3Panel::HoverState Nl3Panel::hitTestHover(juce::Point<float> pos) const {
+    HoverState next;
     const auto utilIt = std::find_if(utilBtns_.begin(), utilBtns_.end(),
                                      [&](const UtilBtn& btn) { return btn.bounds.contains(pos); });
     if (utilIt != utilBtns_.end()) {
-        hoveredUtil_ = int(utilIt - utilBtns_.begin());
+        next.util = int(utilIt - utilBtns_.begin());
+        return next;
     }
-    if (hoveredUtil_ < 0 && pos.getDistanceFrom(dialCenter_) <= kDialR + 6.0f) {
-        hoveredDial_ = true;
+    if (pos.getDistanceFrom(dialCenter_) <= kDialR + 6.0f) {
+        next.dial = true;
+        return next;
     }
-    if (hoveredUtil_ < 0 && !hoveredDial_) {
-        const auto encIt = std::find_if(encoders_.begin(), encoders_.end(),
-                                        [&](const EncoderCtrl& enc) {
-                                            return pos.getDistanceFrom(enc.center) <= kEncRingR + 6.0f;
-                                        });
-        if (encIt != encoders_.end()) hoveredEnc_ = int(encIt - encoders_.begin());
+    const auto encIt = std::find_if(encoders_.begin(), encoders_.end(),
+                                    [&](const EncoderCtrl& enc) {
+                                        return pos.getDistanceFrom(enc.center) <= kEncRingR + 6.0f;
+                                    });
+    if (encIt != encoders_.end()) {
+        next.enc = int(encIt - encoders_.begin());
+        return next;
     }
-    if (hoveredUtil_ < 0 && !hoveredDial_ && hoveredEnc_ < 0) {
-        const auto potIt = std::find_if(pots_.begin(), pots_.end(),
-                                        [&](const PotCtrl& pot) {
-                                            return pos.getDistanceFrom(pot.center) <= pot.radius + 7.0f;
-                                        });
-        if (potIt != pots_.end()) hoveredPot_ = int(potIt - pots_.begin());
+    const auto potIt = std::find_if(pots_.begin(), pots_.end(),
+                                    [&](const PotCtrl& pot) {
+                                        return pos.getDistanceFrom(pot.center) <= pot.radius + 7.0f;
+                                    });
+    if (potIt != pots_.end()) {
+        next.pot = int(potIt - pots_.begin());
+        return next;
     }
-    if (hoveredUtil_ < 0 && !hoveredDial_ && hoveredEnc_ < 0 && hoveredPot_ < 0) {
-        const auto btnIt = std::find_if(buttons_.begin(), buttons_.end(),
-                                        [&](const ButtonCtrl& btn) { return btn.bounds.contains(pos); });
-        if (btnIt != buttons_.end()) hoveredBtn_ = int(btnIt - buttons_.begin());
+    const auto btnIt = std::find_if(buttons_.begin(), buttons_.end(),
+                                    [&](const ButtonCtrl& btn) { return btn.bounds.contains(pos); });
+    if (btnIt != buttons_.end()) {
+        next.btn = int(btnIt - buttons_.begin());
     }
+    return next;
+}
 
-    const bool hoverChanged = hoveredEnc_ != prevEnc || hoveredPot_ != prevPot ||
-                              hoveredBtn_ != prevBtn || hoveredUtil_ != prevUtil ||
-                              hoveredDial_ != prevDial;
-    if (!hoverChanged) return;
+void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
+    const HoverState next = hitTestHover(e.position);
+    if (next == hover_) return;
+    hover_ = next;
     repaint();
 }
 
 void Nl3Panel::mouseExit(const juce::MouseEvent&) {
-    if (hoveredEnc_ < 0 && hoveredPot_ < 0 && hoveredBtn_ < 0 && hoveredUtil_ < 0 && !hoveredDial_) {
-        return;
-    }
-    hoveredEnc_ = hoveredPot_ = hoveredBtn_ = hoveredUtil_ = -1;
-    hoveredDial_ = false;
+    const HoverState cleared;
+    if (hover_ == cleared) return;
+    hover_ = cleared;
     repaint();
 }
 
 void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
+    if (e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown()) return;
     const auto p = e.position;
     static constexpr float kPotDefaults[4] = { 0.90f, 0.38f, 0.16f, 0.25f };
     for (const auto& pot : pots_) {
@@ -542,9 +549,9 @@ void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
 }
 
 void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
+    if (e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown()) return;
     const auto p = e.position;
-    dragKind_ = DragKind::None;
-    dragIndex_ = -1;
+    const bool clearedPriorDrag = releaseActiveDrag(false);
     dragLastX_ = p.x;
     dragLastY_ = p.y;
     dragAccum_ = 0.0f;
@@ -640,7 +647,9 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
         activeNote_ = note;
         processor_.sendVirtualNote(note, true, velocityForKeyPos(note, p));
         repaint();
+        return;
     }
+    if (clearedPriorDrag) repaint();
 }
 
 void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
@@ -710,21 +719,7 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
 }
 
 void Nl3Panel::mouseUp(const juce::MouseEvent&) {
-    if (dragKind_ == DragKind::PitchStick) {
-        processor_.setPitchStick(0.0f);
-        state_.pitchStick = 0.0f;
-    }
-    if (dragKind_ == DragKind::Button && dragIndex_ >= 0 && dragIndex_ < int(buttons_.size())) {
-        processor_.setPanelButton(buttons_[size_t(dragIndex_)].hwBtnId, false);
-        if (shiftLatched_) releaseLatchedShift(true);
-    }
-    if (dragKind_ == DragKind::Keybed && activeNote_ >= 0) {
-        processor_.sendVirtualNote(activeNote_, false, 0);
-        activeNote_ = -1;
-    }
-    dragKind_ = DragKind::None;
-    dragIndex_ = -1;
-    repaint();
+    if (releaseActiveDrag(true)) repaint();
 }
 
 void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
@@ -1251,7 +1246,7 @@ void Nl3Panel::paintTopBar(juce::Graphics& g) {
         const bool active = (ub.id == 4 && state_.auditionOn) || (ub.id == 6 && showInspector_);
         uint32_t topHex = 0xFF252831u;
         uint32_t botHex = 0xFF191B22u;
-        if (hoveredUtil_ == int(i)) { topHex = 0xFF343844u; botHex = 0xFF242730u; }
+        if (hover_.util == int(i)) { topHex = 0xFF343844u; botHex = 0xFF242730u; }
         if (active) { topHex = Palette::kNordRedHi; botHex = Palette::kNordRedLo; }
 
         juce::ColourGradient bg(juce::Colour(topHex), ub.bounds.getX(), ub.bounds.getY(),
@@ -1286,7 +1281,7 @@ void Nl3Panel::paintDynamicDisplaysAndBrandLeds(juce::Graphics& g) {
 
     // 3. Large smooth-skirt Program / Data Rotary Dial
     drawMasterDial(g, dialCenter_.x, dialCenter_.y, kDialR, dialAngle_,
-                   hoveredDial_, dragKind_ == DragKind::Dial);
+                   hover_.dial, dragKind_ == DragKind::Dial);
 
     // 4. Tasteful vertical 6x DSP56362 silicon activity micro-LEDs on upper-right red zone
     for (int i = 0; i < 6; ++i) {
@@ -1551,7 +1546,7 @@ void Nl3Panel::paint(juce::Graphics& g) {
         const uint16_t mask = booted ? state_.hw.ringMask(enc.ringBase) : 0u;
         drawEncoderWithLedRing(g, enc.center.x, enc.center.y, kEncCapR, kEncRingR,
                                mask, enc.colorMode, enc.visualAngle,
-                               hoveredEnc_ == int(i),
+                               hover_.enc == int(i),
                                dragKind_ == DragKind::Encoder && dragIndex_ == int(i));
         drawPanelCaption(g, enc.label,
                          { enc.center.x - 40.0f, enc.center.y + kEncRingR + 3.5f, 80.0f, 13.0f },
@@ -1562,7 +1557,7 @@ void Nl3Panel::paint(juce::Graphics& g) {
     for (size_t i = 0; i < pots_.size(); ++i) {
         const auto& pot = pots_[i];
         drawAnalogPot(g, pot.center.x, pot.center.y, pot.radius, getPotValue(pot.potId),
-                      hoveredPot_ == int(i), dragKind_ == DragKind::Pot && dragIndex_ == int(i),
+                      hover_.pot == int(i), dragKind_ == DragKind::Pot && dragIndex_ == int(i),
                       pot.masterWedgeArc);
         if (!pot.masterWedgeArc) {
             drawPanelCaption(g, pot.label,
@@ -1585,7 +1580,7 @@ void Nl3Panel::paint(juce::Graphics& g) {
                              (b.isMorphBtn && latchedMorphBtnId_ == b.hwBtnId);
         const bool hasLed  = (b.ledId != 0xFFFFu);
         const bool lit     = booted && hasLed && state_.hw.isLedOn(b.ledId);
-        drawTactButton(g, b.bounds, b.label, b.shiftSub, pressed, hoveredBtn_ == int(i),
+        drawTactButton(g, b.bounds, b.label, b.shiftSub, pressed, hover_.btn == int(i),
                        latched, hasLed, lit, b.ledColor, b.style, b.onDarkSlate);
     }
 
