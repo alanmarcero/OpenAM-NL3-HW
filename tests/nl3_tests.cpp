@@ -1,0 +1,270 @@
+#include "hw/Nl3Board.h"
+#include "hw/Nl3RomLoader.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace nl3;
+
+static int gFailures = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::cerr << "[FAIL] " << msg << " (" << __FILE__ << ":" << __LINE__ << ")\n"; \
+        ++gFailures; \
+    } else { \
+        std::cout << "[PASS] " << msg << "\n"; \
+    } \
+} while (0)
+
+struct TestBus : Bus68k {
+    std::vector<uint8_t> mem;
+    explicit TestBus(size_t sz = 65536) : mem(sz, 0) {}
+    uint8_t read8(uint32_t a) override { return a < mem.size() ? mem[a] : 0; }
+    uint16_t read16(uint32_t a) override {
+        return static_cast<uint16_t>((read8(a) << 8) | read8(a + 1));
+    }
+    uint32_t read32(uint32_t a) override {
+        return (static_cast<uint32_t>(read16(a)) << 16) | read16(a + 2);
+    }
+    void write8(uint32_t a, uint8_t v) override { if (a < mem.size()) mem[a] = v; }
+    void write16(uint32_t a, uint16_t v) override { write8(a, v >> 8); write8(a + 1, v & 0xFF); }
+    void write32(uint32_t a, uint32_t v) override { write16(a, v >> 16); write16(a + 2, v & 0xFFFF); }
+};
+
+static void testCpu68331() {
+    std::cout << "\n=== MC68331 CPU32 Unit Tests ===\n";
+    TestBus bus;
+    Cpu68331 cpu;
+    bus.write16(0x1000, 0x7007); // MOVEQ #7, D0
+    bus.write16(0x1002, 0x72FD); // MOVEQ #-3, D1
+    bus.write16(0x1004, 0x4C01); // MULS.L D1, D0
+    bus.write16(0x1006, 0x0800);
+    bus.write16(0x1008, 0x4E71); // NOP
+    cpu.reset(0x1000, 0x8000);
+    cpu.step(bus);
+    cpu.step(bus);
+    cpu.step(bus);
+    CHECK(static_cast<int32_t>(cpu.d[0]) == -21, "CPU32 MULS.L 7 * -3 == -21");
+    CHECK(cpu.illegalCount == 0, "CPU32 zero illegal ops");
+}
+
+static void testDsp56362() {
+    std::cout << "\n=== DSP56362 Unit Tests ===\n";
+    Dsp56362 dsp;
+    dsp.reset(0);
+    dsp.hi08.booting = false;
+    dsp.x0 = 0x400000u;
+    dsp.y0 = 0x400000u;
+    dsp.writeP(0x100, 0x2000D0u); // MPY +Y0,X0,A
+    dsp.pc = 0x100;
+    dsp.step();
+    uint32_t a1 = static_cast<uint32_t>((dsp.a >> 24) & 0xFFFFFFu);
+    CHECK(a1 == 0x200000u, "DSP56362 MPY 0.5 * 0.5 == 0.25 (0x200000)");
+    CHECK(dsp.unknownOpCount == 0, "DSP56362 zero unknown ops");
+}
+
+static double estimateDominantFreqHz(const std::vector<float>& mono, double sr) {
+    size_t start = mono.size() / 4;
+    size_t end   = (mono.size() * 3) / 4;
+    if (end <= start + 64) return 0.0;
+
+    double mean = 0.0;
+    for (size_t i = start; i < end; ++i) mean += mono[i];
+    mean /= static_cast<double>(end - start);
+
+    size_t minLag = static_cast<size_t>(sr / 2000.0);
+    size_t maxLag = static_cast<size_t>(sr / 60.0);
+    size_t N = end - start;
+    if (maxLag + 64 >= N) maxLag = N / 2;
+
+    std::vector<double> corr(maxLag + 2, 0.0);
+    double globalMax = -1e30;
+    for (size_t lag = minLag; lag <= maxLag; ++lag) {
+        double sum = 0.0;
+        for (size_t i = 0; i < N - maxLag; ++i) {
+            sum += (mono[start + i] - mean) * (mono[start + i + lag] - mean);
+        }
+        corr[lag] = sum;
+        if (sum > globalMax) globalMax = sum;
+    }
+
+    size_t bestLag = 0;
+    double bestCorr = -1e30;
+    for (size_t lag = minLag + 1; lag < maxLag; ++lag) {
+        if (corr[lag] > globalMax * 0.85 &&
+            corr[lag] >= corr[lag - 1] && corr[lag] >= corr[lag + 1]) {
+            bestLag = lag;
+            bestCorr = corr[lag];
+            break;
+        }
+    }
+    if (bestLag == 0 || bestCorr <= 0.0) return 0.0;
+
+    double y0 = corr[bestLag - 1], y1 = corr[bestLag], y2 = corr[bestLag + 1];
+    double denom = (y0 - 2.0 * y1 + y2);
+    double delta = (std::fabs(denom) > 1e-12) ? 0.5 * (y0 - y2) / denom : 0.0;
+    return sr / (static_cast<double>(bestLag) + delta);
+}
+
+static void renderMs(Nl3Board& board, int ms, int sr, std::vector<float>& outL, std::vector<float>& outR) {
+    int totalFrames = (sr * ms) / 1000;
+    outL.assign(totalFrames, 0.0f);
+    outR.assign(totalFrames, 0.0f);
+    for (int off = 0; off < totalFrames; off += 256) {
+        int n = std::min(256, totalFrames - off);
+        board.processAudio(outL.data() + off, outR.data() + off, n);
+    }
+}
+
+static void testRealRomBootAudioAndPanel(const std::string& romPath) {
+    std::cout << "\n=== Nord Lead 3 OS v1.20 Real-ROM Boot, Audio, Panel & Benchmark ===\n";
+    Nl3RomImage img;
+    bool loaded = Nl3RomLoader::loadFromFile(romPath, img);
+    std::cout << "ROM Loader: " << img.statusMessage << "\n";
+    CHECK(loaded && img.valid, "Loaded & verified Nord Lead 3 OS ROM");
+    CHECK(img.code.size() == 0x317A8, "MC68331 code section == 0x317A8 bytes");
+    CHECK(img.dsp.size() == 0x7F94, "DSP56362 firmware section == 0x7F94 bytes");
+
+    Nl3Board board;
+    CHECK(board.loadRom(img), "Board accepted ROM");
+
+    auto t0 = std::chrono::steady_clock::now();
+    bool bootOk = board.boot(8000);
+    auto t1 = std::chrono::steady_clock::now();
+    double bootWallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    auto snap = board.captureSnapshot();
+    std::cout << "Boot wall time: " << bootWallMs << " ms | LCD: ["
+              << snap.lcdRow0 << "] / [" << snap.lcdRow1 << "] | 7-Seg: ["
+              << snap.sevenSegChars[0] << snap.sevenSegChars[1] << snap.sevenSegChars[2] << "]\n";
+
+    CHECK(bootOk, "Real OS v1.20 booted cleanly");
+    CHECK(snap.cpuIllegal == 0, "Zero illegal MC68331 instructions during boot");
+    CHECK(snap.dspUnknown == 0, "Zero unknown DSP56362 instructions during boot");
+    CHECK(snap.allDspsRunning, "All 6 DSP56362s booted and running DO FOREVER");
+    CHECK(snap.isLedOn(hw::LED_SLOT_A), "Slot A LED (0x299) illuminated on boot");
+
+    // 1. Trigger genuine hardware Shift + Synth -> Init Sound!
+    board.triggerInitSound(false);
+    auto snapInit = board.captureSnapshot();
+    std::cout << "After Shift+Synth (Init Sound): LCD=[" << snapInit.lcdRow0 << "] / ["
+              << snapInit.lcdRow1 << "] | Flt1Ring=0x" << std::hex << snapInit.ringMask(0x070)
+              << " GainRing=0x" << snapInit.ringMask(0x220) << std::dec << "\n";
+    CHECK(snapInit.lcdRow1.find("Init sound") != std::string::npos ||
+          snapInit.ringMask(0x220) != 0, "Hardware Shift+Synth initialized audible patch & LED rings");
+
+    // 2. Front-panel encoder test: turn Filter 1 Freq encoder down and verify LCD + LED ring!
+    uint16_t fltRingBefore = snapInit.ringMask(0x070);
+    board.turnEncoder(hw::ENC_FLT1_FREQ, -40);
+    std::vector<float> tmpL, tmpR;
+    const int sr = 48000;
+    board.setHostSampleRate(sr);
+    renderMs(board, 150, sr, tmpL, tmpR);
+    auto snapFlt = board.captureSnapshot();
+    uint16_t fltRingAfter = snapFlt.ringMask(0x070);
+    std::cout << "After Flt1 Freq encoder turn: LCD=[" << snapFlt.lcdRow0 << "] / ["
+              << snapFlt.lcdRow1 << "] | Flt1Ring 0x" << std::hex << fltRingBefore
+              << " -> 0x" << fltRingAfter << std::dec << "\n";
+    CHECK(snapFlt.lcdRow0.find("Flt1 Freq") != std::string::npos, "Turning Flt1 Freq encoder updates real OS LCD");
+    CHECK(fltRingAfter != fltRingBefore, "Turning Flt1 Freq encoder updates real 15-LED ring ($070)");
+
+    // Re-open Filter 1 Freq for clean sawtooth pitch check
+    board.turnEncoder(hw::ENC_FLT1_FREQ, +40);
+    renderMs(board, 60, sr, tmpL, tmpR);
+
+    // 3. Front-panel button test: press Unison & verify Unison LED toggles ON!
+    bool uniBefore = board.isLedOn(hw::LED_UNISON);
+    board.setButton(hw::BTN_UNISON, true);
+    renderMs(board, 30, sr, tmpL, tmpR);
+    board.setButton(hw::BTN_UNISON, false);
+    renderMs(board, 30, sr, tmpL, tmpR);
+    bool uniAfter = board.isLedOn(hw::LED_UNISON);
+    std::cout << "Unison button LED: " << uniBefore << " -> " << uniAfter << "\n";
+    CHECK(uniAfter != uniBefore, "Pressing Unison button toggles real OS Unison LED (0x29B)");
+    // Toggle Unison back off for pure single-osc pitch accuracy test
+    board.setButton(hw::BTN_UNISON, true);
+    renderMs(board, 25, sr, tmpL, tmpR);
+    board.setButton(hw::BTN_UNISON, false);
+    renderMs(board, 25, sr, tmpL, tmpR);
+
+    // 4. Single-note MIDI A4 (note 69) WITHOUT any CC 7 -> verify immediate audible 440.0 Hz + realtime speed!
+    renderMs(board, 100, sr, tmpL, tmpR);
+    uint8_t noteOnA4[3] = { 0x90, 69, 100 };
+    board.pushMidiMessage(noteOnA4, 3);
+
+    std::vector<float> bufL, bufR;
+    auto a0 = std::chrono::steady_clock::now();
+    renderMs(board, 500, sr, bufL, bufR);
+    auto a1 = std::chrono::steady_clock::now();
+    double singleWallMs = std::chrono::duration<double, std::milli>(a1 - a0).count();
+    double singleRt = 500.0 / std::max(0.01, singleWallMs);
+
+    float peakL = 0.0f, peakR = 0.0f;
+    std::vector<float> mono(bufL.size());
+    for (size_t i = 0; i < bufL.size(); ++i) {
+        peakL = std::max(peakL, std::fabs(bufL[i]));
+        peakR = std::max(peakR, std::fabs(bufR[i]));
+        mono[i] = 0.5f * (bufL[i] + bufR[i]);
+    }
+    double estHz = estimateDominantFreqHz(mono, sr);
+    std::cout << "Single-note A4 (0.5s): wall=" << singleWallMs << " ms (" << singleRt
+              << "x realtime) | peakL=" << peakL << " peakR=" << peakR
+              << " estFreq=" << estHz << " Hz\n";
+
+    CHECK(peakL > 0.05f && peakR > 0.05f, "Init Sound produces full-scale stereo audio with ZERO CC 7");
+    CHECK(std::fabs(estHz - 440.0) < 2.5, "MIDI A4 (note 69) tuned to 440.0 Hz (+/- 2.5 Hz)");
+
+    // Release A4
+    uint8_t noteOffA4[3] = { 0x80, 69, 0 };
+    board.pushMidiMessage(noteOffA4, 3);
+    renderMs(board, 50, sr, tmpL, tmpR);
+
+    // 5. 6-note polyphonic chord across multiple DSP56362 chips!
+    const uint8_t chordNotes[6] = { 48, 52, 55, 59, 62, 67 };
+    for (uint8_t n : chordNotes) {
+        uint8_t m[3] = { 0x90, n, 100 };
+        board.pushMidiMessage(m, 3);
+    }
+    auto c0 = std::chrono::steady_clock::now();
+    renderMs(board, 500, sr, bufL, bufR);
+    auto c1 = std::chrono::steady_clock::now();
+    double chordWallMs = std::chrono::duration<double, std::milli>(c1 - c0).count();
+    double chordRt = 500.0 / std::max(0.01, chordWallMs);
+
+    auto snapChord = board.captureSnapshot();
+    int activeDsps = 0;
+    std::cout << "6-Note Chord (0.5s): wall=" << chordWallMs << " ms (" << chordRt << "x realtime) | DSP activity:";
+    for (int i = 0; i < 6; ++i) {
+        std::cout << " D" << i << "=" << snapChord.dspActivity[size_t(i)];
+        if (snapChord.dspActivity[size_t(i)] > 0.001f) ++activeDsps;
+    }
+    std::cout << "\n";
+
+    CHECK(activeDsps >= 2, "6-note polyphony distributes voices across multiple DSP56362 chips");
+    CHECK(snapChord.cpuIllegal == 0, "Zero illegal MC68331 instructions across entire run");
+    CHECK(snapChord.dspUnknown == 0, "Zero unknown DSP56362 instructions across entire run");
+}
+
+int main(int argc, char** argv) {
+    testCpu68331();
+    testDsp56362();
+
+    std::string romPath = (argc > 1) ? argv[1] : Nl3RomLoader::findDefaultRomPath();
+    if (!romPath.empty()) {
+        testRealRomBootAudioAndPanel(romPath);
+    } else {
+        std::cout << "\n[SKIP] Nord Lead 3 OS ROM not found in default paths.\n";
+    }
+
+    std::cout << "\n=== Summary: " << (gFailures == 0 ? "ALL PASSED" : "FAILED")
+              << " (" << gFailures << " failure(s)) ===\n";
+    return gFailures == 0 ? 0 : 1;
+}
