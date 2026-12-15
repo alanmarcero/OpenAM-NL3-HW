@@ -12,7 +12,7 @@ OpenNl3Processor::OpenNl3Processor()
 
 juce::File OpenNl3Processor::getRomConfigFile() const {
     auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                   .getChildFile("OpenNL3");
+                   .getChildFile("OpenAM-NL3-HW");
     dir.createDirectory();
     return dir.getChildFile("rom_path.txt");
 }
@@ -35,7 +35,7 @@ void OpenNl3Processor::autoDiscoverAndLoadRom() {
         }
     }
 
-    // 2. Auto-discover from Documents/OpenNL3/ROMs, Downloads, app directory
+    // 2. Auto-discover from Documents/OpenAM-NL3-HW/ROMs (or OpenNL3/ROMs), Downloads, app directory
     std::string found = nl3::Nl3RomLoader::findDefaultRomPath();
     if (!found.empty()) {
         juce::File f(found);
