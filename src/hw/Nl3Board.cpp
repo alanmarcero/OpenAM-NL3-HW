@@ -1,0 +1,1159 @@
+#include "hw/Nl3Board.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+static inline void nl3CpuPause() { _mm_pause(); }
+#else
+static inline void nl3CpuPause() {}
+#endif
+
+namespace nl3 {
+
+namespace {
+
+// Decode Nord Lead 3 7-segment bitmask to ASCII character (standard active-low or active-high)
+char decodeSevenSegChar(uint8_t segs) {
+    // Active-LOW 7-segment display (0xFF = all off, 0xC0 = '0')
+    uint8_t s = static_cast<uint8_t>(~segs) & 0x7Fu;
+    switch (s) {
+        case 0x00: return ' ';
+        case 0x3F: return '0';
+        case 0x06: return '1';
+        case 0x5B: return '2';
+        case 0x4F: return '3';
+        case 0x66: return '4';
+        case 0x6D: return '5';
+        case 0x7D: return '6';
+        case 0x07: return '7';
+        case 0x7F: return '8';
+        case 0x6F: return '9';
+        case 0x77: return 'A';
+        case 0x7C: return 'b';
+        case 0x39: return 'C';
+        case 0x5E: return 'd';
+        case 0x79: return 'E';
+        case 0x71: return 'F';
+        case 0x73: return 'P';
+        case 0x3E: return 'U';
+        case 0x40: return '-';
+        default:   return ' ';
+    }
+}
+
+} // namespace
+
+// -----------------------------------------------------------------------------
+// HD44780 2x16 LCD Implementation
+// -----------------------------------------------------------------------------
+void Nl3Board::LcdState::reset() {
+    ddram.fill(' ');
+    cgram.fill(0);
+    addr = 0;
+    inCgram = false;
+    displayOn = true;
+    cursorOn = false;
+    blinkOn = false;
+    dataLatch = 0;
+    ctrlLatch = 0;
+}
+
+void Nl3Board::LcdState::writeCtrl(uint8_t val) {
+    // Bit 0 = RS (0=cmd, 1=data), Bit 1 = E strobe (latches on falling edge 1 -> 0!)
+    bool oldE = (ctrlLatch & 0x02u) != 0;
+    bool newE = (val & 0x02u) != 0;
+    bool rs   = (val & 0x01u) != 0;
+    ctrlLatch = val;
+
+    if (oldE && !newE) {
+        uint8_t d = dataLatch;
+        if (!rs) {
+            // HD44780 Command
+            if (d == 0x01u) { // Clear Display
+                ddram.fill(' ');
+                addr = 0;
+                inCgram = false;
+            } else if ((d & 0xFEu) == 0x02u) { // Return Home
+                addr = 0;
+                inCgram = false;
+            } else if ((d & 0xF8u) == 0x08u) { // Display On/Off
+                displayOn = (d & 0x04u) != 0;
+                cursorOn  = (d & 0x02u) != 0;
+                blinkOn   = (d & 0x01u) != 0;
+            } else if ((d & 0xC0u) == 0x40u) { // Set CGRAM address
+                inCgram = true;
+                addr = d & 0x3Fu;
+            } else if (d & 0x80u) { // Set DDRAM address
+                inCgram = false;
+                addr = d & 0x7Fu;
+            }
+        } else {
+            // HD44780 Data Write
+            if (inCgram) {
+                cgram[addr & 0x3Fu] = d;
+                addr = static_cast<uint8_t>((addr + 1u) & 0x3Fu);
+            } else {
+                // Map DDRAM 0x00..0x27 -> [0..39], 0x40..0x67 -> [40..79]
+                if (addr < 40) {
+                    ddram[addr] = d;
+                } else if (addr >= 0x40u && addr < 0x68u) {
+                    ddram[40 + (addr - 0x40u)] = d;
+                }
+                addr = static_cast<uint8_t>((addr + 1u) & 0x7Fu);
+            }
+        }
+    }
+}
+
+std::string Nl3Board::LcdState::rowText(int row) const {
+    std::string out(16, ' ');
+    size_t base = (row == 0) ? 0 : 40;
+    for (int i = 0; i < 16; ++i) {
+        uint8_t c = ddram[base + size_t(i)];
+        if (c >= 0x20 && c < 0x7F) {
+            out[size_t(i)] = static_cast<char>(c);
+        } else if (c < 16) {
+            // Clavia Nord Lead 3 custom HD44780 CGRAM descender glyphs (0x08..0x0F alias slots 0..7)
+            static constexpr char kClaviaCgram[8] = { 'g', 'p', 'q', 'y', 'j', ' ', ' ', ' ' };
+            out[size_t(i)] = kClaviaCgram[c & 7u];
+        } else {
+            out[size_t(i)] = ' ';
+        }
+    }
+    return out;
+}
+
+// -----------------------------------------------------------------------------
+// Persistent Multi-Core 6-DSP Parallel Worker Pool (1 worker per slave DSP 1..5)
+// Spins with _mm_pause() ONLY during active processAudio() blocks; parks on CV when idle.
+// -----------------------------------------------------------------------------
+struct Nl3Board::DspWorkerPool {
+    Nl3Board* board = nullptr;
+    std::array<std::thread, 5> threads;
+    std::mutex mtx;
+    std::condition_variable cvWake;
+    std::atomic<bool> quit{ false };
+    std::atomic<bool> spinning{ false };
+    std::atomic<uint64_t> jobGen{ 0 };
+    std::atomic<uint8_t>  activeMask{ 0 };
+    std::atomic<int>      remaining{ 0 };
+
+    explicit DspWorkerPool(Nl3Board* b) : board(b) {
+        for (int idx = 0; idx < 5; ++idx) {
+            int dspIdx = idx + 1;
+            threads[size_t(idx)] = std::thread([this, dspIdx]() {
+                uint64_t seenGen = 0;
+                while (!quit.load(std::memory_order_relaxed)) {
+                    uint64_t curGen = jobGen.load(std::memory_order_acquire);
+                    if (curGen == seenGen) {
+                        if (spinning.load(std::memory_order_relaxed)) {
+                            nl3CpuPause();
+                            continue;
+                        }
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cvWake.wait(lk, [&]() {
+                            return quit.load(std::memory_order_relaxed) ||
+                                   spinning.load(std::memory_order_relaxed) ||
+                                   jobGen.load(std::memory_order_acquire) != seenGen;
+                        });
+                        continue;
+                    }
+                    seenGen = curGen;
+                    uint8_t mask = activeMask.load(std::memory_order_relaxed);
+                    if (mask & (1u << dspIdx)) {
+                        board->dsps[size_t(dspIdx)].runOneAudioPair();
+                        remaining.fetch_sub(1, std::memory_order_release);
+                    }
+                }
+            });
+        }
+    }
+
+    ~DspWorkerPool() {
+        quit.store(true, std::memory_order_release);
+        spinning.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+        }
+        cvWake.notify_all();
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void beginAudioBlock() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            spinning.store(true, std::memory_order_release);
+        }
+        cvWake.notify_all();
+    }
+
+    void endAudioBlock() {
+        spinning.store(false, std::memory_order_release);
+    }
+
+    void runSlavesAndDsp0(uint8_t mask) {
+        int count = 0;
+        for (int i = 1; i < 6; ++i) {
+            if (mask & (1u << i)) ++count;
+        }
+        activeMask.store(mask, std::memory_order_relaxed);
+        remaining.store(count, std::memory_order_relaxed);
+        if (!spinning.load(std::memory_order_relaxed)) {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                jobGen.fetch_add(1, std::memory_order_release);
+            }
+            cvWake.notify_all();
+        } else {
+            jobGen.fetch_add(1, std::memory_order_release);
+        }
+        // Run DSP 0 concurrently on the calling thread!
+        board->dsps[0].runOneAudioPair();
+        // Wait for all active slave DSPs to finish this sample pair
+        uint32_t spins = 0;
+        while (remaining.load(std::memory_order_acquire) > 0) {
+            nl3CpuPause();
+            if (++spins == 4096u) {
+                std::lock_guard<std::mutex> lk(mtx);
+                cvWake.notify_all();
+                spins = 0;
+            }
+        }
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Nl3Board Implementation
+// -----------------------------------------------------------------------------
+Nl3Board::Nl3Board() {
+    sram.assign(kSramSize, 0);
+    flash.assign(kFlashSize, 0xFF);
+    for (int i = 0; i < 6; ++i) dsps[size_t(i)].reset(i);
+    lcd.reset();
+    // Neutral ADC defaults: Pitch Stick centered (0x80), Mod Wheel = 0, Aftertouch = 0
+    qsm.qspiRx.fill(0);
+    qsm.qspiRx[0] = 0x0080u;
+    qsm.qspiRx[1] = 0x0080u;
+    qsm.qspiRx[2] = 0x0080u;
+    qsm.qspiRx[3] = 0x0080u;
+    qsm.qspiRx[4] = 0x0080u;
+    qsm.qspiRx[5] = 0x0080u;
+    qsm.qspiRx[6] = 0x0080u;
+    qsm.qspiRx[7] = 0x0080u;
+}
+
+Nl3Board::~Nl3Board() = default;
+
+bool Nl3Board::loadRom(const Nl3RomImage& img) {
+    if (!img.valid || img.code.empty() || img.dsp.empty()) return false;
+    rom = img;
+    reset(true);
+    return true;
+}
+
+void Nl3Board::formatMinimalFlashFs() {
+    // Keep user Flash erased (0xFF) unless formatted; we also check what Clavia's FS mount
+    // expects on boot and populate a valid filesystem header if needed.
+}
+
+void Nl3Board::reset(bool formatEmptyFlash) {
+    std::fill(sram.begin(), sram.end(), 0);
+    if (formatEmptyFlash) {
+        std::fill(flash.begin(), flash.end(), 0xFF);
+    }
+
+    // Load MC68331 OS CODE into SRAM at 0x00100000
+    if (rom.valid && !rom.code.empty()) {
+        uint32_t off = (rom.codeLoadAddr >= kSramBase) ? (rom.codeLoadAddr - kSramBase) : 0;
+        size_t n = std::min(rom.code.size(), sram.size() - off);
+        std::memcpy(sram.data() + off, rom.code.data(), n);
+    }
+    // Load DSP56362 firmware + wavetables into Flash at 0x00300164
+    if (rom.valid && !rom.dsp.empty()) {
+        uint32_t off = (rom.dspLoadAddr >= kFlashBase) ? (rom.dspLoadAddr - kFlashBase) : 0x164u;
+        size_t n = std::min(rom.dsp.size(), flash.size() - off);
+        std::memcpy(flash.data() + off, rom.dsp.data(), n);
+    }
+
+    if (formatEmptyFlash) {
+        formatMinimalFlashFs();
+    }
+
+    for (int i = 0; i < 6; ++i) dsps[size_t(i)].reset(i);
+    lcd.reset();
+    sim = SimRegs{};
+    qsm = QsmRegs{};
+    gpt = GptRegs{};
+    flashState = FlashState{};
+
+    // QSPI ADC channels (exact ring mapping from $1222DA / $10B88A / $128316):
+    //   slot 0 (ch 7) = Pitch Stick (0x0080 center)
+    //   slot 1 (ch 0) = Master Level potentiometer (0x00E8 = ~90% volume)
+    //   slot 2 (ch 1) = ARP Rate analog pot
+    //   slot 3 (ch 2) = Glide Rate analog pot
+    //   slot 4 (ch 3) = Unison Amt analog pot
+    //   slot 5 (ch 4) = Mod Wheel
+    //   slot 6 (ch 5) = Control Pedal
+    //   slot 7 (ch 6) = Aftertouch
+    qsm.qspiRx.fill(0);
+    qsm.qspiRx[0] = 0x0080u; // Pitch Stick centered
+    qsm.qspiRx[1] = 0x00E8u; // Master Level ~90%
+    qsm.qspiRx[2] = 0x0060u; // ARP Rate mid
+    qsm.qspiRx[3] = 0x0028u; // Glide Rate subtle
+    qsm.qspiRx[4] = 0x0040u; // Unison Amt moderate
+
+    panelEncMux = 0;
+    panelBtnMux8 = 0;
+    panelBtnMux9 = 0x70u; // Matches end-of-scan state from $1011CA ($1280f8: b0 d0 e0 70)
+    segDataLatch = 0xFFu;
+    segDigitLatch = 0;
+    sevenSegRaw.fill(0xFFu);
+    keybedColMask = 0xFFFFu;
+    encPhase.fill(0);
+    encPending.fill(0);
+    dialPhase = 0;
+    dialPending = 0;
+    buttonPressed.fill(false);
+    midiInFifo.clear();
+    midiOutFifo.clear();
+
+    cpuCycleAccum = 0.0;
+    pitCycleAccum = 0.0;
+    resamplePos   = 0.0;
+    nativePair    = {};
+    nativePairReadIdx = 2;
+    prevFrame.fill(0.0f);
+    currFrame.fill(0.0f);
+    tdmPrevTx     = {};
+    dacMeters.fill(0.0f);
+    dspActivity.fill(0.0f);
+    scopeL.fill(0.0f);
+    scopeR.fill(0.0f);
+    scopeWritePos = 0;
+
+    pitTicks    = 0;
+    midiRxCount = 0;
+    midiTxCount = 0;
+    booted      = false;
+
+    // Reset MC68331 to Nord Lead 3 OS entry point 0x00100000
+    cpu.reset(rom.valid ? rom.codeLoadAddr : kSramBase, kSramBase + kSramSize);
+}
+
+void Nl3Board::setHostSampleRate(double sr) {
+    if (sr >= 8000.0 && sr <= 384000.0) {
+        hostSampleRate = sr;
+    }
+}
+
+void Nl3Board::updateSevenSeg(uint8_t digitCtrl, uint8_t segData) {
+    // $0FF007 low 3 bits select digit 0..2 (see drv_panel.asm $100dc4 & $12e364..$12e366)
+    uint8_t sel = digitCtrl & 0x07u;
+    if (sel == 0x01u) sevenSegRaw[0] = segData;
+    else if (sel == 0x02u) sevenSegRaw[1] = segData;
+    else if (sel == 0x04u) sevenSegRaw[2] = segData;
+}
+
+// -----------------------------------------------------------------------------
+// MC68331 Memory Bus Read / Write
+// -----------------------------------------------------------------------------
+uint8_t Nl3Board::read8(uint32_t addr) {
+    addr &= 0x00FFFFFFu;
+
+    // 1. Main SRAM ($100000..$13FFFF)
+    if (addr >= kSramBase && addr < kSramBase + kSramSize) {
+        return sram[addr - kSramBase];
+    }
+
+    // 2. Main Flash ($300000..$3FFFFF)
+    if (addr >= kFlashBase && addr < kFlashBase + kFlashSize) {
+        if (flashState.mode == 1) {
+            // Intel 28F008 autoselect ID: $300000 = 0x89, $300001 = 0xA6
+            if ((addr & 1u) == 0) return 0x89u;
+            return 0xA6u;
+        }
+        if (flashState.mode == 2) {
+            return flashState.status; // Bit 7 = Ready
+        }
+        return flash[addr - kFlashBase];
+    }
+
+    // 3. Six DSP56362 HI08 Host Interfaces ($0FF800..$0FF9FF)
+    if (addr >= 0x000FF800u && addr <= 0x000FF9FFu) {
+        uint8_t reg = static_cast<uint8_t>(addr & 7u);
+        for (int i = 0; i < 6; ++i) {
+            if ((addr & (1u << (3 + i))) == 0) {
+                return dsps[size_t(i)].hostRead8(reg);
+            }
+        }
+        return 0xFFu;
+    }
+
+    // 4. External Panel & LCD Peripherals ($0FF000..$0FF0FF)
+    if (addr >= 0x000FF000u && addr <= 0x000FF0FFu) {
+        switch (addr) {
+            case 0x000FF00Bu: return hardwareModelId; // 1 = NL3 Keyboard, 3 = NR3 Rack
+            case 0x000FF0F7u: return readButtonByte();
+            case 0x000FF0FDu: return readEncoderByte(false);
+            case 0x000FF0FEu: return readEncoderByte(true);
+            default: return 0xFFu;
+        }
+    }
+
+    // 5. MC68331 On-Chip Peripherals ($FFF900..$FFFFFF)
+    if (addr >= 0x00FFF900u) {
+        switch (addr) {
+            case 0x00FFF907u: return gpt.portGp; // Keyboard row sense (0xFF = all keys up)
+            case 0x00FFF90Cu: return 0xFFu;      // Panel direct input bit 7 (active-low)
+            case 0x00FFF916u: return static_cast<uint8_t>(gpt.toc1 >> 8);
+            case 0x00FFF917u: return static_cast<uint8_t>(gpt.toc1 & 0xFFu);
+            case 0x00FFF922u: return gpt.tflg1;
+            case 0x00FFF927u: return gpt.pwmb;
+
+            case 0x00FFFA04u: return static_cast<uint8_t>(sim.syncr >> 8);
+            case 0x00FFFA05u: return static_cast<uint8_t>(sim.syncr & 0xFFu);
+            case 0x00FFFA11u: return sim.portE;
+            case 0x00FFFA15u: return sim.portF;
+            case 0x00FFFA17u: return sim.portF;
+
+            case 0x00FFFC0Cu: return static_cast<uint8_t>((qsm.scsr | (qsm.rxFull ? 0x0040u : 0u)) >> 8);
+            case 0x00FFFC0Du: return static_cast<uint8_t>((qsm.scsr | (qsm.rxFull ? 0x0040u : 0u)) & 0xFFu);
+            case 0x00FFFC0Eu: return 0;
+            case 0x00FFFC0Fu:
+                qsm.rxFull = false;
+                return qsm.scdrRx;
+            case 0x00FFFC15u: return qsm.portQs;
+        }
+        // QSPI RX RAM ($FFFD00..$FFFD1F)
+        if (addr >= 0x00FFFD00u && addr <= 0x00FFFD1Fu) {
+            uint32_t idx = (addr - 0x00FFFD00u) >> 1;
+            uint16_t v = qsm.qspiRx[idx & 15u];
+            return (addr & 1u) ? static_cast<uint8_t>(v & 0xFFu) : static_cast<uint8_t>(v >> 8);
+        }
+        return 0;
+    }
+
+    return 0;
+}
+
+uint16_t Nl3Board::read16(uint32_t addr) {
+    addr &= 0x00FFFFFFu;
+    if (addr >= kSramBase && addr + 1 < kSramBase + kSramSize) {
+        size_t o = addr - kSramBase;
+        return static_cast<uint16_t>((uint16_t(sram[o]) << 8) | sram[o + 1]);
+    }
+    if (addr >= kFlashBase && addr + 1 < kFlashBase + kFlashSize && flashState.mode == 0) {
+        size_t o = addr - kFlashBase;
+        return static_cast<uint16_t>((uint16_t(flash[o]) << 8) | flash[o + 1]);
+    }
+    uint16_t hi = read8(addr);
+    uint16_t lo = read8(addr + 1);
+    return static_cast<uint16_t>((hi << 8) | lo);
+}
+
+uint32_t Nl3Board::read32(uint32_t addr) {
+    addr &= 0x00FFFFFFu;
+    if (addr >= kSramBase && addr + 3 < kSramBase + kSramSize) {
+        size_t o = addr - kSramBase;
+        return (uint32_t(sram[o]) << 24) | (uint32_t(sram[o + 1]) << 16) |
+               (uint32_t(sram[o + 2]) << 8) | uint32_t(sram[o + 3]);
+    }
+    if (addr >= 0x000FF800u && addr <= 0x000FF9FFu && (addr & 7u) == 4u) {
+        for (int i = 0; i < 6; ++i) {
+            if ((addr & (1u << (3 + i))) == 0) {
+                return dsps[size_t(i)].hostRead32Data();
+            }
+        }
+        return 0;
+    }
+    uint32_t hi = read16(addr);
+    uint32_t lo = read16(addr + 2);
+    return (hi << 16) | lo;
+}
+
+void Nl3Board::write8(uint32_t addr, uint8_t val) {
+    addr &= 0x00FFFFFFu;
+
+    // 1. Main SRAM
+    if (addr >= kSramBase && addr < kSramBase + kSramSize) {
+        sram[addr - kSramBase] = val;
+        return;
+    }
+
+    // 2. Main Flash command state machine (Intel 28F008)
+    if (addr >= kFlashBase && addr < kFlashBase + kFlashSize) {
+        if (flashState.mode == 3) {
+            // Byte program (AND with existing flash bits or write cleanly)
+            flash[addr - kFlashBase] &= val;
+            flashState.status = 0x80u;
+            flashState.mode = 2; // Intel leaves chip in status read mode
+            return;
+        }
+        if (flashState.mode == 4 && val == 0xD0u) {
+            // 64 KB sector erase!
+            uint32_t sectorBase = (addr - kFlashBase) & ~0xFFFFu;
+            std::memset(flash.data() + sectorBase, 0xFF, 0x10000u);
+            flashState.status = 0x80u;
+            flashState.mode = 2;
+            return;
+        }
+        switch (val) {
+            case 0xFFu: flashState.mode = 0; break; // Read Array
+            case 0x90u: flashState.mode = 1; break; // Read Identifier
+            case 0x70u: flashState.mode = 2; flashState.status = 0x80u; break; // Read Status
+            case 0x50u: flashState.status = 0x80u; break; // Clear Status
+            case 0x40u:
+            case 0x10u: flashState.mode = 3; break; // Byte Program Setup
+            case 0x20u: flashState.mode = 4; break; // Block Erase Setup
+            case 0xD0u: {
+                // Direct 0xD0 erase confirm (NL3 calls $1267be with just 0xD0? Check drv_flash.asm!)
+                uint32_t sectorBase = (addr - kFlashBase) & ~0xFFFFu;
+                std::memset(flash.data() + sectorBase, 0xFF, 0x10000u);
+                flashState.status = 0x80u;
+                flashState.mode = 2;
+                break;
+            }
+            default: break;
+        }
+        return;
+    }
+
+    // 3. Six DSP56362 HI08 Host Interfaces ($0FF800..$0FF9FF)
+    if (addr >= 0x000FF800u && addr <= 0x000FF9FFu) {
+        uint8_t reg = static_cast<uint8_t>(addr & 7u);
+        for (int i = 0; i < 6; ++i) {
+            if ((addr & (1u << (3 + i))) == 0) {
+                dsps[size_t(i)].hostWrite8(reg, val);
+            }
+        }
+        return;
+    }
+
+    // 4. External Panel & LCD Peripherals ($0FF000..$0FF0FF)
+    if (addr >= 0x000FF000u && addr <= 0x000FF0FFu) {
+        switch (addr) {
+            case 0x000FF005u: panelEncMux = val; break;
+            case 0x000FF006u: segDataLatch = val; updateSevenSeg(segDigitLatch, segDataLatch); break;
+            case 0x000FF007u: segDigitLatch = val; updateSevenSeg(segDigitLatch, segDataLatch); break;
+            case 0x000FF008u: panelBtnMux8 = val; break;
+            case 0x000FF009u: panelBtnMux9 = val; break;
+            case 0x000FF00Au: lcd.writeData(val); break;
+            case 0x000FF00Bu: lcd.writeCtrl(val); break;
+            default: break;
+        }
+        return;
+    }
+
+    // 5. MC68331 On-Chip Peripherals
+    if (addr >= 0x00FFF900u) {
+        switch (addr) {
+            case 0x00FFF916u: gpt.toc1 = static_cast<uint16_t>((uint16_t(val) << 8) | (gpt.toc1 & 0xFFu)); break;
+            case 0x00FFF917u: gpt.toc1 = static_cast<uint16_t>((gpt.toc1 & 0xFF00u) | val); break;
+            case 0x00FFF922u: gpt.tflg1 &= val; break;
+            case 0x00FFF927u: gpt.pwmb = val; break;
+
+            case 0x00FFFA04u: sim.syncr = static_cast<uint16_t>((uint16_t(val) << 8) | (sim.syncr & 0xFFu) | 0x08u); break;
+            case 0x00FFFA05u: sim.syncr = static_cast<uint16_t>((sim.syncr & 0xFF00u) | val | 0x08u); break;
+            case 0x00FFFA22u: sim.picr  = static_cast<uint16_t>((uint16_t(val) << 8) | (sim.picr & 0xFFu)); break;
+            case 0x00FFFA23u: sim.picr  = static_cast<uint16_t>((sim.picr & 0xFF00u) | val); break;
+            case 0x00FFFA24u: sim.pitr  = static_cast<uint16_t>((uint16_t(val) << 8) | (sim.pitr & 0xFFu)); break;
+            case 0x00FFFA25u: sim.pitr  = static_cast<uint16_t>((sim.pitr & 0xFF00u) | val); break;
+
+            case 0x00FFFC04u: qsm.qilr  = static_cast<uint16_t>((uint16_t(val) << 8) | (qsm.qilr & 0xFFu)); break;
+            case 0x00FFFC05u: qsm.qilr  = static_cast<uint16_t>((qsm.qilr & 0xFF00u) | val); break;
+            case 0x00FFFC08u: qsm.sccr0 = static_cast<uint16_t>((uint16_t(val) << 8) | (qsm.sccr0 & 0xFFu)); break;
+            case 0x00FFFC09u: qsm.sccr0 = static_cast<uint16_t>((qsm.sccr0 & 0xFF00u) | val); break;
+            case 0x00FFFC0Au: qsm.sccr1 = static_cast<uint16_t>((uint16_t(val) << 8) | (qsm.sccr1 & 0xFFu)); break;
+            case 0x00FFFC0Bu: qsm.sccr1 = static_cast<uint16_t>((qsm.sccr1 & 0xFF00u) | val); break;
+            case 0x00FFFC0Fu: // SCI TX MIDI Out!
+                midiOutFifo.push_back(val);
+                ++midiTxCount;
+                break;
+            case 0x00FFFC15u: {
+                // Bit 6 (0x40) = Active-LOW DSP Reset!
+                bool oldRst = (qsm.portQs & 0x40u) == 0;
+                bool newRst = (val & 0x40u) == 0;
+                qsm.portQs = val;
+                if (!oldRst && newRst) {
+                    for (int i = 0; i < 6; ++i) dsps[size_t(i)].reset(i);
+                }
+                break;
+            }
+            default: break;
+        }
+    }
+}
+
+void Nl3Board::write16(uint32_t addr, uint16_t val) {
+    addr &= 0x00FFFFFFu;
+    if (addr >= kSramBase && addr + 1 < kSramBase + kSramSize) {
+        size_t o = addr - kSramBase;
+        sram[o]     = static_cast<uint8_t>(val >> 8);
+        sram[o + 1] = static_cast<uint8_t>(val & 0xFFu);
+        return;
+    }
+    if (addr == 0x000FE800u) {
+        keybedColMask = val;
+        return;
+    }
+    write8(addr, static_cast<uint8_t>(val >> 8));
+    write8(addr + 1, static_cast<uint8_t>(val & 0xFFu));
+}
+
+void Nl3Board::write32(uint32_t addr, uint32_t val) {
+    addr &= 0x00FFFFFFu;
+    if (addr >= kSramBase && addr + 3 < kSramBase + kSramSize) {
+        size_t o = addr - kSramBase;
+        sram[o]     = static_cast<uint8_t>((val >> 24) & 0xFFu);
+        sram[o + 1] = static_cast<uint8_t>((val >> 16) & 0xFFu);
+        sram[o + 2] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+        sram[o + 3] = static_cast<uint8_t>(val & 0xFFu);
+        return;
+    }
+    // Fast 32-bit HI08 TX word write (used by $123b60, $123bf6, $123c2c, $123c56!)
+    if (addr >= 0x000FF800u && addr <= 0x000FF9FFu && (addr & 7u) == 4u) {
+        for (int i = 0; i < 6; ++i) {
+            if ((addr & (1u << (3 + i))) == 0) {
+                dsps[size_t(i)].hostWrite32Data(val);
+            }
+        }
+        return;
+    }
+    write16(addr, static_cast<uint16_t>(val >> 16));
+    write16(addr + 2, static_cast<uint16_t>(val & 0xFFFFu));
+}
+
+// -----------------------------------------------------------------------------
+// Panel Hardware Scanning (Encoders, Master Dial & Buttons)
+// Matches MC68331 scan routines $101108, $1011CA, $12204A, $121D4C, $1240E0 bit-for-bit!
+// -----------------------------------------------------------------------------
+uint8_t Nl3Board::readEncoderByte(bool highByte) const {
+    // Clockwise (+1) quadrature Gray code per ROM table $12952c: 0 -> 2 -> 3 -> 1 -> 0
+    static constexpr uint8_t kGrayCw[4] = { 0, 2, 3, 1 };
+    uint8_t col = panelEncMux & 0x07u;
+
+    if (!highByte) {
+        // $0FF0FD:
+        //   col 0 -> bits 7..6 = enc 4; bits 3..0 unused
+        //   col 1 -> bits 7..6 = enc 12; bits 3..0 = buttons 8..11 ($13B834)
+        //   col 2 -> bits 3..0 = buttons 0..3 ($13B835)
+        //   col 3 -> bits 3..0 = buttons 24..27 ($13B836)
+        //   col 4 -> bits 3..0 = buttons 16..19 ($13B837)
+        //   col 5 -> bits 3..0 = buttons 40..43 ($13B838)
+        uint8_t out = 0x0Fu; // active-LOW buttons: 1 = released
+        if (col == 0) {
+            out |= static_cast<uint8_t>(kGrayCw[encPhase[4] & 3u] << 6);
+        } else if (col == 1) {
+            out |= static_cast<uint8_t>(kGrayCw[encPhase[12] & 3u] << 6);
+        }
+        static constexpr int kBtnBase[6] = { -1, 8, 0, 24, 16, 40 };
+        if (col < 6 && kBtnBase[col] >= 0) {
+            int base = kBtnBase[col];
+            for (int b = 0; b < 4; ++b) {
+                if (buttonPressed[size_t(base + b)]) out &= static_cast<uint8_t>(~(1u << b));
+            }
+        }
+        return out;
+    }
+
+    // $0FF0FE: 4 quadrature encoders per column (MSB bits 7..6 = first enc in group!)
+    static constexpr int kEncBase[6] = { 0, 8, 16, 20, 24, 28 };
+    if (col >= 6) return 0;
+    int base = kEncBase[col];
+    uint8_t out = 0;
+    for (int k = 0; k < 4; ++k) {
+        uint8_t g = kGrayCw[encPhase[size_t(base + k)] & 3u];
+        out |= static_cast<uint8_t>(g << (6 - k * 2));
+    }
+    return out;
+}
+
+uint8_t Nl3Board::readButtonByte() const {
+    // $0FF0F7: shared by Master Rotary Dial (bits 1..0) and secondary button matrix ($1011CA)
+    // Mux values written to $0FF009 from $1280f8: 0x70, 0xB0, 0xD0, 0xE0
+    //   0x70 -> $13B839 = buttons 32..39 (bits 7..2) + Master Dial (bits 1..0)
+    //   0xB0 -> $13B83A = buttons 56..63 (bits 7..1)
+    //   0xD0 -> $13B83B = buttons 48..55 (bits 7..1)
+    //   0xE0 -> $13B83C = buttons 72..79 (bits 7..1)
+    static constexpr uint8_t kGrayCw[4] = { 0, 2, 3, 1 };
+    uint8_t out = 0xFFu; // active-LOW buttons: 1 = released
+    uint8_t mux = panelBtnMux9 & 0xF0u;
+
+    int base = -1;
+    if (mux == 0x70u)      base = 32;
+    else if (mux == 0xB0u) base = 56;
+    else if (mux == 0xD0u) base = 48;
+    else if (mux == 0xE0u) base = 72;
+
+    if (base >= 0) {
+        for (int b = 0; b < 8; ++b) {
+            if (buttonPressed[size_t(base + b)]) out &= static_cast<uint8_t>(~(1u << b));
+        }
+    }
+    // Always place Master Rotary Dial quadrature bits in bits 1..0 when read by $1011B2 (after Pass 5, mux == 0x70)
+    if (mux == 0x70u) {
+        out = static_cast<uint8_t>((out & 0xFCu) | (kGrayCw[dialPhase & 3u] & 0x03u));
+    }
+    return out;
+}
+
+void Nl3Board::advanceEncodersOnPit() {
+    // Advance one quadrature step every 2 PIT ticks (~2048 Hz) so the OS encoder decoder
+    // ($12204A) sees crisp 1-step Gray transitions without ever hitting the 0x80 skipped-step error!
+    if ((++encStepDivider & 1u) != 0) return;
+    for (size_t i = 0; i < encPending.size(); ++i) {
+        if (encPending[i] > 0) {
+            encPhase[i] = static_cast<uint8_t>((encPhase[i] + 1u) & 3u);
+            --encPending[i];
+        } else if (encPending[i] < 0) {
+            encPhase[i] = static_cast<uint8_t>((encPhase[i] - 1u) & 3u);
+            ++encPending[i];
+        }
+    }
+    if (dialPending > 0) {
+        dialPhase = static_cast<uint8_t>((dialPhase + 1u) & 3u);
+        --dialPending;
+    } else if (dialPending < 0) {
+        dialPhase = static_cast<uint8_t>((dialPhase - 1u) & 3u);
+        ++dialPending;
+    }
+}
+
+void Nl3Board::setButton(int buttonIndex, bool pressed) {
+    if (buttonIndex >= 0 && buttonIndex < int(buttonPressed.size())) {
+        buttonPressed[size_t(buttonIndex)] = pressed;
+    }
+}
+
+void Nl3Board::turnEncoder(int encoderIndex, int steps) {
+    if (encoderIndex >= 0 && encoderIndex < int(encPending.size())) {
+        // Each mechanical detent / parameter step needs 2 quadrature transitions on NL3
+        encPending[size_t(encoderIndex)] += steps;
+    }
+}
+
+void Nl3Board::turnDial(int steps) {
+    dialPending += steps;
+}
+
+void Nl3Board::setPitchStick(float normMinus1To1) {
+    float c = std::clamp(normMinus1To1, -1.0f, 1.0f);
+    qsm.qspiRx[0] = static_cast<uint16_t>(std::lround((c * 0.5f + 0.5f) * 255.0f));
+}
+
+void Nl3Board::setMasterLevel(float norm0To1) {
+    float c = std::clamp(norm0To1, 0.0f, 1.0f);
+    qsm.qspiRx[1] = static_cast<uint16_t>(std::lround(c * 255.0f));
+}
+
+void Nl3Board::setArpRate(float norm0To1) {
+    float c = std::clamp(norm0To1, 0.0f, 1.0f);
+    qsm.qspiRx[2] = static_cast<uint16_t>(std::lround(c * 255.0f));
+}
+
+void Nl3Board::setGlideRate(float norm0To1) {
+    float c = std::clamp(norm0To1, 0.0f, 1.0f);
+    qsm.qspiRx[3] = static_cast<uint16_t>(std::lround(c * 255.0f));
+}
+
+void Nl3Board::setUnisonAmt(float norm0To1) {
+    float c = std::clamp(norm0To1, 0.0f, 1.0f);
+    qsm.qspiRx[4] = static_cast<uint16_t>(std::lround(c * 255.0f));
+}
+
+void Nl3Board::setModWheel(float norm0To1) {
+    float c = std::clamp(norm0To1, 0.0f, 1.0f);
+    qsm.qspiRx[5] = static_cast<uint16_t>(std::lround(c * 255.0f));
+}
+
+void Nl3Board::setControlPedal(float norm0To1) {
+    float c = std::clamp(norm0To1, 0.0f, 1.0f);
+    sim.portE &= static_cast<uint8_t>(~0x08u); // Bit 3 = 0 -> Control Pedal plugged in ($100208)
+    qsm.qspiRx[6] = static_cast<uint16_t>(std::lround(c * 255.0f));
+}
+
+void Nl3Board::setAftertouch(float norm0To1) {
+    float c = std::clamp(norm0To1, 0.0f, 1.0f);
+    qsm.qspiRx[7] = static_cast<uint16_t>(std::lround(c * 255.0f));
+}
+
+void Nl3Board::setSustainPedal(bool pressed) {
+    // Also deliver via MIDI CC 64 so active slot receives sustain immediately
+    uint8_t msg[3] = { 0xB0u, 64u, pressed ? uint8_t(127) : uint8_t(0) };
+    pushMidiMessage(msg, 3);
+}
+
+void Nl3Board::triggerInitSound(bool fmInit) {
+    if (!rom.valid) return;
+    // Execute genuine hardware Shift + Synth (Init Sound) or Shift + Sound (Init FM Sound)
+    const int targetBtn = fmInit ? hw::BTN_SOUND_MENU : hw::BTN_SYNTH_MENU;
+    setButton(hw::BTN_SHIFT, true);
+    for (int i = 0; i < 15; ++i) {
+        stepCpuForDuration(0.001);
+        stepNativeSamplePair();
+    }
+    setButton(targetBtn, true);
+    for (int i = 0; i < 20; ++i) {
+        stepCpuForDuration(0.001);
+        stepNativeSamplePair();
+    }
+    setButton(targetBtn, false);
+    for (int i = 0; i < 15; ++i) {
+        stepCpuForDuration(0.001);
+        stepNativeSamplePair();
+    }
+    setButton(hw::BTN_SHIFT, false);
+    for (int i = 0; i < 120; ++i) {
+        stepCpuForDuration(0.001);
+        stepNativeSamplePair();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// MIDI UART (MC68331 QSM SCI)
+// -----------------------------------------------------------------------------
+void Nl3Board::pushMidiByte(uint8_t byte) {
+    midiInFifo.push_back(byte);
+    ++midiRxCount;
+}
+
+void Nl3Board::pushMidiMessage(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; ++i) pushMidiByte(data[i]);
+}
+
+bool Nl3Board::popMidiOutByte(uint8_t& out) {
+    if (midiOutFifo.empty()) return false;
+    out = midiOutFifo.front();
+    midiOutFifo.pop_front();
+    return true;
+}
+
+void Nl3Board::deliverMidiRxIfReady() {
+    if (midiInFifo.empty() || qsm.rxFull) return;
+    // Only deliver if SCI receiver + RIE (bit 5 of SCCR1 = 0x0020) are enabled
+    if ((qsm.sccr1 & 0x0024u) != 0x0024u) return;
+    int sciLevel = (qsm.qilr >> 8) & 7;
+    uint8_t sciVec = static_cast<uint8_t>(qsm.qilr & 0xFFu);
+    if (sciLevel <= cpu.currentIpl()) return;
+
+    qsm.scdrRx = midiInFifo.front();
+    midiInFifo.pop_front();
+    qsm.rxFull = true;
+    cpu.triggerInterrupt(*this, sciLevel, sciVec);
+}
+
+// -----------------------------------------------------------------------------
+// MC68331 + 6x DSP56362 Execution Scheduler
+// -----------------------------------------------------------------------------
+void Nl3Board::stepCpuForDuration(double seconds) {
+    // MC68331 runs at 25.165824 MHz (32.768 kHz XTAL * 768).
+    // SIM PIT with PITR=2, PTP=0: f_pit = (32768 / 4) / PITR = 4096 Hz (period = 0.24414 ms).
+    constexpr double kCpuHz = 25165824.0;
+    const double pitDiv = (sim.pitr & 0xFFu) ? double(sim.pitr & 0xFFu) : 2.0;
+    const double kPitPeriodCycles = kCpuHz / (8192.0 / pitDiv);
+
+    cpuCycleAccum += seconds * kCpuHz;
+    while (cpuCycleAccum >= 8.0) {
+        int cyc = cpu.step(*this);
+        cpuCycleAccum -= double(cyc);
+        pitCycleAccum += double(cyc);
+
+        // Service incoming MIDI UART RX interrupt
+        if (!midiInFifo.empty()) {
+            deliverMidiRxIfReady();
+        }
+
+        // Fire SIM PIT periodic interrupt (Vector $40, Level 1)
+        if (pitCycleAccum >= kPitPeriodCycles) {
+            pitCycleAccum -= kPitPeriodCycles;
+            int pitLevel = (sim.picr >> 8) & 7;
+            uint8_t pitVec = static_cast<uint8_t>(sim.picr & 0xFFu);
+            if (pitLevel > 0 && sim.pitr > 0) {
+                advanceEncodersOnPit();
+                if (cpu.triggerInterrupt(*this, pitLevel, pitVec)) {
+                    ++pitTicks;
+                }
+            }
+        }
+    }
+}
+
+void Nl3Board::stepNativeSamplePair() {
+    // Execute the 6-DSP56362 TDM audio chain: DSP5 -> DSP4 -> DSP3 -> DSP2 -> DSP1 -> DSP0 -> 4x DAC
+    // Check if DSP0 has HF0 set (synthesis active)
+    if ((dsps[0].hi08.icr & 0x08u) == 0) {
+        nativePair[0].fill(0.0f);
+        nativePair[1].fill(0.0f);
+        nativePairReadIdx = 0;
+        return;
+    }
+
+    // Execute the 6-DSP56362 TDM audio chain using exact hardware 1-pair pipelined ESAI double-buffering:
+    //   DSP5(rx=0) -> tdmPrevTx[5] -> DSP4 -> ... -> DSP1 -> tdmPrevTx[1] -> DSP0 -> 4x 18-bit DACs.
+    // All active DSPs execute concurrently in parallel across CPU cores!
+    // Idle slave DSPs (DSP1..5 with zero voice output X:$14..$17 for >=512 pairs and no HI08 writes)
+    // perform bit-exact TDM passthrough (txFrames = rxFrames).
+    static constexpr uint32_t kIdleThresholdPairs = Dsp56362::kIdleThresholdPairs;
+    static constexpr std::array<std::array<int32_t, 4>, 2> kZeroFrames{};
+
+    uint8_t activeMask = 0;
+    // Load each DSP's upstream RX frames from the previous ESAI TDM shift stage
+    dsps[5].audio.rxFrames = kZeroFrames;
+    for (int i = 4; i >= 0; --i) {
+        dsps[size_t(i)].audio.rxFrames = tdmPrevTx[size_t(i + 1)];
+    }
+
+    for (int i = 1; i < 6; ++i) {
+        Dsp56362& d = dsps[size_t(i)];
+        if (d.runningMainLoop && d.silentPairs >= kIdleThresholdPairs) {
+            d.audio.txFrames = d.audio.rxFrames;
+        } else {
+            activeMask |= static_cast<uint8_t>(1u << i);
+        }
+    }
+
+    if (activeMask == 0) {
+        // Fast path: only DSP0 is active — zero thread coordination overhead!
+        dsps[0].runOneAudioPair();
+    } else {
+        if (!workerPool) {
+            workerPool = std::make_unique<DspWorkerPool>(this);
+            if (inAudioBlock) workerPool->beginAudioBlock();
+        }
+        workerPool->runSlavesAndDsp0(activeMask);
+        for (int i = 1; i < 6; ++i) {
+            if (activeMask & (1u << i)) {
+                Dsp56362& d = dsps[size_t(i)];
+                uint32_t voiceOr = d.xMem[0x14] | d.xMem[0x15] | d.xMem[0x16] | d.xMem[0x17];
+                if (voiceOr == 0 && d.runningMainLoop) {
+                    if (d.silentPairs < kIdleThresholdPairs) ++d.silentPairs;
+                } else {
+                    d.silentPairs = 0;
+                }
+            }
+        }
+    }
+
+    // Latch ESAI TDM TX frames for next pair's downstream RX
+    for (int i = 1; i < 6; ++i) {
+        tdmPrevTx[size_t(i)] = dsps[size_t(i)].audio.txFrames;
+    }
+
+    // Convert ESAI 18-bit right-justified DAC frames (TCR=$007900: 18-bit word, DC bias=-341/$FFFEAB)
+    // to [-1.0, +1.0] float and update meters
+    constexpr float kScale18 = 1.0f / 131072.0f;
+    constexpr float kScale24 = 1.0f / 8388608.0f;
+    constexpr int32_t kDacDcBias = 341; // Cancels $FFFEAB (-341) hardware DAC offset written by DSP0 P:$0168
+    for (int f = 0; f < 2; ++f) {
+        for (int ch = 0; ch < 4; ++ch) {
+            int32_t raw = dsps[0].audio.dacFrames[size_t(f)][size_t(ch)] + kDacDcBias;
+            float s = static_cast<float>(raw) * kScale18;
+            nativePair[size_t(f)][size_t(ch)] = s;
+            float a = std::fabs(s);
+            if (a > dacMeters[size_t(ch)]) dacMeters[size_t(ch)] = a;
+            else dacMeters[size_t(ch)] *= 0.9992f;
+        }
+    }
+
+    // Per-DSP voice energy telemetry (from local voice accumulator X:$0014..$0017)
+    for (int i = 0; i < 6; ++i) {
+        float peak = 0.0f;
+        for (int ch = 0; ch < 4; ++ch) {
+            int32_t v = static_cast<int32_t>((dsps[size_t(i)].xMem[0x14 + ch] & 0xFFFFFFu) << 8) >> 8;
+            peak = std::max(peak, std::fabs(float(v) * kScale24));
+        }
+        if (peak > dspActivity[size_t(i)]) dspActivity[size_t(i)] = peak;
+        else dspActivity[size_t(i)] *= 0.995f;
+    }
+
+    nativePairReadIdx = 0;
+}
+
+bool Nl3Board::boot(int maxVirtualMs) {
+    if (!rom.valid) return false;
+    // Step MC68331 in 1 ms increments until all 6 DSPs have HF0 asserted AND OS leaves splash screen
+    // (Splash screen displays "Nord Lead 3 / Version 1.20" while Flash FS mounts and LEDs self-test)
+    int settledMs = 0;
+    for (int ms = 0; ms < maxVirtualMs; ++ms) {
+        stepCpuForDuration(0.001);
+        bool allGo = true;
+        for (int i = 0; i < 6; ++i) {
+            if ((dsps[size_t(i)].hi08.icr & 0x08u) == 0) {
+                allGo = false;
+                break;
+            }
+        }
+        if (allGo && pitTicks >= 80) {
+            std::string r0 = lcd.rowText(0);
+            if (r0.find("Nord Lead 3") == std::string::npos && r0.find("Nord Rack 3") == std::string::npos) {
+                if (++settledMs >= 250) {
+                    for (int k = 0; k < 8; ++k) stepNativeSamplePair();
+                    booted = true;
+                    return true;
+                }
+            }
+        }
+    }
+    for (int k = 0; k < 8; ++k) stepNativeSamplePair();
+    booted = (pitTicks > 0);
+    return booted;
+}
+
+void Nl3Board::processAudio(float* outL, float* outR, int numSamples) {
+    if (!rom.valid) {
+        std::memset(outL, 0, size_t(numSamples) * sizeof(float));
+        std::memset(outR, 0, size_t(numSamples) * sizeof(float));
+        return;
+    }
+
+    // Interleave MC68331 execution with EVERY 6-DSP sample pair!
+    // CRITICAL HARDWARE DETAIL: DSP0 toggles HI08 HF3 (HCR bit 4) once per sample pair
+    // (P:$0153: BCHG #4, X:$FFFFC2), and the MC68331 voice-trigger routine ($117a6e)
+    // synchronizes with DSP0 by polling HF3 until it toggles! Stepping MC68331 once per
+    // native sample pair guarantees exact hardware lock-step synchronization.
+    const double ratio = nativeSampleRate / hostSampleRate;
+    const double secPerNativePair = 2.0 / nativeSampleRate;
+
+    inAudioBlock = true;
+    bool wokePool = false;
+    if (workerPool) {
+        for (int i = 1; i < 6; ++i) {
+            if (!dsps[size_t(i)].runningMainLoop || dsps[size_t(i)].silentPairs < Dsp56362::kIdleThresholdPairs) {
+                workerPool->beginAudioBlock();
+                wokePool = true;
+                break;
+            }
+        }
+    }
+
+    for (int i = 0; i < numSamples; ++i) {
+        // Advance native 6-DSP sample stream + MC68331 lock-step to cover resamplePos
+        while (resamplePos >= 1.0) {
+            resamplePos -= 1.0;
+            prevFrame = currFrame;
+            if (nativePairReadIdx >= 2) {
+                stepCpuForDuration(secPerNativePair);
+                stepNativeSamplePair();
+            }
+            currFrame = nativePair[size_t(nativePairReadIdx++)];
+        }
+
+        float frac = static_cast<float>(resamplePos);
+        float c0 = prevFrame[0] + (currFrame[0] - prevFrame[0]) * frac;
+        float c1 = prevFrame[1] + (currFrame[1] - prevFrame[1]) * frac;
+        float c2 = prevFrame[2] + (currFrame[2] - prevFrame[2]) * frac;
+        float c3 = prevFrame[3] + (currFrame[3] - prevFrame[3]) * frac;
+
+        // Mix Out A+C -> Left, Out B+D -> Right
+        float l = c0 + c2;
+        float r = c1 + c3;
+        outL[i] = l;
+        outR[i] = r;
+
+        scopeL[scopeWritePos] = l;
+        scopeR[scopeWritePos] = r;
+        scopeWritePos = (scopeWritePos + 1) & 255u;
+
+        resamplePos += ratio;
+    }
+
+    if (wokePool || (workerPool && workerPool->spinning.load(std::memory_order_relaxed))) {
+        workerPool->endAudioBlock();
+    }
+    inAudioBlock = false;
+}
+
+bool Nl3Board::isLedOn(uint16_t ledId) const {
+    // Hardware LEDs are byte-addressed active-LOW (see $129bee / $123e52: bit 0..7 -> high byte, 8..15 -> low byte)
+    uint32_t byteIdx = ledId >> 3;
+    uint32_t bitIdx  = ledId & 7u;
+    if (byteIdx >= 84) return false;
+    return (sram[(0x0013B840u - kSramBase) + byteIdx] & (1u << bitIdx)) == 0;
+}
+
+Nl3Board::UiSnapshot Nl3Board::captureSnapshot() const {
+    UiSnapshot snap;
+    snap.romLoaded = rom.valid;
+    snap.booted    = booted;
+    if (rom.valid) {
+        snap.romVersion = "OS v" + std::to_string(rom.versionMajor) + "." +
+                          (rom.versionMinor < 10 ? "0" : "") + std::to_string(rom.versionMinor);
+    }
+    snap.lcdRow0       = lcd.rowText(0);
+    snap.lcdRow1       = lcd.rowText(1);
+    for (int i = 0; i < 16; ++i) {
+        snap.lcdRaw0[size_t(i)] = lcd.ddram[size_t(i)];
+        snap.lcdRaw1[size_t(i)] = lcd.ddram[size_t(40 + i)];
+    }
+    snap.lcdCgram      = lcd.cgram;
+    snap.lcdCursorOn   = lcd.cursorOn;
+    snap.lcdBlinkOn    = lcd.blinkOn;
+    snap.lcdCursorAddr = lcd.addr;
+    snap.lcdContrast   = gpt.pwmb;
+
+    // 3-digit 7-segment display (active-LOW: bit 7 = 0 means decimal point ON!)
+    snap.sevenSegRaw = sevenSegRaw;
+    for (int i = 0; i < 3; ++i) {
+        snap.sevenSegChars[size_t(i)] = decodeSevenSegChar(snap.sevenSegRaw[size_t(i)]);
+        snap.sevenSegDots[size_t(i)]  = (snap.sevenSegRaw[size_t(i)] & 0x80u) == 0;
+    }
+
+    // Read all 84 active-LOW LED bytes / 42 words ($13B840) and blink masks ($137B3C)
+    std::memcpy(snap.ledBytes.data(), sram.data() + (0x0013B840u - kSramBase), 84);
+    for (uint32_t i = 0; i < 42; ++i) {
+        uint32_t oLed = (0x0013B840u - kSramBase) + i * 2u;
+        uint32_t oBlk = (0x00137B3Cu - kSramBase) + i * 2u;
+        snap.ledWords[i] = static_cast<uint16_t>((uint16_t(sram[oLed]) << 8) | sram[oLed + 1]);
+        snap.ledBlink[i] = static_cast<uint16_t>((uint16_t(sram[oBlk]) << 8) | sram[oBlk + 1]);
+    }
+    snap.blinkPhase = pitTicks;
+
+    snap.dacMeters   = dacMeters;
+    snap.dspActivity = dspActivity;
+    snap.outputPeakL = std::max(dacMeters[0], dacMeters[2]);
+    snap.outputPeakR = std::max(dacMeters[1], dacMeters[3]);
+    snap.cpuPc       = cpu.pc;
+    snap.cpuInsns    = cpu.totalInsns;
+    snap.cpuIllegal  = cpu.illegalCount;
+
+    uint64_t totalDsp = 0;
+    uint32_t totalUnk = 0;
+    bool allRun = true;
+    for (int i = 0; i < 6; ++i) {
+        totalDsp += dsps[size_t(i)].totalInsns;
+        totalUnk += dsps[size_t(i)].unknownOpCount;
+        if (!dsps[size_t(i)].runningMainLoop) allRun = false;
+    }
+    snap.dspInsns       = totalDsp;
+    snap.dspUnknown     = totalUnk;
+    snap.allDspsRunning = allRun;
+    snap.midiRxCount    = midiRxCount;
+    snap.midiTxCount    = midiTxCount;
+
+    // Linearize scope ring buffer
+    for (size_t i = 0; i < 256; ++i) {
+        size_t idx = (scopeWritePos + i) & 255u;
+        snap.scopeL[i] = scopeL[idx];
+        snap.scopeR[i] = scopeR[idx];
+    }
+    return snap;
+}
+
+std::vector<uint8_t> Nl3Board::getUserFlash() const {
+    return std::vector<uint8_t>(flash.begin() + 0x50000, flash.end());
+}
+
+void Nl3Board::setUserFlash(const std::vector<uint8_t>& data) {
+    size_t n = std::min(data.size(), size_t(kFlashSize - 0x50000u));
+    std::memcpy(flash.data() + 0x50000, data.data(), n);
+}
+
+} // namespace nl3

@@ -1,0 +1,16 @@
+build/
+build-*/
+*.exe
+*.dll
+*.vst3
+*.pdb
+*.obj
+*.lib
+*.exp
+*.bin
+*.rom
+*.syx
+*.zip
+!docs/screenshots/*.png
+.DS_Store
+Thumbs.db
