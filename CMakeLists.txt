@@ -83,6 +83,17 @@ if(OPENNL3_BUILD_PLUGIN)
         AU_MAIN_TYPE kAudioUnitType_MusicDevice
         MICROPHONE_PERMISSION_ENABLED FALSE)
 
+    juce_add_binary_data(OpenNL3Fonts
+        NAMESPACE nl3fonts
+        HEADER_NAME Nl3Fonts.h
+        SOURCES
+            fonts/ArchivoCondensed-Bold.ttf
+            fonts/ArchivoSemiCondensed-Bold.ttf
+            fonts/JetBrainsMono-Medium.ttf
+            fonts/Jost-Medium.ttf
+            fonts/Jost-SemiBold.ttf
+            fonts/Michroma-Regular.ttf)
+
     set(OPENNL3_PLUGIN_SOURCES
         src/PluginProcessor.cpp
         src/PluginEditor.cpp
@@ -101,6 +112,7 @@ if(OPENNL3_BUILD_PLUGIN)
     target_link_libraries(OpenNL3
         PRIVATE
             nl3_core
+            OpenNL3Fonts
             juce::juce_audio_utils
         PUBLIC
             juce::juce_recommended_config_flags)
@@ -120,6 +132,7 @@ if(OPENNL3_BUILD_PLUGIN)
             JUCE_MODAL_LOOPS_PERMITTED=1)
         target_link_libraries(OpenNL3Shot PRIVATE
             nl3_core
+            OpenNL3Fonts
             juce::juce_audio_utils
             juce::juce_recommended_config_flags)
     endif()
