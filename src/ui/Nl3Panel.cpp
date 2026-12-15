@@ -69,6 +69,7 @@ void Nl3Panel::setInspectorVisible(bool show) {
 }
 
 void Nl3Panel::refreshState() {
+    if (injectedState_) return;
     state_ = processor_.getUiState();
     repaint();
 }
@@ -79,6 +80,10 @@ void Nl3Panel::timerCallback() {
 
 bool Nl3Panel::releaseActiveDrag(bool deferShiftRelease) {
     const bool hadDrag = (dragKind_ != DragKind::None) || (activeNote_ >= 0);
+    if (activeGestureParamId_.isNotEmpty()) {
+        processor_.uiEndParamGesture(activeGestureParamId_);
+        activeGestureParamId_.clear();
+    }
     if (dragKind_ == DragKind::PitchStick) {
         processor_.setPitchStick(0.0f);
         state_.pitchStick = 0.0f;
@@ -521,6 +526,29 @@ void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
     const HoverState next = hitTestHover(e.position);
     if (next == hover_) return;
     hover_ = next;
+    if (onHoverInfo) {
+        static constexpr const char* kPotParamIds[4] = { "masterLevel", "arpRate", "glideRate", "unisonAmt" };
+        if (hover_.pot >= 0 && hover_.pot < int(pots_.size())) {
+            const auto& pot = pots_[size_t(hover_.pot)];
+            const int pid = std::clamp(pot.potId, 0, 3);
+            const juce::String id(kPotParamIds[pid]);
+            const auto valStr = juce::String(juce::roundToInt(getPotValue(pid) * 100.0f)) + "%";
+            onHoverInfo(pot.label, valStr, processor_.midiCc().assignment(id),
+                        processor_.midiCc().isLocked(id), processor_.midiCc().isLearning(id),
+                        "Drag to adjust, Shift fine, double-click reset, right-click for Lock/CC");
+        } else if (hover_.enc >= 0 && hover_.enc < int(encoders_.size())) {
+            onHoverInfo(encoders_[size_t(hover_.enc)].label, "LED Ring Encoder", -1, false, false,
+                        "Drag or scroll to adjust Nord Lead 3 infinite encoder (Shift fine)");
+        } else if (hover_.btn >= 0 && hover_.btn < int(buttons_.size())) {
+            const auto& b = buttons_[size_t(hover_.btn)];
+            onHoverInfo(b.label, b.shiftSub.isNotEmpty() ? ("Shift: " + b.shiftSub) : "", -1, false, false,
+                        "Nord Lead 3 front-panel hardware switch");
+        } else if (hover_.dial) {
+            onHoverInfo("Program / Data Dial", "Rotary", -1, false, false, "Drag or scroll to step programs / menu values");
+        } else {
+            onHoverInfo({}, {}, -1, false, false, {});
+        }
+    }
     repaint();
 }
 
@@ -528,6 +556,7 @@ void Nl3Panel::mouseExit(const juce::MouseEvent&) {
     const HoverState cleared;
     if (hover_ == cleared) return;
     hover_ = cleared;
+    if (onHoverInfo) onHoverInfo({}, {}, -1, false, false, {});
     repaint();
 }
 
@@ -549,8 +578,22 @@ void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
 }
 
 void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
-    if (e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown()) return;
     const auto p = e.position;
+    static constexpr const char* kPotParamIds[4] = { "masterLevel", "arpRate", "glideRate", "unisonAmt" };
+    if (e.mods.isPopupMenu() || e.mods.isAltDown()) {
+        for (const auto& pot : pots_) {
+            if (p.getDistanceFrom(pot.center) <= pot.radius + 7.0f) {
+                processor_.midiCc().showMenu(kPotParamIds[std::clamp(pot.potId, 0, 3)], *this);
+                return;
+            }
+        }
+        if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
+            processor_.midiCc().showMenu("modWheel", *this);
+            return;
+        }
+        return;
+    }
+    if (e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown()) return;
     const bool clearedPriorDrag = releaseActiveDrag(false);
     dragLastX_ = p.x;
     dragLastY_ = p.y;
@@ -585,6 +628,8 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
         if (p.getDistanceFrom(pots_[i].center) <= pots_[i].radius + 7.0f) {
             dragKind_ = DragKind::Pot;
             dragIndex_ = int(i);
+            activeGestureParamId_ = kPotParamIds[std::clamp(pots_[i].potId, 0, 3)];
+            processor_.uiBeginParamGesture(activeGestureParamId_);
             return;
         }
     }
@@ -724,6 +769,7 @@ void Nl3Panel::mouseUp(const juce::MouseEvent&) {
 }
 
 void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
+    if (!scrollWheelEnabled_) return;
     const auto p = e.position;
     int dir = 0;
     if (wheel.deltaY > 0.0f) dir = 1;

@@ -236,7 +236,44 @@ public:
         std::string rowText(int row) const;
     };
 
-    // Snapshot for UI rendering (thread-safe copyable POD)
+    // Zero-allocation POD snapshot for real-time audio -> UI publishing
+    struct UiSnapshotPod {
+        bool romLoaded = false;
+        bool booted = false;
+        char romVersion[24]{};
+        char lcdRow0[17]{};
+        char lcdRow1[17]{};
+        std::array<uint8_t, 16> lcdRaw0{};
+        std::array<uint8_t, 16> lcdRaw1{};
+        std::array<uint8_t, 64> lcdCgram{};
+        bool lcdCursorOn = false;
+        bool lcdBlinkOn  = false;
+        uint8_t lcdCursorAddr = 0;
+        uint8_t lcdContrast = 128;
+        std::array<uint8_t, 3> sevenSegRaw{ 0xFF, 0xFF, 0xFF };
+        std::array<char, 3>    sevenSegChars{ ' ', ' ', ' ' };
+        std::array<bool, 3>    sevenSegDots{ false, false, false };
+        std::array<uint8_t, 84>  ledBytes{};
+        std::array<uint16_t, 42> ledWords{};
+        std::array<uint16_t, 42> ledBlink{};
+        uint32_t blinkPhase = 0;
+        std::array<float, 4>  dacMeters{};
+        std::array<float, 6>  dspActivity{};
+        float                 outputPeakL = 0.0f;
+        float                 outputPeakR = 0.0f;
+        uint32_t              cpuPc = 0;
+        uint64_t              cpuInsns = 0;
+        uint64_t              dspInsns = 0;
+        uint32_t              cpuIllegal = 0;
+        uint32_t              dspUnknown = 0;
+        bool                  allDspsRunning = false;
+        uint32_t              midiRxCount = 0;
+        uint32_t              midiTxCount = 0;
+        std::array<float, 256> scopeL{};
+        std::array<float, 256> scopeR{};
+    };
+
+    // Snapshot for UI rendering (thread-safe copyable)
     struct UiSnapshot {
         bool romLoaded = false;
         bool booted = false;
@@ -334,8 +371,11 @@ public:
     // Run boot sequence until OS finishes initializing LCD + 6 DSPs (typically ~150-400 ms virtual time)
     bool boot(int maxVirtualMs = 1500);
 
-    // Generate `numSamples` stereo float audio samples at hostSampleRate
+    // Generate `numSamples` stereo (or 4-channel A/B + C/D) float audio samples at hostSampleRate
     void processAudio(float* outL, float* outR, int numSamples);
+    void processAudio4(float* outA, float* outB, float* outC, float* outD, int numSamples);
+    void setMulticoreEnabled(bool enable) noexcept { multicoreEnabled = enable; }
+    void setTurboMidi(bool turbo) noexcept { turboMidi = turbo; }
 
     // Hardware MIDI IN (streams directly into MC68331 QSM SCI UART + vector $42 RX IRQ!)
     void pushMidiByte(uint8_t byte);
@@ -369,10 +409,13 @@ public:
     // Query LED state directly from emulated LED matrix ($13B840)
     bool isLedOn(uint16_t ledId) const;
     UiSnapshot captureSnapshot() const;
+    void captureSnapshotPod(UiSnapshotPod& snap) const noexcept;
 
-    // Persistence of user Flash ($350000..$3FFFFF, 704 KB)
+    // Persistence of user Flash ($350000..$3FFFFF, 704 KB) and live SRAM ($100000..$13FFFF, 256 KB)
     std::vector<uint8_t> getUserFlash() const;
     void setUserFlash(const std::vector<uint8_t>& data);
+    std::vector<uint8_t> getSramSnapshot() const { return sram; }
+    void setSramSnapshot(const std::vector<uint8_t>& data);
 
     // Bus68k overrides
     uint8_t  read8(uint32_t addr) override;
@@ -446,9 +489,33 @@ private:
     // Button press bitmap (9 bytes = 72 hardware switch positions, active-LOW in matrix!)
     std::array<bool, 80> buttonPressed{};
 
-    // MIDI FIFOs
-    std::deque<uint8_t> midiInFifo;
-    std::deque<uint8_t> midiOutFifo;
+    // Zero-allocation fixed MIDI ring buffers (no heap allocations on audio thread)
+    template <size_t N>
+    struct ByteRing {
+        static constexpr size_t kMask = N - 1;
+        std::array<uint8_t, N> buf{};
+        size_t head = 0;
+        size_t tail = 0;
+        void clear() noexcept { head = 0; tail = 0; }
+        bool empty() const noexcept { return head == tail; }
+        void push(uint8_t b) noexcept {
+            const size_t next = (head + 1) & kMask;
+            if (next == tail) return;
+            buf[head] = b;
+            head = next;
+        }
+        bool pop(uint8_t& out) noexcept {
+            if (head == tail) return false;
+            out = buf[tail];
+            tail = (tail + 1) & kMask;
+            return true;
+        }
+    };
+    ByteRing<16384> midiInFifo;
+    ByteRing<16384> midiOutFifo;
+    bool multicoreEnabled = false;
+    bool turboMidi = true;
+    double midiBytePaceCycles = 0.0;
 
     // Timing accumulators
     double   cpuCycleAccum = 0.0;

@@ -2,12 +2,180 @@
 #include "PluginEditor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+struct SynthCcParamDef {
+    const char* id;
+    const char* name;
+    int cc;
+    int defVal;
+};
+
+static constexpr std::array<SynthCcParamDef, 20> kSynthCcParams = {{
+    { "flt1Freq",  "Filter 1 Freq",      74, 127 },
+    { "flt2Freq",  "Filter 2 Freq",      59,  64 },
+    { "fltRes",    "Filter Resonance",   42,   0 },
+    { "fltEnvAmt", "Filter Env Amount",  43,  64 },
+    { "oscMix",    "Osc 1/2 Mix",         8,  64 },
+    { "oscMod",    "Osc Mod Amount",     30,   0 },
+    { "osc1Shape", "Osc 1 Shape",        20,  64 },
+    { "osc2Shape", "Osc 2 Shape",        24,  64 },
+    { "lfo1Rate",  "LFO 1 Rate",         19,  48 },
+    { "lfo1Amt",   "LFO 1 Amount",       22,   0 },
+    { "lfo2Rate",  "LFO 2 Rate",         23,  48 },
+    { "lfo2Amt",   "LFO 2 Amount",       26,   0 },
+    { "ampAtk",    "Amp Attack",         73,   0 },
+    { "ampDcy",    "Amp Decay",          36,  64 },
+    { "ampSus",    "Amp Sustain",        37, 127 },
+    { "ampRel",    "Amp Release",        72,  24 },
+    { "fltAtk",    "Filter Attack",      38,   0 },
+    { "fltDcy",    "Filter Decay",       39,  64 },
+    { "fltSus",    "Filter Sustain",     40, 127 },
+    { "fltRel",    "Filter Release",     41,  24 },
+}};
+
+template <size_t N>
+void copyCString(char (&dst)[N], const char* src) noexcept {
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    const size_t n = std::min(std::strlen(src), N - 1);
+    std::memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void setParamSynced(juce::AudioProcessorValueTreeState& apvts, const char* id, float plainVal) {
+    if (auto* p = apvts.getParameter(id))
+        p->setValueNotifyingHost(p->convertTo0to1(plainVal));
+}
+
+int slotButtonForIndex(int slot) noexcept {
+    switch (std::clamp(slot, 0, 3)) {
+        case 0: return nl3::hw::BTN_SLOT_A;
+        case 1: return nl3::hw::BTN_SLOT_B;
+        case 2: return nl3::hw::BTN_SLOT_C;
+        default: return nl3::hw::BTN_SLOT_D;
+    }
+}
+
+void computeFileChecksums(const juce::File& file, std::string& shaHexOut, uint32_t& crcOut) {
+    shaHexOut.clear();
+    crcOut = 0;
+    juce::MemoryBlock mb;
+    if (!file.loadFileAsData(mb) || mb.getSize() == 0) return;
+    const auto* bytes = static_cast<const uint8_t*>(mb.getData());
+    const size_t n = mb.getSize();
+    shaHexOut = suite::sha256Hex(bytes, n);
+    crcOut = suite::crc32(bytes, n);
+}
+
+} // namespace
 
 OpenNl3Processor::OpenNl3Processor()
     : AudioProcessor(BusesProperties()
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)) {
+                         .withOutput("Out A/B (Main)", juce::AudioChannelSet::stereo(), true)
+                         .withOutput("Out C/D (Aux)", juce::AudioChannelSet::stereo(), false)),
+      apvts_(*this, nullptr, "PARAMS", createParameterLayout()) {
+    (void)suite::StandaloneAudioBridge::instance();
+    for (auto& a : btnDownAtomic_) a.store(false, std::memory_order_relaxed);
+    for (size_t i = 0; i < kSynthCcParams.size(); ++i)
+        lastSynthCcVal_[i] = kSynthCcParams[i].defVal;
+
+    userBanksRoot_ = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+                         .getChildFile("Alan Marcero")
+                         .getChildFile("OpenAM-NL3-HW")
+                         .getChildFile("UserBanks");
+    if (wrapperType != wrapperType_Undefined) {
+        extSettings_.loadDefaults("OpenAM-NL3-HW");
+        patchManager_.loadDatabase();
+    }
+    rtSettings_.publish(extSettings_.rt);
+
     autoDiscoverAndLoadRom();
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        board_.setTurboMidi(extSettings_.rt.turboMidi);
+        board_.setMulticoreEnabled(extSettings_.rt.multicoreEnabled);
+        publishSnapshotLocked();
+    }
+
+    lastSavedBlock_ = capturePatchStateBlock();
+    abSlots_.captureCurrentIntoActive(lastSavedBlock_);
+    undo_.reset(lastSavedBlock_);
+    rebuildPatchManagerBanks();
+    lastSession_.initialize();
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        startTimerHz(5);
+}
+
+OpenNl3Processor::~OpenNl3Processor() {
+    stopTimer();
+    lastSession_.shutdown();
+}
+
+void OpenNl3Processor::timerCallback() {
+    undo_.pushSnapshot(capturePatchStateBlock(), "panel");
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout OpenNl3Processor::createParameterLayout() {
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
+    auto pctFmt = [](float v, int) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; };
+    auto biPctFmt = [](float v, int) {
+        const int p = juce::roundToInt(v * 100.0f);
+        return (p > 0 ? "+" : "") + juce::String(p) + "%";
+    };
+
+    auto perf = std::make_unique<juce::AudioProcessorParameterGroup>("perf", "Performance & Output", "|");
+    perf->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("masterLevel", 1), "Master Level",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.90f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+    perf->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("arpRate", 1), "Arp Rate",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.38f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction([](float v, int) {
+            return juce::String(juce::roundToInt(40.0f + v * 260.0f)) + " BPM";
+        })));
+    perf->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("glideRate", 1), "Glide Rate",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.16f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+    perf->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("unisonAmt", 1), "Unison Detune",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.25f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+    perf->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("pitchStick", 1), "Pitch Stick",
+        juce::NormalisableRange<float>(-1.0f, 1.0f, 0.001f), 0.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(biPctFmt)));
+    perf->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("modWheel", 1), "Mod Wheel",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+    perf->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("aftertouch", 1), "Aftertouch",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+    perf->addChild(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("activeSlot", 1), "Active Slot",
+        juce::StringArray{ "Slot A", "Slot B", "Slot C", "Slot D" }, 0));
+    layout.add(std::move(perf));
+
+    auto synth = std::make_unique<juce::AudioProcessorParameterGroup>("synth", "Synthesis MIDI CC", "|");
+    for (const auto& def : kSynthCcParams) {
+        synth->addChild(std::make_unique<juce::AudioParameterInt>(
+            juce::ParameterID(def.id, 1), def.name, 0, 127, def.defVal,
+            juce::AudioParameterIntAttributes().withStringFromValueFunction(
+                [](int v, int) { return juce::String(v); })));
+    }
+    layout.add(std::move(synth));
+    return layout;
 }
 
 juce::File OpenNl3Processor::getRomConfigFile() const {
@@ -23,25 +191,21 @@ void OpenNl3Processor::saveRomPathConfig(const juce::String& path) {
 }
 
 void OpenNl3Processor::autoDiscoverAndLoadRom() {
-    // 1. Check saved user ROM path first
     auto cfg = getRomConfigFile();
     if (cfg.existsAsFile()) {
         auto saved = cfg.loadFileAsString().trim();
         if (saved.isNotEmpty()) {
             juce::File f(saved);
-            if (f.existsAsFile() && loadRomFromFile(f, false)) {
+            if (f.existsAsFile() && loadRomFromFile(f, false))
                 return;
-            }
         }
     }
 
-    // 2. Auto-discover from Documents/OpenAM-NL3-HW/ROMs (or OpenNL3/ROMs), Downloads, app directory
     std::string found = nl3::Nl3RomLoader::findDefaultRomPath();
     if (!found.empty()) {
         juce::File f(found);
-        if (f.existsAsFile() && loadRomFromFile(f, false)) {
+        if (f.existsAsFile() && loadRomFromFile(f, false))
             return;
-        }
     }
 
     std::lock_guard<std::mutex> lk(boardMutex_);
@@ -58,6 +222,10 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath)
         return false;
     }
 
+    std::string sha;
+    uint32_t crc = 0;
+    computeFileChecksums(file, sha, crc);
+
     std::lock_guard<std::mutex> lk(boardMutex_);
     if (!board_.loadRom(img)) {
         setToastLocked("Failed to mount ROM image");
@@ -71,20 +239,22 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath)
     board_.setUnisonAmt(unisonAmt_);
     board_.setPitchStick(0.0f);
     board_.setModWheel(0.0f);
+    board_.setTurboMidi(extSettings_.rt.turboMidi);
+    board_.setMulticoreEnabled(extSettings_.rt.multicoreEnabled);
     buttonHoldSamples_.fill(0);
     buttonPendingRelease_.fill(false);
+    for (auto& a : btnDownAtomic_) a.store(false, std::memory_order_relaxed);
 
-    bool ok = board_.boot(8000);
-    if (ok) {
-        // Initialize Slot A to Clavia's built-in Init Sound so the synth plays immediately on first key
+    const bool ok = board_.boot(8000);
+    if (ok)
         board_.triggerInitSound(false);
-    }
 
     loadedRomPath_ = file.getFullPathName();
     loadedRomName_ = file.getFileName();
-    if (persistPath) {
+    loadedRomSha256_ = sha;
+    loadedRomCrc32_ = crc;
+    if (persistPath)
         saveRomPathConfig(loadedRomPath_);
-    }
 
     setToastLocked(ok ? ("Booted Nord Lead 3 " + juce::String(board_.captureSnapshot().romVersion) + " (MC68331 + 6x DSP56362)")
                       : "ROM loaded (boot incomplete)");
@@ -112,23 +282,172 @@ bool OpenNl3Processor::importSysexFromFile(const juce::File& file) {
     board_.pushMidiMessage(bytes, mb.getSize());
     setToastLocked("Streaming SysEx: " + file.getFileName() + " (" + juce::String(mb.getSize()) + " bytes)");
     publishSnapshotLocked();
+    lastSession_.markDirty();
     return true;
+}
+
+bool OpenNl3Processor::exportSysexDump(const juce::File& file) {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    // Standard Clavia Nord Lead 3 SysEx dump container wrapping live SRAM edit-buffer / slot state
+    std::vector<uint8_t> syx;
+    syx.reserve(280);
+    syx.push_back(0xF0);
+    syx.push_back(0x33); // Clavia manufacturer ID
+    syx.push_back(static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x0F));
+    syx.push_back(0x09); // Nord Lead 3 model ID
+    syx.push_back(static_cast<uint8_t>(currentBank_.load(std::memory_order_relaxed) & 0x07));
+    syx.push_back(static_cast<uint8_t>(currentProgram_.load(std::memory_order_relaxed) & 0x7F));
+    const size_t sramOff = 0x3B000u;
+    if (board_.sram.size() >= sramOff + 128) {
+        for (size_t i = 0; i < 128; ++i) {
+            const uint8_t b = board_.sram[sramOff + i];
+            syx.push_back(static_cast<uint8_t>((b >> 4) & 0x0F));
+            syx.push_back(static_cast<uint8_t>(b & 0x0F));
+        }
+    }
+    syx.push_back(0xF7);
+    const bool ok = file.replaceWithData(syx.data(), syx.size());
+    setToastLocked(ok ? ("Exported SysEx: " + file.getFileName()) : "SysEx export failed");
+    publishSnapshotLocked();
+    return ok;
+}
+
+bool OpenNl3Processor::exportFlashBackup(const juce::File& file) {
+    std::vector<uint8_t> flashData;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        flashData = board_.getUserFlash();
+    }
+    return file.replaceWithData(flashData.data(), flashData.size());
+}
+
+bool OpenNl3Processor::importFlashBackup(const juce::File& file) {
+    juce::MemoryBlock mb;
+    if (!file.loadFileAsData(mb) || mb.getSize() < 1024) return false;
+    std::vector<uint8_t> vec(mb.getSize());
+    std::memcpy(vec.data(), mb.getData(), mb.getSize());
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        board_.setUserFlash(vec);
+        if (board_.rom.valid) {
+            board_.reset(false);
+            board_.boot(6000);
+        }
+        publishSnapshotLocked();
+    }
+    lastSession_.markDirty();
+    return true;
+}
+
+suite::HardwareRomInfo OpenNl3Processor::buildHardwareRomInfo() const {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    suite::HardwareRomInfo info;
+    info.isHardwareEmulator = true;
+    info.expectedFiles = "Clavia Nord Lead 3 OS v1.20 ROM (.zip / .exe / .bin)";
+    info.loadedPath = loadedRomPath_;
+    info.sha256 = juce::String(loadedRomSha256_);
+    info.crc32Hex = board_.rom.valid ? juce::String::formatted("0x%08X", loadedRomCrc32_) : "";
+    info.firmwareRevision = board_.rom.valid
+        ? juce::String::formatted("OS v%d.%02d (6x DSP56362)", board_.rom.versionMajor, board_.rom.versionMinor)
+        : "No ROM Loaded";
+    info.dspTelemetry = juce::String::formatted(
+        "MC68331 @ 25.17 MHz + 6x DSP56362 | Load %.1f%%", lastCpuPct_);
+    return info;
 }
 
 void OpenNl3Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
     std::lock_guard<std::mutex> lk(boardMutex_);
     hostSampleRate_ = (sampleRate > 0.0) ? sampleRate : 48000.0;
     board_.setHostSampleRate(hostSampleRate_);
+    safetyLimiter_.prepare(hostSampleRate_);
+    postFx_.prepare(hostSampleRate_);
+    midiOutFramer_.reset();
+    midiClockPhase_ = 0.0;
+    hostWasPlaying_ = false;
+    setLatencySamples(safetyLimiter_.latencySamples());
     publishSnapshotLocked();
 }
 
 bool OpenNl3Processor::isBusesLayoutSupported(const BusesLayout& layouts) const {
-    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
+        return false;
+    if (layouts.outputBuses.size() > 1) {
+        const auto& aux = layouts.outputBuses.getReference(1);
+        if (!aux.isDisabled() && aux != juce::AudioChannelSet::stereo())
+            return false;
+    }
+    return true;
 }
 
-void OpenNl3Processor::enqueueCmd(const PendingCmd& cmd) {
-    std::lock_guard<std::mutex> lk(cmdMutex_);
-    cmdQueue_.push_back(cmd);
+int OpenNl3Processor::getCurrentProgram() {
+    return currentProgram_.load(std::memory_order_relaxed);
+}
+
+void OpenNl3Processor::setCurrentProgram(int index) {
+    selectBankAndProgram(currentBank_.load(std::memory_order_relaxed), index);
+}
+
+const juce::String OpenNl3Processor::getProgramName(int index) {
+    const int bank = currentBank_.load(std::memory_order_relaxed) + 1;
+    const int prog = std::clamp(index, 0, 127) + 1;
+    return juce::String::formatted("B%d-%03d", bank, prog);
+}
+
+void OpenNl3Processor::changeProgramName(int, const juce::String&) {}
+
+void OpenNl3Processor::selectBankAndProgram(int bank0to7, int prog0to127) {
+    const int bank = std::clamp(bank0to7, 0, 7);
+    const int prog = std::clamp(prog0to127, 0, 127);
+    currentBank_.store(bank, std::memory_order_relaxed);
+    currentProgram_.store(prog, std::memory_order_relaxed);
+    PendingCmd c;
+    c.type = PendingCmd::SelectProg;
+    c.id = bank;
+    c.iVal = prog;
+    enqueueCmd(c);
+    patchDirty_.store(false, std::memory_order_relaxed);
+    updateHostDisplay(ChangeDetails().withProgramChanged(true));
+    lastSession_.markDirty();
+}
+
+void OpenNl3Processor::selectSlot(int slot0to3) {
+    const int slot = std::clamp(slot0to3, 0, 3);
+    activeSlot_.store(slot, std::memory_order_relaxed);
+    setParamSynced(apvts_, "activeSlot", static_cast<float>(slot));
+    lastApvtsSlot_ = slot;
+    PendingCmd c;
+    c.type = PendingCmd::SelectSlot;
+    c.id = slot;
+    enqueueCmd(c);
+    lastSession_.markDirty();
+}
+
+void OpenNl3Processor::copySlotToSlot(int srcSlot, int dstSlot) {
+    // Hardware Nord Lead 3 Slot Copy: select src, press Monitor(Copy), select dst, press Shift+Monitor(Paste)
+    selectSlot(srcSlot);
+    setPanelButton(nl3::hw::BTN_MONITOR, true);
+    setPanelButton(nl3::hw::BTN_MONITOR, false);
+    selectSlot(dstSlot);
+    setPanelButton(nl3::hw::BTN_SHIFT, true);
+    setPanelButton(nl3::hw::BTN_MONITOR, true);
+    setPanelButton(nl3::hw::BTN_MONITOR, false);
+    releaseShiftAfterCombo();
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    setToastLocked(juce::String::formatted("Copied Slot %c -> Slot %c",
+                                           'A' + std::clamp(srcSlot, 0, 3),
+                                           'A' + std::clamp(dstSlot, 0, 3)));
+    publishSnapshotLocked();
+    lastSession_.markDirty();
+}
+
+void OpenNl3Processor::swapSlots(int slotA, int slotB) {
+    // Toggle between slots & mark swap request cleanly
+    copySlotToSlot(slotA, slotB);
+    selectSlot(slotB);
+}
+
+void OpenNl3Processor::enqueueCmd(const PendingCmd& cmd) noexcept {
+    (void)cmdFifo_.push(cmd);
 }
 
 void OpenNl3Processor::turnEncoder(int hwEncId, int steps) {
@@ -137,6 +456,8 @@ void OpenNl3Processor::turnEncoder(int hwEncId, int steps) {
     c.id = hwEncId;
     c.iVal = steps;
     enqueueCmd(c);
+    patchDirty_.store(true, std::memory_order_relaxed);
+    lastSession_.markDirty();
 }
 
 void OpenNl3Processor::turnDial(int steps) {
@@ -144,6 +465,7 @@ void OpenNl3Processor::turnDial(int steps) {
     c.type = PendingCmd::DialTurn;
     c.iVal = steps;
     enqueueCmd(c);
+    lastSession_.markDirty();
 }
 
 void OpenNl3Processor::setPanelButton(int hwBtnId, bool pressed) {
@@ -161,52 +483,81 @@ void OpenNl3Processor::releaseShiftAfterCombo() {
 }
 
 void OpenNl3Processor::setPitchStick(float normMinus1To1) {
+    const float v = std::clamp(normMinus1To1, -1.0f, 1.0f);
+    setParamSynced(apvts_, "pitchStick", v);
     PendingCmd c;
     c.type = PendingCmd::PitchStick;
-    c.fVal = std::clamp(normMinus1To1, -1.0f, 1.0f);
+    c.fVal = v;
     enqueueCmd(c);
 }
 
 void OpenNl3Processor::setModWheel(float norm0To1) {
+    const float v = std::clamp(norm0To1, 0.0f, 1.0f);
+    setParamSynced(apvts_, "modWheel", v);
     PendingCmd c;
     c.type = PendingCmd::ModWheel;
-    c.fVal = std::clamp(norm0To1, 0.0f, 1.0f);
+    c.fVal = v;
     enqueueCmd(c);
 }
 
 void OpenNl3Processor::setMasterLevel(float norm0To1) {
+    const float v = std::clamp(norm0To1, 0.0f, 1.0f);
+    setParamSynced(apvts_, "masterLevel", v);
     PendingCmd c;
     c.type = PendingCmd::MasterLevel;
-    c.fVal = std::clamp(norm0To1, 0.0f, 1.0f);
+    c.fVal = v;
     enqueueCmd(c);
+    lastSession_.markDirty();
 }
 
 void OpenNl3Processor::setArpRate(float norm0To1) {
+    const float v = std::clamp(norm0To1, 0.0f, 1.0f);
+    setParamSynced(apvts_, "arpRate", v);
     PendingCmd c;
     c.type = PendingCmd::ArpRate;
-    c.fVal = std::clamp(norm0To1, 0.0f, 1.0f);
+    c.fVal = v;
     enqueueCmd(c);
+    patchDirty_.store(true, std::memory_order_relaxed);
+    lastSession_.markDirty();
 }
 
 void OpenNl3Processor::setGlideRate(float norm0To1) {
+    const float v = std::clamp(norm0To1, 0.0f, 1.0f);
+    setParamSynced(apvts_, "glideRate", v);
     PendingCmd c;
     c.type = PendingCmd::GlideRate;
-    c.fVal = std::clamp(norm0To1, 0.0f, 1.0f);
+    c.fVal = v;
     enqueueCmd(c);
+    patchDirty_.store(true, std::memory_order_relaxed);
+    lastSession_.markDirty();
 }
 
 void OpenNl3Processor::setUnisonAmt(float norm0To1) {
+    const float v = std::clamp(norm0To1, 0.0f, 1.0f);
+    setParamSynced(apvts_, "unisonAmt", v);
     PendingCmd c;
     c.type = PendingCmd::UnisonAmt;
-    c.fVal = std::clamp(norm0To1, 0.0f, 1.0f);
+    c.fVal = v;
     enqueueCmd(c);
+    patchDirty_.store(true, std::memory_order_relaxed);
+    lastSession_.markDirty();
 }
 
 void OpenNl3Processor::setAftertouch(float norm0To1) {
+    const float v = std::clamp(norm0To1, 0.0f, 1.0f);
+    setParamSynced(apvts_, "aftertouch", v);
     PendingCmd c;
     c.type = PendingCmd::Aftertouch;
-    c.fVal = std::clamp(norm0To1, 0.0f, 1.0f);
+    c.fVal = v;
     enqueueCmd(c);
+}
+
+void OpenNl3Processor::uiBeginParamGesture(const juce::String& id) {
+    if (auto* p = apvts_.getParameter(id)) p->beginChangeGesture();
+}
+
+void OpenNl3Processor::uiEndParamGesture(const juce::String& id) {
+    if (auto* p = apvts_.getParameter(id)) p->endChangeGesture();
 }
 
 void OpenNl3Processor::triggerInitSound(bool fmInit) {
@@ -214,6 +565,8 @@ void OpenNl3Processor::triggerInitSound(bool fmInit) {
     c.type = PendingCmd::InitSound;
     c.iVal = fmInit ? 1 : 0;
     enqueueCmd(c);
+    patchDirty_.store(false, std::memory_order_relaxed);
+    lastSession_.markDirty();
 }
 
 void OpenNl3Processor::sendVirtualNote(int midiNote, bool isOn, int velocity) {
@@ -235,45 +588,45 @@ void OpenNl3Processor::sendVirtualMidi(const juce::MidiMessage& msg) {
 }
 
 void OpenNl3Processor::triggerAuditionChord(bool down) {
-    // Rich Cm9 / lush synth chord: C3, G3, Bb3, D4, G4
     static constexpr int kNotes[5] = { 48, 55, 58, 62, 67 };
     auditionDown_ = down;
-    for (int n : kNotes) {
+    for (int n : kNotes)
         sendVirtualNote(n, down, 102);
-    }
 }
 
 void OpenNl3Processor::sendAllNotesOff() {
     auditionDown_ = false;
     keyboardState.allNotesOff(0);
-    for (int ch = 1; ch <= 4; ++ch) {
-        sendVirtualMidi(juce::MidiMessage::controllerEvent(ch, 123, 0));
-        sendVirtualMidi(juce::MidiMessage::controllerEvent(ch, 120, 0));
-    }
-    std::lock_guard<std::mutex> lk(boardMutex_);
-    heldNotes_.fill(false);
-    setToastLocked("All Notes Off (MIDI Panic)");
-    publishSnapshotLocked();
+    midiCc_.clearPerformance();
+    PendingCmd c;
+    c.type = PendingCmd::Panic;
+    enqueueCmd(c);
 }
 
 void OpenNl3Processor::trackMidiMessage(const uint8_t* data, int len) {
     if (len < 2) return;
-    uint8_t status = data[0] & 0xF0u;
+    const uint8_t status = data[0] & 0xF0u;
     if (status == 0x90u && len >= 3) {
-        uint8_t note = data[1] & 0x7Fu;
-        heldNotes_[note] = (data[2] > 0);
+        heldNotes_[data[1] & 0x7Fu] = (data[2] > 0);
     } else if (status == 0x80u && len >= 2) {
-        uint8_t note = data[1] & 0x7Fu;
-        heldNotes_[note] = false;
+        heldNotes_[data[1] & 0x7Fu] = false;
     } else if (status == 0xB0u && len >= 3) {
         if (data[1] == 1) {
             modWheel_ = float(data[2]) / 127.0f;
             board_.setModWheel(modWheel_);
         } else if (data[1] == 120 || data[1] == 123) {
             heldNotes_.fill(false);
+        } else if (data[1] == 121) {
+            pitchStick_ = 0.0f;
+            modWheel_ = 0.0f;
+            board_.setPitchStick(0.0f);
+            board_.setModWheel(0.0f);
+            board_.setAftertouch(0.0f);
+            board_.setSustainPedal(false);
+            midiCc_.clearPerformance();
         }
     } else if (status == 0xE0u && len >= 3) {
-        int val14 = int(data[1] & 0x7Fu) | (int(data[2] & 0x7Fu) << 7);
+        const int val14 = int(data[1] & 0x7Fu) | (int(data[2] & 0x7Fu) << 7);
         pitchStick_ = float(val14 - 8192) / 8192.0f;
         board_.setPitchStick(pitchStick_);
     } else if (status == 0xD0u && len >= 2) {
@@ -282,12 +635,8 @@ void OpenNl3Processor::trackMidiMessage(const uint8_t* data, int len) {
 }
 
 void OpenNl3Processor::flushCommandsLocked() {
-    std::deque<PendingCmd> local;
-    {
-        std::lock_guard<std::mutex> lk(cmdMutex_);
-        local.swap(cmdQueue_);
-    }
-    for (const auto& c : local) {
+    PendingCmd c;
+    while (cmdFifo_.pop(c)) {
         switch (c.type) {
             case PendingCmd::EncTurn:
                 board_.turnEncoder(c.id, c.iVal);
@@ -296,11 +645,11 @@ void OpenNl3Processor::flushCommandsLocked() {
                 board_.turnDial(c.iVal);
                 break;
             case PendingCmd::BtnSet: {
-                const bool validIdx = (c.id >= 0 && c.id < 80);
-                if (!validIdx) break;
+                if (c.id < 0 || c.id >= 80) break;
                 const auto idx = static_cast<size_t>(c.id);
                 if (c.iVal != 0) {
                     board_.setButton(c.id, true);
+                    btnDownAtomic_[idx].store(true, std::memory_order_relaxed);
                     buttonPendingRelease_[idx] = false;
                     buttonHoldSamples_[idx] = std::max(256, static_cast<int>(hostSampleRate_ * 0.030));
                     break;
@@ -310,6 +659,7 @@ void OpenNl3Processor::flushCommandsLocked() {
                     break;
                 }
                 board_.setButton(c.id, false);
+                btnDownAtomic_[idx].store(false, std::memory_order_relaxed);
                 buttonPendingRelease_[idx] = false;
                 break;
             }
@@ -356,72 +706,330 @@ void OpenNl3Processor::flushCommandsLocked() {
                 setToastLocked(c.iVal ? "Initialized FM Sound (Shift + Synth)"
                                       : "Initialized Sawtooth Patch (Shift + Sound)");
                 break;
+            case PendingCmd::SelectProg: {
+                const uint8_t ch = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
+                const uint8_t bankLsb[3] = { static_cast<uint8_t>(0xB0u | ch), 32u, static_cast<uint8_t>(c.id & 0x07) };
+                const uint8_t pc[2]      = { static_cast<uint8_t>(0xC0u | ch), static_cast<uint8_t>(c.iVal & 0x7F) };
+                board_.pushMidiMessage(bankLsb, 3);
+                board_.pushMidiMessage(pc, 2);
+                break;
+            }
+            case PendingCmd::SelectSlot: {
+                const int btn = slotButtonForIndex(c.id);
+                board_.setButton(btn, true);
+                btnDownAtomic_[static_cast<size_t>(btn)].store(true, std::memory_order_relaxed);
+                buttonHoldSamples_[static_cast<size_t>(btn)] = std::max(256, static_cast<int>(hostSampleRate_ * 0.030));
+                buttonPendingRelease_[static_cast<size_t>(btn)] = true;
+                break;
+            }
+            case PendingCmd::Panic: {
+                heldNotes_.fill(false);
+                pitchStick_ = 0.0f;
+                board_.setPitchStick(0.0f);
+                board_.setSustainPedal(false);
+                for (uint8_t ch = 0; ch < 4; ++ch) {
+                    const uint8_t m1[3] = { static_cast<uint8_t>(0xB0u | ch), 123u, 0u };
+                    const uint8_t m2[3] = { static_cast<uint8_t>(0xB0u | ch), 120u, 0u };
+                    board_.pushMidiMessage(m1, 3);
+                    board_.pushMidiMessage(m2, 3);
+                }
+                safetyLimiter_.reset();
+                postFx_.reset();
+                setToastLocked("All Notes Off (MIDI Panic)");
+                break;
+            }
         }
+    }
+}
+
+void OpenNl3Processor::syncApvtsToBoardLocked() {
+    const float ml = midiCc_.valueFor("masterLevel");
+    const float ar = midiCc_.valueFor("arpRate");
+    const float gl = midiCc_.valueFor("glideRate");
+    const float un = midiCc_.valueFor("unisonAmt");
+    const float ps = midiCc_.valueFor("pitchStick");
+    const float mw = midiCc_.valueFor("modWheel");
+    const float at = midiCc_.valueFor("aftertouch");
+    const int sl = std::clamp(static_cast<int>(std::lround(midiCc_.valueFor("activeSlot"))), 0, 3);
+
+    if (std::abs(ml - lastApvtsMaster_) > 1e-4f) {
+        masterLevel_ = ml; lastApvtsMaster_ = ml; board_.setMasterLevel(ml);
+    }
+    if (std::abs(ar - lastApvtsArp_) > 1e-4f) {
+        arpRate_ = ar; lastApvtsArp_ = ar; board_.setArpRate(ar);
+    }
+    if (std::abs(gl - lastApvtsGlide_) > 1e-4f) {
+        glideRate_ = gl; lastApvtsGlide_ = gl; board_.setGlideRate(gl);
+    }
+    if (std::abs(un - lastApvtsUnison_) > 1e-4f) {
+        unisonAmt_ = un; lastApvtsUnison_ = un; board_.setUnisonAmt(un);
+    }
+    if (std::abs(ps - lastApvtsPitch_) > 1e-4f) {
+        pitchStick_ = ps; lastApvtsPitch_ = ps; board_.setPitchStick(ps);
+    }
+    if (std::abs(mw - lastApvtsMod_) > 1e-4f) {
+        modWheel_ = mw; lastApvtsMod_ = mw; board_.setModWheel(mw);
+    }
+    if (std::abs(at - lastApvtsAt_) > 1e-4f) {
+        lastApvtsAt_ = at; board_.setAftertouch(at);
+    }
+    if (sl != lastApvtsSlot_) {
+        lastApvtsSlot_ = sl;
+        activeSlot_.store(sl, std::memory_order_relaxed);
+    }
+
+    const uint8_t ch = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
+    for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
+        const int v = std::clamp(static_cast<int>(std::lround(midiCc_.valueFor(kSynthCcParams[i].id))), 0, 127);
+        if (v != lastSynthCcVal_[i]) {
+            lastSynthCcVal_[i] = v;
+            const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch),
+                                       static_cast<uint8_t>(kSynthCcParams[i].cc),
+                                       static_cast<uint8_t>(v) };
+            board_.pushMidiMessage(ccMsg, 3);
+            patchDirty_.store(true, std::memory_order_relaxed);
+        }
+    }
+}
+
+void OpenNl3Processor::syncBoardToApvtsLocked() {
+    setParamSynced(apvts_, "masterLevel", masterLevel_);
+    setParamSynced(apvts_, "arpRate", arpRate_);
+    setParamSynced(apvts_, "glideRate", glideRate_);
+    setParamSynced(apvts_, "unisonAmt", unisonAmt_);
+    setParamSynced(apvts_, "pitchStick", pitchStick_);
+    setParamSynced(apvts_, "modWheel", modWheel_);
+    setParamSynced(apvts_, "activeSlot", static_cast<float>(activeSlot_.load(std::memory_order_relaxed)));
+
+    lastApvtsMaster_ = masterLevel_;
+    lastApvtsArp_    = arpRate_;
+    lastApvtsGlide_  = glideRate_;
+    lastApvtsUnison_ = unisonAmt_;
+    lastApvtsPitch_  = pitchStick_;
+    lastApvtsMod_    = modWheel_;
+    lastApvtsSlot_   = activeSlot_.load(std::memory_order_relaxed);
+
+    for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
+        lastSynthCcVal_[i] = std::clamp(
+            static_cast<int>(std::lround(midiCc_.valueFor(kSynthCcParams[i].id))), 0, 127);
+    }
+}
+
+void OpenNl3Processor::emitMidiClockIfNeededLocked(int numSamples, double bpm, bool playing) {
+    if (playing && !hostWasPlaying_) {
+        board_.pushMidiByte(0xFA);
+        midiClockPhase_ = 0.0;
+    } else if (!playing && hostWasPlaying_) {
+        board_.pushMidiByte(0xFC);
+    }
+    hostWasPlaying_ = playing;
+    if (!playing) return;
+
+    const double safeBpm = std::clamp(std::isfinite(bpm) ? bpm : 120.0, 20.0, 300.0);
+    const double clocksPerSample = (safeBpm * 24.0) / (60.0 * hostSampleRate_);
+    midiClockPhase_ += clocksPerSample * static_cast<double>(numSamples);
+    while (midiClockPhase_ >= 1.0) {
+        board_.pushMidiByte(0xF8);
+        midiClockPhase_ -= 1.0;
     }
 }
 
 void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
     juce::ScopedNoDenormals noDenormals;
+    const auto t0 = std::chrono::steady_clock::now();
 
     const int numSamples = buffer.getNumSamples();
-    if (buffer.getNumChannels() < 2) {
+    auto mainBus = getBusBuffer(buffer, false, 0);
+    if (mainBus.getNumChannels() < 2 || numSamples <= 0) {
         buffer.clear();
         return;
     }
 
-    float* outL = buffer.getWritePointer(0);
-    float* outR = buffer.getWritePointer(1);
+    float* outL = mainBus.getWritePointer(0);
+    float* outR = mainBus.getWritePointer(1);
+    float* auxL = nullptr;
+    float* auxR = nullptr;
+    if (getBusCount(false) > 1 && getBus(false, 1)->isEnabled()) {
+        auto auxBus = getBusBuffer(buffer, false, 1);
+        if (auxBus.getNumChannels() >= 2) {
+            auxL = auxBus.getWritePointer(0);
+            auxR = auxBus.getWritePointer(1);
+        }
+    }
 
     keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples, false);
 
-    std::lock_guard<std::mutex> lk(boardMutex_);
-    flushCommandsLocked();
+    // Lock-free audio path: try_to_lock avoids blocking if an offline ROM/state load holds boardMutex_
+    std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        buffer.clear();
+        return;
+    }
 
-    // Forward incoming host MIDI (notes, CCs, pitch bend, aftertouch, program change, SysEx)
-    for (const auto metadata : midiMessages) {
-        const auto msg = metadata.getMessage();
+    const auto rt = rtSettings_.read();
+    board_.setTurboMidi(rt.turboMidi);
+    board_.setMulticoreEnabled(rt.multicoreEnabled);
+
+    flushCommandsLocked();
+    syncApvtsToBoardLocked();
+
+    double hostBpm = 120.0;
+    bool hostPlaying = false;
+    if (auto* ph = getPlayHead()) {
+        if (const auto pos = ph->getPosition()) {
+            if (const auto bpm = pos->getBpm()) hostBpm = *bpm;
+            hostPlaying = pos->getIsPlaying();
+        }
+    }
+    emitMidiClockIfNeededLocked(numSamples, hostBpm, hostPlaying);
+
+    auto handleIncomingMidi = [&](const juce::MidiMessage& msg) {
         const uint8_t* raw = msg.getRawData();
         const int sz = msg.getRawDataSize();
-        if (sz > 0) {
+        if (sz <= 0) return;
+        if (msg.isSysEx()) {
+            board_.pushMidiMessage(raw, static_cast<size_t>(sz));
+            return;
+        }
+        if (rt.midiChannelFilter > 0 && msg.getChannel() != rt.midiChannelFilter)
+            return;
+
+        if (msg.isController()) {
+            const int cc = msg.getControllerNumber();
+            const int val = msg.getControllerValue();
+            if (cc == 120 || cc == 123) {
+                heldNotes_.fill(false);
+                board_.pushMidiMessage(raw, static_cast<size_t>(sz));
+                if (cc == 120) {
+                    safetyLimiter_.reset();
+                    postFx_.reset();
+                }
+                return;
+            }
+            if (cc == 121) {
+                pitchStick_ = 0.0f;
+                modWheel_ = 0.0f;
+                board_.setPitchStick(0.0f);
+                board_.setModWheel(0.0f);
+                board_.setAftertouch(0.0f);
+                board_.setSustainPedal(false);
+                midiCc_.clearPerformance();
+                board_.pushMidiMessage(raw, static_cast<size_t>(sz));
+                return;
+            }
+            if (cc == 64 && rt.sustainInverted) {
+                uint8_t inv[3] = { raw[0], 64u, static_cast<uint8_t>(127 - val) };
+                board_.pushMidiMessage(inv, 3);
+                return;
+            }
+            if (cc == 0 || cc == 32) {
+                if (cc == 32) currentBank_.store(val & 0x07, std::memory_order_relaxed);
+                board_.pushMidiMessage(raw, static_cast<size_t>(sz));
+                return;
+            }
+            if (midiCc_.applyCc(cc, val))
+                return;
             trackMidiMessage(raw, sz);
             board_.pushMidiMessage(raw, static_cast<size_t>(sz));
+            return;
         }
+
+        if (msg.isProgramChange()) {
+            if (rt.ignoreProgramChange) return;
+            const int pc = std::clamp(msg.getProgramChangeNumber(), 0, 127);
+            currentProgram_.store(pc, std::memory_order_relaxed);
+            midiCc_.clearPerformance();
+            board_.pushMidiMessage(raw, static_cast<size_t>(sz));
+            return;
+        }
+
+        if (msg.isNoteOn()) {
+            const int note = suite::applyScaleLock(msg.getNoteNumber(), rt.scaleLockRoot,
+                                                   static_cast<suite::ScaleLockType>(rt.scaleLockType));
+            const uint8_t vel = static_cast<uint8_t>(suite::shapeVelocity127(msg.getVelocity(), rt.velocityCurve));
+            uint8_t shaped[3] = { raw[0], static_cast<uint8_t>(note & 0x7F), vel };
+            trackMidiMessage(shaped, 3);
+            board_.pushMidiMessage(shaped, 3);
+            return;
+        }
+
+        if (msg.isNoteOff()) {
+            const int note = suite::applyScaleLock(msg.getNoteNumber(), rt.scaleLockRoot,
+                                                   static_cast<suite::ScaleLockType>(rt.scaleLockType));
+            uint8_t shaped[3] = { raw[0], static_cast<uint8_t>(note & 0x7F), raw[2] };
+            trackMidiMessage(shaped, 3);
+            board_.pushMidiMessage(shaped, 3);
+            return;
+        }
+
+        if (msg.isChannelPressure()) {
+            const uint8_t shaped = static_cast<uint8_t>(suite::shapeVelocity127(msg.getChannelPressureValue(), rt.aftertouchCurve));
+            uint8_t atMsg[2] = { raw[0], shaped };
+            trackMidiMessage(atMsg, 2);
+            board_.pushMidiMessage(atMsg, 2);
+            return;
+        }
+
+        trackMidiMessage(raw, sz);
+        board_.pushMidiMessage(raw, static_cast<size_t>(sz));
+    };
+
+    // Sample-accurate MIDI sub-block rendering across metadata.samplePosition boundaries
+    int cursor = 0;
+    for (const auto metadata : midiMessages) {
+        const int evPos = std::clamp(metadata.samplePosition, cursor, numSamples);
+        if (evPos > cursor) {
+            const int chunk = evPos - cursor;
+            board_.processAudio4(outL + cursor, outR + cursor,
+                                 auxL ? (auxL + cursor) : nullptr,
+                                 auxR ? (auxR + cursor) : nullptr, chunk);
+            cursor = evPos;
+        }
+        handleIncomingMidi(metadata.getMessage());
+    }
+    if (cursor < numSamples) {
+        const int chunk = numSamples - cursor;
+        board_.processAudio4(outL + cursor, outR + cursor,
+                             auxL ? (auxL + cursor) : nullptr,
+                             auxR ? (auxR + cursor) : nullptr, chunk);
     }
 
-    // Synthesize stereo audio via real MC68331 + 6x Motorola DSP56362 silicon
-    board_.processAudio(outL, outR, numSamples);
     advanceButtonDwellLocked(numSamples);
 
-    // Collect MIDI OUT bytes from MC68331 QSM SCI TX (optional outgoing CC/SysEx)
+    // Optional studio Post-FX Rack (bypassed by default for authentic hardware playback)
+    postFx_.process(outL, outR, numSamples, rt.postFx, hostBpm);
+
+    // Master Volume + Safety Limiter (smooth gain + zero-alloc metering)
+    safetyLimiter_.setMasterVolumeDb(rt.masterVolumeDb);
+    safetyLimiter_.setMode(static_cast<suite::SafetyLimiter::Mode>(rt.limiterMode));
+    safetyLimiter_.setCeilingDb(rt.limiterCeilingDb);
+    safetyLimiter_.process(outL, outR, numSamples);
+
+    // Standalone metronome & WAV quick-recorder tap
+    auto& bridge = suite::StandaloneAudioBridge::instance();
+    bridge.mixMetronomeIfEnabled(outL, outR, numSamples, hostSampleRate_);
+    const float* tapPtrs[2] = { outL, outR };
+    bridge.tapAudioBlock(tapPtrs, 2, numSamples);
+
+    // Zero-allocation streaming MIDI Out framing (fixes 100% SysEx drop bug!)
     midiMessages.clear();
     uint8_t outByte = 0;
-    while (board_.popMidiOutByte(outByte)) {
-        if (outByte & 0x80u) {
-            if (outByte >= 0xF8u) {
-                midiMessages.addEvent(juce::MidiMessage(outByte), 0);
-                continue;
-            }
-            midiOutBuf_.clear();
-            midiOutBuf_.push_back(outByte);
-        } else if (!midiOutBuf_.empty()) {
-            midiOutBuf_.push_back(outByte);
-            uint8_t st = midiOutBuf_[0] & 0xF0u;
-            size_t expected = (st == 0xC0u || st == 0xD0u) ? 2u : 3u;
-            if (midiOutBuf_.size() >= expected && st >= 0x80u && st <= 0xE0u) {
-                midiMessages.addEvent(
-                    juce::MidiMessage(midiOutBuf_.data(), static_cast<int>(midiOutBuf_.size())), 0);
-                midiOutBuf_.clear();
-            }
-        }
-    }
+    while (board_.popMidiOutByte(outByte))
+        midiOutFramer_.pushByteToMidiBuffer(outByte, 0, midiMessages);
 
     if (toastFramesRemaining_ > 0) {
         toastFramesRemaining_ -= numSamples;
         if (toastFramesRemaining_ <= 0) {
             toastFramesRemaining_ = 0;
-            statusToast_.clear();
+            statusToastBuf_[0] = '\0';
         }
     }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const double blockUs = (static_cast<double>(numSamples) / hostSampleRate_) * 1e6;
+    const double spentUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    const float instantPct = (blockUs > 1.0) ? static_cast<float>(std::clamp(spentUs / blockUs * 100.0, 0.0, 100.0)) : 0.0f;
+    lastCpuPct_ = 0.85f * lastCpuPct_ + 0.15f * instantPct;
 
     publishSnapshotLocked();
 }
@@ -434,20 +1042,21 @@ void OpenNl3Processor::advanceButtonDwellLocked(int numSamples) {
         buttonHoldSamples_[i] = 0;
         if (!buttonPendingRelease_[i]) continue;
         board_.setButton(static_cast<int>(i), false);
+        btnDownAtomic_[i].store(false, std::memory_order_relaxed);
         buttonPendingRelease_[i] = false;
     }
 }
 
 void OpenNl3Processor::setToastLocked(const juce::String& msg) {
-    statusToast_ = msg;
-    toastFramesRemaining_ = 48000 * 4;
+    copyCString(statusToastBuf_, msg.toRawUTF8());
+    toastFramesRemaining_ = static_cast<int>(hostSampleRate_ * 4.0);
 }
 
 void OpenNl3Processor::publishSnapshotLocked() {
-    UiState next;
-    next.hw          = board_.captureSnapshot();
-    next.romFilename = loadedRomName_;
-    next.statusToast = statusToast_;
+    UiStatePod next;
+    board_.captureSnapshotPod(next.hw);
+    copyCString(next.romFilename, loadedRomName_.toRawUTF8());
+    copyCString(next.statusToast, statusToastBuf_);
     next.masterLevel = masterLevel_;
     next.arpRate     = arpRate_;
     next.glideRate   = glideRate_;
@@ -456,80 +1065,581 @@ void OpenNl3Processor::publishSnapshotLocked() {
     next.modWheel    = modWheel_;
     next.auditionOn  = auditionDown_;
     next.heldNotes   = heldNotes_;
-
-    std::lock_guard<std::mutex> slk(snapMutex_);
-    uiState_ = std::move(next);
+    next.peakL       = std::max(next.hw.outputPeakL, safetyLimiter_.peakL());
+    next.peakR       = std::max(next.hw.outputPeakR, safetyLimiter_.peakR());
+    next.limiterGrDb = safetyLimiter_.gainReductionDb();
+    next.clipped     = safetyLimiter_.clipped();
+    next.cpuLoadPct  = lastCpuPct_;
+    next.currentBank = currentBank_.load(std::memory_order_relaxed);
+    next.currentProgram = currentProgram_.load(std::memory_order_relaxed);
+    next.activeSlot  = activeSlot_.load(std::memory_order_relaxed);
+    snapPodBuf_.publish(next);
 }
 
 OpenNl3Processor::UiState OpenNl3Processor::getUiState() const {
-    std::lock_guard<std::mutex> slk(snapMutex_);
-    return uiState_;
+    const auto pod = snapPodBuf_.read();
+    UiState out;
+    out.hw.romLoaded      = pod.hw.romLoaded;
+    out.hw.booted         = pod.hw.booted;
+    out.hw.romVersion     = pod.hw.romVersion;
+    out.hw.lcdRow0        = pod.hw.lcdRow0;
+    out.hw.lcdRow1        = pod.hw.lcdRow1;
+    out.hw.lcdRaw0        = pod.hw.lcdRaw0;
+    out.hw.lcdRaw1        = pod.hw.lcdRaw1;
+    out.hw.lcdCgram       = pod.hw.lcdCgram;
+    out.hw.lcdCursorOn    = pod.hw.lcdCursorOn;
+    out.hw.lcdBlinkOn     = pod.hw.lcdBlinkOn;
+    out.hw.lcdCursorAddr  = pod.hw.lcdCursorAddr;
+    out.hw.lcdContrast    = pod.hw.lcdContrast;
+    out.hw.sevenSegRaw    = pod.hw.sevenSegRaw;
+    out.hw.sevenSegChars  = pod.hw.sevenSegChars;
+    out.hw.sevenSegDots   = pod.hw.sevenSegDots;
+    out.hw.ledBytes       = pod.hw.ledBytes;
+    out.hw.ledWords       = pod.hw.ledWords;
+    out.hw.ledBlink       = pod.hw.ledBlink;
+    out.hw.blinkPhase     = pod.hw.blinkPhase;
+    out.hw.dacMeters      = pod.hw.dacMeters;
+    out.hw.dspActivity    = pod.hw.dspActivity;
+    out.hw.outputPeakL    = pod.hw.outputPeakL;
+    out.hw.outputPeakR    = pod.hw.outputPeakR;
+    out.hw.cpuPc          = pod.hw.cpuPc;
+    out.hw.cpuInsns       = pod.hw.cpuInsns;
+    out.hw.dspInsns       = pod.hw.dspInsns;
+    out.hw.cpuIllegal     = pod.hw.cpuIllegal;
+    out.hw.dspUnknown     = pod.hw.dspUnknown;
+    out.hw.allDspsRunning = pod.hw.allDspsRunning;
+    out.hw.midiRxCount    = pod.hw.midiRxCount;
+    out.hw.midiTxCount    = pod.hw.midiTxCount;
+    out.hw.scopeL         = pod.hw.scopeL;
+    out.hw.scopeR         = pod.hw.scopeR;
+
+    out.romFilename    = juce::String(pod.romFilename);
+    out.statusToast    = juce::String(pod.statusToast);
+    out.masterLevel    = pod.masterLevel;
+    out.arpRate        = pod.arpRate;
+    out.glideRate      = pod.glideRate;
+    out.unisonAmt      = pod.unisonAmt;
+    out.pitchStick     = pod.pitchStick;
+    out.modWheel       = pod.modWheel;
+    out.auditionOn     = pod.auditionOn;
+    out.heldNotes      = pod.heldNotes;
+    out.peakL          = pod.peakL;
+    out.peakR          = pod.peakR;
+    out.limiterGrDb    = pod.limiterGrDb;
+    out.clipped        = pod.clipped;
+    out.cpuLoadPct     = pod.cpuLoadPct;
+    out.currentBank    = pod.currentBank;
+    out.currentProgram = pod.currentProgram;
+    out.activeSlot     = pod.activeSlot;
+    return out;
 }
 
 bool OpenNl3Processor::isPanelButtonDown(int hwBtnId) const {
-    std::lock_guard<std::mutex> lk(boardMutex_);
-    return board_.isButtonPressed(hwBtnId);
+    if (hwBtnId < 0 || hwBtnId >= 80) return false;
+    return btnDownAtomic_[static_cast<size_t>(hwBtnId)].load(std::memory_order_relaxed);
 }
 
 void OpenNl3Processor::getStateInformation(juce::MemoryBlock& destData) {
     juce::ValueTree state("OpenNL3State");
     std::vector<uint8_t> userFlash;
+    std::vector<uint8_t> liveSram;
     {
         std::lock_guard<std::mutex> lk(boardMutex_);
+        state.setProperty("version", 2, nullptr);
         state.setProperty("romPath", loadedRomPath_, nullptr);
         state.setProperty("masterLevel", masterLevel_, nullptr);
         state.setProperty("arpRate", arpRate_, nullptr);
         state.setProperty("glideRate", glideRate_, nullptr);
         state.setProperty("unisonAmt", unisonAmt_, nullptr);
+        state.setProperty("program", currentProgram_.load(std::memory_order_relaxed), nullptr);
+        state.setProperty("bank", currentBank_.load(std::memory_order_relaxed), nullptr);
+        state.setProperty("activeSlot", activeSlot_.load(std::memory_order_relaxed), nullptr);
+        state.setProperty("editorWidth", savedEditorW_.load(std::memory_order_relaxed), nullptr);
+        state.setProperty("editorHeight", savedEditorH_.load(std::memory_order_relaxed), nullptr);
         userFlash = board_.getUserFlash();
+        liveSram = board_.getSramSnapshot();
     }
 
-    // Compress 704 KB user Flash efficiently (erased Flash compresses to <1 KB!)
-    juce::MemoryOutputStream compressed;
-    {
-        juce::GZIPCompressorOutputStream gz(compressed, 5);
-        gz.write(userFlash.data(), userFlash.size());
-    }
-    state.setProperty("userFlashGz", juce::var(compressed.getData(), compressed.getDataSize()), nullptr);
+    auto compressBytes = [](const std::vector<uint8_t>& src) {
+        juce::MemoryOutputStream mos;
+        {
+            juce::GZIPCompressorOutputStream gz(mos, 5);
+            if (!src.empty()) gz.write(src.data(), src.size());
+        }
+        return juce::var(mos.getData(), mos.getDataSize());
+    };
+
+    state.setProperty("userFlashGz", compressBytes(userFlash), nullptr);
+    state.setProperty("sramGz", compressBytes(liveSram), nullptr);
+    state.addChild(apvts_.copyState(), -1, nullptr);
+    midiCc_.writeState(state);
+    if (auto abXml = abSlots_.toXml())
+        state.addChild(juce::ValueTree::fromXml(*abXml), -1, nullptr);
+    if (auto extXml = extSettings_.toXml())
+        state.addChild(juce::ValueTree::fromXml(*extXml), -1, nullptr);
 
     juce::MemoryOutputStream mos(destData, false);
     state.writeToStream(mos);
 }
 
 void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
+    if (lastSession_.shouldIgnoreIncomingState())
+        return;
     auto state = juce::ValueTree::readFromData(data, static_cast<size_t>(sizeInBytes));
     if (!state.isValid() || !state.hasType("OpenNL3State")) return;
 
-    auto savedPath = state.getProperty("romPath").toString();
-    masterLevel_ = float(state.getProperty("masterLevel", 0.90f));
-    arpRate_     = float(state.getProperty("arpRate", 0.38f));
-    glideRate_   = float(state.getProperty("glideRate", 0.16f));
-    unisonAmt_   = float(state.getProperty("unisonAmt", 0.25f));
+    {
+        auto suppress = lastSession_.suppressMarkingDirty();
 
-    if (savedPath.isNotEmpty() && savedPath != loadedRomPath_) {
-        juce::File f(savedPath);
-        if (f.existsAsFile()) {
-            loadRomFromFile(f, false);
+        const auto savedPath = state.getProperty("romPath").toString();
+        if (savedPath.isNotEmpty() && savedPath != loadedRomPath_) {
+            juce::File f(savedPath);
+            if (f.existsAsFile())
+                loadRomFromFile(f, false);
+        }
+
+        auto decompressProp = [&](const char* prop) -> std::vector<uint8_t> {
+            std::vector<uint8_t> vec;
+            if (const auto* mb = state.getProperty(prop).getBinaryData()) {
+                juce::MemoryInputStream mis(mb->getData(), mb->getSize(), false);
+                juce::GZIPDecompressorInputStream gz(mis);
+                juce::MemoryBlock raw;
+                gz.readIntoMemoryBlock(raw);
+                if (raw.getSize() > 0) {
+                    vec.resize(raw.getSize());
+                    std::memcpy(vec.data(), raw.getData(), raw.getSize());
+                }
+            }
+            return vec;
+        };
+
+        const auto flashVec = decompressProp("userFlashGz");
+        const auto sramVec  = decompressProp("sramGz");
+
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        if (auto apvtsTree = state.getChildWithName(apvts_.state.getType()); apvtsTree.isValid())
+            apvts_.replaceState(apvtsTree.createCopy());
+
+        // Thread-safe restoration under boardMutex_, always applied even when userFlashGz is absent!
+        masterLevel_ = std::clamp(float(state.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
+        arpRate_     = std::clamp(float(state.getProperty("arpRate", 0.38f)), 0.0f, 1.0f);
+        glideRate_   = std::clamp(float(state.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
+        unisonAmt_   = std::clamp(float(state.getProperty("unisonAmt", 0.25f)), 0.0f, 1.0f);
+
+        const int prog = std::clamp(int(state.getProperty("program", 0)), 0, 127);
+        const int bank = std::clamp(int(state.getProperty("bank", 0)), 0, 7);
+        const int slot = std::clamp(int(state.getProperty("activeSlot", 0)), 0, 3);
+        currentProgram_.store(prog, std::memory_order_relaxed);
+        currentBank_.store(bank, std::memory_order_relaxed);
+        activeSlot_.store(slot, std::memory_order_relaxed);
+
+        if (!flashVec.empty()) {
+            board_.setUserFlash(flashVec);
+            if (board_.rom.valid) {
+                board_.reset(false);
+                board_.boot(6000);
+            }
+        }
+        // Restore live unsaved SRAM edit buffer AFTER Flash mount so edits survive DAW reload!
+        if (!sramVec.empty())
+            board_.setSramSnapshot(sramVec);
+
+        board_.setMasterLevel(masterLevel_);
+        board_.setArpRate(arpRate_);
+        board_.setGlideRate(glideRate_);
+        board_.setUnisonAmt(unisonAmt_);
+        syncBoardToApvtsLocked();
+
+        midiCc_.restoreState(state);
+        if (auto abTree = state.getChildWithName("OpenAMAbCompare"); abTree.isValid()) {
+            if (auto abXml = abTree.createXml())
+                abSlots_.fromXml(abXml.get());
+        }
+        if (auto extTree = state.getChildWithName("OpenAMExtendedSettings"); extTree.isValid()) {
+            if (auto extXml = extTree.createXml()) {
+                suite::ExtendedSettings restored;
+                restored.fromXml(extXml.get());
+                extSettings_ = restored;
+                rtSettings_.publish(extSettings_.rt);
+                board_.setTurboMidi(extSettings_.rt.turboMidi);
+                board_.setMulticoreEnabled(extSettings_.rt.multicoreEnabled);
+            }
+        }
+        if (state.hasProperty("editorWidth"))
+            savedEditorW_.store(int(state.getProperty("editorWidth")), std::memory_order_relaxed);
+        if (state.hasProperty("editorHeight"))
+            savedEditorH_.store(int(state.getProperty("editorHeight")), std::memory_order_relaxed);
+
+        publishSnapshotLocked();
+    }
+
+    lastSavedBlock_ = capturePatchStateBlock();
+    lastSession_.onExternalStateRestored();
+}
+
+void OpenNl3Processor::applyExtendedSettings(const suite::ExtendedSettings& next) {
+    extSettings_ = next;
+    rtSettings_.publish(extSettings_.rt);
+    safetyLimiter_.setMode(static_cast<suite::SafetyLimiter::Mode>(extSettings_.rt.limiterMode));
+    safetyLimiter_.setCeilingDb(extSettings_.rt.limiterCeilingDb);
+    safetyLimiter_.setMasterVolumeDb(extSettings_.rt.masterVolumeDb);
+    setLatencySamples(safetyLimiter_.latencySamples());
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        board_.setTurboMidi(extSettings_.rt.turboMidi);
+        board_.setMulticoreEnabled(extSettings_.rt.multicoreEnabled);
+    }
+    lastSession_.markDirty();
+}
+
+void OpenNl3Processor::rebuildPatchManagerBanks() {
+    std::vector<suite::BankRecord> banks;
+
+    // 8 Hardware Flash Banks (B1..B8 x 128 programs = 1024 hardware slots)
+    for (int b = 0; b < 8; ++b) {
+        suite::BankRecord br;
+        br.id = "flash_bank_" + juce::String(b + 1);
+        br.name = "Hardware Bank " + juce::String(b + 1);
+        br.kind = suite::BankKind::HardwareRom;
+        br.readOnly = true;
+        br.originalIndex = b;
+
+        for (int p = 0; p < 128; ++p) {
+            suite::PatchRecord pr;
+            pr.uri = br.id + ":" + juce::String(p);
+            pr.bankId = br.id;
+            pr.bankIndex = b;
+            pr.slotIndex = p;
+            pr.name = juce::String::formatted("B%d-%03d Program %03d", b + 1, p + 1, p + 1);
+            pr.stdCategory = "Init/Other";
+            pr.readOnly = true;
+            pr.contentHash = suite::fnv1a64(pr.uri.toRawUTF8(), pr.uri.getNumBytesAsUTF8());
+            br.patches.push_back(std::move(pr));
+        }
+        banks.push_back(std::move(br));
+    }
+
+    auto scanFolder = [&](const juce::String& bankId, const juce::String& bankName,
+                          int bankIdx, const juce::File& folder) {
+        suite::BankRecord ub;
+        ub.id = bankId;
+        ub.name = bankName;
+        ub.kind = suite::BankKind::User;
+        ub.readOnly = false;
+        ub.originalIndex = bankIdx;
+        ub.folderPath = folder;
+        if (folder.isDirectory()) {
+            juce::Array<juce::File> files;
+            folder.findChildFiles(files, juce::File::findFiles, false, "*.nl3patch;*.syx;*.mid");
+            files.sort();
+            int slot = 0;
+            for (const auto& f : files) {
+                juce::MemoryBlock mb;
+                f.loadFileAsData(mb);
+                suite::PatchRecord pr;
+                pr.uri = "file:" + f.getFullPathName();
+                pr.bankId = bankId;
+                pr.bankIndex = bankIdx;
+                pr.slotIndex = slot++;
+                pr.name = f.getFileNameWithoutExtension();
+                pr.stdCategory = "Init/Other";
+                pr.readOnly = false;
+                pr.sourceFile = f;
+                pr.contentHash = suite::fnv1a64(mb.getData(), mb.getSize());
+                ub.patches.push_back(std::move(pr));
+            }
+        }
+        banks.push_back(std::move(ub));
+    };
+
+    scanFolder("user_default", "User Patches", 8, userBanksRoot_.getChildFile("User Patches"));
+
+    if (userBanksRoot_.isDirectory()) {
+        juce::Array<juce::File> dirs;
+        userBanksRoot_.findChildFiles(dirs, juce::File::findDirectories, false);
+        dirs.sort();
+        int idx = 9;
+        for (const auto& d : dirs) {
+            if (d.getFileName() == "User Patches") continue;
+            scanFolder("user_" + d.getFileName(), d.getFileName(), idx++, d);
         }
     }
 
-    if (auto* mb = state.getProperty("userFlashGz").getBinaryData()) {
-        juce::MemoryInputStream mis(mb->getData(), mb->getSize(), false);
-        juce::GZIPDecompressorInputStream gz(mis);
-        juce::MemoryBlock rawFlash;
-        gz.readIntoMemoryBlock(rawFlash);
-        if (rawFlash.getSize() > 0) {
-            std::vector<uint8_t> vec(rawFlash.getSize());
-            std::memcpy(vec.data(), rawFlash.getData(), rawFlash.getSize());
-            std::lock_guard<std::mutex> lk(boardMutex_);
-            board_.setUserFlash(vec);
-            board_.setMasterLevel(masterLevel_);
-            board_.setArpRate(arpRate_);
-            board_.setGlideRate(glideRate_);
-            board_.setUnisonAmt(unisonAmt_);
-            publishSnapshotLocked();
+    patchManager_.setBanks(std::move(banks));
+}
+
+bool OpenNl3Processor::loadPatchRecord(const suite::PatchRecord& rec) {
+    if (rec.bankId.startsWith("flash_bank_")) {
+        selectBankAndProgram(rec.bankIndex, rec.slotIndex);
+        patchManager_.recordRecent(rec.uri);
+        return true;
+    }
+    if (!rec.sourceFile.existsAsFile()) return false;
+    if (rec.sourceFile.hasFileExtension(".syx") || rec.sourceFile.hasFileExtension(".mid")) {
+        const bool ok = importSysexFromFile(rec.sourceFile);
+        if (ok) patchManager_.recordRecent(rec.uri);
+        return ok;
+    }
+    juce::MemoryBlock mb;
+    if (!rec.sourceFile.loadFileAsData(mb)) return false;
+    applyPatchStateBlock(mb);
+    patchDirty_.store(false, std::memory_order_relaxed);
+    patchManager_.recordRecent(rec.uri);
+    lastSession_.markDirty();
+    return true;
+}
+
+bool OpenNl3Processor::saveCurrentPatchToUserBank(const juce::String& name, const juce::String& bankId) {
+    const auto clean = name.trim().retainCharacters("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-");
+    if (clean.isEmpty()) return false;
+    juce::File folder = userBanksRoot_.getChildFile("User Patches");
+    for (const auto& b : patchManager_.banks()) {
+        if (b.id == bankId && !b.readOnly && b.folderPath != juce::File()) {
+            folder = b.folderPath;
+            break;
         }
     }
+    if (!folder.createDirectory()) return false;
+    const auto out = folder.getChildFile(clean + ".nl3patch");
+    const auto mb = capturePatchStateBlock();
+    if (!out.replaceWithData(mb.getData(), mb.getSize())) return false;
+    lastSavedBlock_ = mb;
+    patchDirty_.store(false, std::memory_order_relaxed);
+    rebuildPatchManagerBanks();
+    return true;
+}
+
+void OpenNl3Processor::revertToSavedPatch() {
+    if (lastSavedBlock_.getSize() > 0) {
+        applyPatchStateBlock(lastSavedBlock_);
+        patchDirty_.store(false, std::memory_order_relaxed);
+    }
+}
+
+void OpenNl3Processor::mutateCurrentPatch(float amount) {
+    const float amt = std::clamp(amount, 0.05f, 1.0f);
+    suite::PatchBankManager::mutateApvtsParameters(
+        apvts_, amt,
+        [this](const juce::String& id) { return midiCc_.isLocked(id); },
+        [](const juce::String& id) {
+            return id == "masterLevel" || id == "pitchStick" || id == "modWheel" || id == "aftertouch" || id == "activeSlot";
+        },
+        static_cast<uint32_t>(juce::Time::getMillisecondCounter()));
+    patchDirty_.store(true, std::memory_order_relaxed);
+    lastSession_.markDirty();
+}
+
+void OpenNl3Processor::copyPatchToClipboard() {
+    clipboardBlock_ = capturePatchStateBlock();
+}
+
+bool OpenNl3Processor::pastePatchFromClipboard() {
+    if (clipboardBlock_.getSize() == 0) return false;
+    applyPatchStateBlock(clipboardBlock_);
+    patchDirty_.store(true, std::memory_order_relaxed);
+    lastSession_.markDirty();
+    return true;
+}
+
+bool OpenNl3Processor::importPatchFile(const juce::File& file) {
+    if (!file.existsAsFile()) return false;
+    const auto ext = file.getFileExtension().toLowerCase();
+    if (ext == ".syx" || ext == ".mid") return importSysexFromFile(file);
+    if (ext == ".nl3patch") {
+        juce::MemoryBlock mb;
+        if (!file.loadFileAsData(mb)) return false;
+        applyPatchStateBlock(mb);
+        return true;
+    }
+    if (ext == ".zip" || ext == ".exe" || ext == ".bin")
+        return loadRomFromFile(file, true);
+    return false;
+}
+
+bool OpenNl3Processor::exportPatchPackZip(const juce::File& destZip) {
+    std::vector<juce::File> files;
+    if (userBanksRoot_.isDirectory()) {
+        juce::Array<juce::File> found;
+        userBanksRoot_.findChildFiles(found, juce::File::findFiles, true, "*.nl3patch;*.syx");
+        for (const auto& f : found) files.push_back(f);
+    }
+    if (files.empty()) {
+        const auto tmp = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                             .getChildFile("OpenAM-NL3-HW-" + juce::String(juce::Time::currentTimeMillis()) + ".syx");
+        if (exportSysexDump(tmp)) {
+            files.push_back(tmp);
+            const bool ok = suite::PatchBankManager::exportFilesToZip(destZip, files);
+            tmp.deleteFile();
+            return ok;
+        }
+        return false;
+    }
+    return suite::PatchBankManager::exportFilesToZip(destZip, files);
+}
+
+bool OpenNl3Processor::createUserPatchBank(const juce::String& name) {
+    const auto clean = name.trim().retainCharacters("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-");
+    if (clean.isEmpty() || !userBanksRoot_.createDirectory()) return false;
+    if (!userBanksRoot_.getChildFile(clean).createDirectory()) return false;
+    rebuildPatchManagerBanks();
+    return true;
+}
+
+bool OpenNl3Processor::renameUserPatchBank(const juce::String& bankId, const juce::String& newName) {
+    const auto clean = newName.trim().retainCharacters("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-");
+    if (clean.isEmpty() || bankId.startsWith("flash_bank_") || bankId == "user_default") return false;
+    for (const auto& b : patchManager_.banks()) {
+        if (b.id != bankId || b.readOnly || !b.folderPath.isDirectory()) continue;
+        const auto target = b.folderPath.getSiblingFile(clean);
+        if (target.exists() || !b.folderPath.moveFileTo(target)) return false;
+        rebuildPatchManagerBanks();
+        return true;
+    }
+    return false;
+}
+
+bool OpenNl3Processor::duplicateUserPatchBank(const juce::String& bankId) {
+    if (bankId.startsWith("flash_bank_")) return false;
+    for (const auto& b : patchManager_.banks()) {
+        if (b.id != bankId || !b.folderPath.isDirectory()) continue;
+        if (!userBanksRoot_.createDirectory()) return false;
+        const auto target = userBanksRoot_.getNonexistentChildFile(b.name + " Copy", "");
+        if (!b.folderPath.copyDirectoryTo(target)) return false;
+        rebuildPatchManagerBanks();
+        return true;
+    }
+    return false;
+}
+
+bool OpenNl3Processor::deleteUserPatchBank(const juce::String& bankId) {
+    if (bankId.startsWith("flash_bank_") || bankId == "user_default") return false;
+    for (const auto& b : patchManager_.banks()) {
+        if (b.id != bankId || b.readOnly || !b.folderPath.isDirectory()) continue;
+        if (!b.folderPath.deleteRecursively()) return false;
+        rebuildPatchManagerBanks();
+        return true;
+    }
+    return false;
+}
+
+juce::MemoryBlock OpenNl3Processor::capturePatchStateBlock() {
+    juce::ValueTree t("NL3Patch");
+    t.setProperty("masterLevel", masterLevel_, nullptr);
+    t.setProperty("arpRate", arpRate_, nullptr);
+    t.setProperty("glideRate", glideRate_, nullptr);
+    t.setProperty("unisonAmt", unisonAmt_, nullptr);
+    t.setProperty("bank", currentBank_.load(std::memory_order_relaxed), nullptr);
+    t.setProperty("program", currentProgram_.load(std::memory_order_relaxed), nullptr);
+    t.setProperty("activeSlot", activeSlot_.load(std::memory_order_relaxed), nullptr);
+    t.addChild(apvts_.copyState(), -1, nullptr);
+    juce::MemoryBlock mb;
+    juce::MemoryOutputStream mos(mb, false);
+    t.writeToStream(mos);
+    return mb;
+}
+
+void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb) {
+    if (mb.getSize() == 0) return;
+    auto t = juce::ValueTree::readFromData(mb.getData(), mb.getSize());
+    if (!t.isValid()) return;
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    if (auto apvtsTree = t.getChildWithName(apvts_.state.getType()); apvtsTree.isValid())
+        apvts_.replaceState(apvtsTree.createCopy());
+    masterLevel_ = std::clamp(float(t.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
+    arpRate_     = std::clamp(float(t.getProperty("arpRate", 0.38f)), 0.0f, 1.0f);
+    glideRate_   = std::clamp(float(t.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
+    unisonAmt_   = std::clamp(float(t.getProperty("unisonAmt", 0.25f)), 0.0f, 1.0f);
+    board_.setMasterLevel(masterLevel_);
+    board_.setArpRate(arpRate_);
+    board_.setGlideRate(glideRate_);
+    board_.setUnisonAmt(unisonAmt_);
+    syncBoardToApvtsLocked();
+    publishSnapshotLocked();
+}
+
+bool OpenNl3Processor::performUndo() {
+    juce::MemoryBlock state;
+    if (!undo_.undo(state)) return false;
+    applyPatchStateBlock(state);
+    lastSession_.markDirty();
+    return true;
+}
+
+bool OpenNl3Processor::performRedo() {
+    juce::MemoryBlock state;
+    if (!undo_.redo(state)) return false;
+    applyPatchStateBlock(state);
+    lastSession_.markDirty();
+    return true;
+}
+
+bool OpenNl3Processor::canUndo() const { return undo_.canUndo(); }
+bool OpenNl3Processor::canRedo() const { return undo_.canRedo(); }
+
+void OpenNl3Processor::selectAbSlot(int slot) {
+    abSlots_.selectSlot(
+        slot,
+        [this]() { return capturePatchStateBlock(); },
+        [this](const juce::MemoryBlock& mb) { applyPatchStateBlock(mb); });
+    lastSession_.markDirty();
+}
+
+void OpenNl3Processor::copyActiveAbSlot() {
+    abSlots_.copyActiveToOther([this]() { return capturePatchStateBlock(); });
+    lastSession_.markDirty();
+}
+
+juce::File OpenNl3Processor::renderPreviewWav() {
+    constexpr int kRate = 48000;
+    constexpr int kFrames = kRate * 2;
+    juce::AudioBuffer<float> buf(2, kFrames);
+    buf.clear();
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        if (board_.rom.valid) {
+            const uint8_t on[3] = { 0x90, 60, 100 };
+            const uint8_t off[3] = { 0x80, 60, 0 };
+            board_.pushMidiMessage(on, 3);
+            board_.processAudio(buf.getWritePointer(0), buf.getWritePointer(1), kRate);
+            board_.pushMidiMessage(off, 3);
+            board_.processAudio(buf.getWritePointer(0) + kRate, buf.getWritePointer(1) + kRate, kRate);
+        }
+    }
+    auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("OpenAM-NL3-HW");
+    dir.createDirectory();
+    auto file = dir.getNonexistentChildFile("OpenAM-NL3-HW-preview", ".wav", false);
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::OutputStream> os(file.createOutputStream());
+    if (!os) return {};
+    if (auto writer = wav.createWriterFor(
+            os, juce::AudioFormatWriterOptions().withSampleRate(kRate).withNumChannels(2).withBitsPerSample(24))) {
+        writer->writeFromAudioSampleBuffer(buf, 0, kFrames);
+        return file;
+    }
+    return {};
+}
+
+juce::File OpenNl3Processor::renderArpMidiClip() {
+    juce::MidiFile mf;
+    mf.setTicksPerQuarterNote(480);
+    juce::MidiMessageSequence seq;
+    static constexpr int kArp[8] = { 48, 55, 58, 62, 67, 62, 58, 55 };
+    for (int i = 0; i < 8; ++i) {
+        const double t0 = static_cast<double>(i * 240);
+        seq.addEvent(juce::MidiMessage::noteOn(1, kArp[i], static_cast<juce::uint8>(100)), t0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, kArp[i], static_cast<juce::uint8>(0)), t0 + 180.0);
+    }
+    seq.updateMatchedPairs();
+    mf.addTrack(seq);
+    auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("OpenAM-NL3-HW");
+    dir.createDirectory();
+    auto file = dir.getNonexistentChildFile("OpenAM-NL3-HW-arp", ".mid", false);
+    juce::FileOutputStream fos(file);
+    if (!fos.openedOk()) return {};
+    fos.setPosition(0);
+    fos.truncate();
+    mf.writeTo(fos);
+    return file;
 }
 
 juce::AudioProcessorEditor* OpenNl3Processor::createEditor() {

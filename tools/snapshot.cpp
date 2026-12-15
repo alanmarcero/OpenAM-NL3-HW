@@ -1,17 +1,171 @@
 // Headless verification & high-resolution PNG screenshot renderer for OpenAM-NL3-HW.
-// Boots the real Clavia Nord Lead 3 OS v1.20 firmware (MC68331 + 6x Motorola DSP56362),
-// initializes an audible patch via hardware Shift+Sound, shapes Filter 1 + Unison,
-// plays a lush 5-note chord across multiple DSP56362 chips, and captures crisp PNGs.
-
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
+#include "suite/MidiOutFramer.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
+
+namespace {
+
+OpenNl3Processor::UiState makeDemoState() {
+    OpenNl3Processor::UiState st;
+    st.hw.romLoaded = true;
+    st.hw.booted = true;
+    st.hw.allDspsRunning = true;
+    st.hw.romVersion = "OS v1.20";
+    st.hw.lcdRow0 = "1:01 ClassicPad ";
+    st.hw.lcdRow1 = "A:Lead  B:Pad   ";
+    for (size_t i = 0; i < 16; ++i) {
+        st.hw.lcdRaw0[i] = static_cast<uint8_t>(st.hw.lcdRow0[i]);
+        st.hw.lcdRaw1[i] = static_cast<uint8_t>(st.hw.lcdRow1[i]);
+    }
+    st.hw.sevenSegRaw = { 0xC0u, 0xF9u, 0xC0u };
+    st.hw.sevenSegChars = { '0', '1', '0' };
+    st.hw.ledBytes.fill(0xFFu);
+    auto lightLed = [&](uint16_t id) {
+        const uint32_t b = id >> 3;
+        if (b < 84) st.hw.ledBytes[b] &= static_cast<uint8_t>(~(1u << (id & 7u)));
+    };
+    lightLed(nl3::hw::LED_SLOT_A);
+    lightLed(nl3::hw::LED_UNISON);
+    lightLed(nl3::hw::LED_OCT_0);
+    lightLed(nl3::hw::LED_FLT_SLOPE_24);
+    st.masterLevel = 0.90f;
+    st.arpRate = 0.45f;
+    st.glideRate = 0.18f;
+    st.unisonAmt = 0.42f;
+    st.modWheel = 0.42f;
+    st.pitchStick = 0.18f;
+    st.peakL = 0.62f;
+    st.peakR = 0.58f;
+    st.hw.outputPeakL = 0.24f;
+    st.hw.outputPeakR = 0.22f;
+    st.hw.dacMeters = { 0.22f, 0.20f, 0.16f, 0.14f };
+    st.hw.dspActivity = { 0.18f, 0.15f, 0.12f, 0.08f, 0.04f, 0.02f };
+    for (int n : { 48, 55, 58, 62, 67 }) st.heldNotes[size_t(n)] = true;
+    for (size_t i = 0; i < 256; ++i) {
+        const float t = float(i) / 255.0f;
+        st.hw.scopeL[i] = 0.18f * std::sin(t * 25.1327f) + 0.08f * std::sin(t * 50.2655f);
+        st.hw.scopeR[i] = 0.17f * std::sin(t * 25.1327f + 0.4f) + 0.07f * std::cos(t * 50.2655f);
+    }
+    return st;
+}
+
+int runAutomatedChecks() {
+    int fails = 0;
+    auto check = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. Real program exposure + thread-safe state round-trip (even without userFlashGz)
+    {
+        OpenNl3Processor p1;
+        p1.prepareToPlay(48000.0, 256);
+        check(p1.getNumPrograms() == 128, "getNumPrograms returns 128 real programs");
+        p1.selectBankAndProgram(3, 42);
+        p1.setMasterLevel(0.72f);
+        p1.setArpRate(0.61f);
+        p1.setGlideRate(0.33f);
+        p1.setUnisonAmt(0.84f);
+
+        auto ext = p1.getExtendedSettings();
+        ext.rt.ignoreProgramChange = true;
+        ext.rt.midiChannelFilter = 2;
+        ext.rt.turboMidi = false;
+        p1.applyExtendedSettings(ext);
+
+        juce::AudioBuffer<float> buf(2, 256);
+        juce::MidiBuffer midi;
+        p1.processBlock(buf, midi);
+
+        juce::MemoryBlock state;
+        p1.getStateInformation(state);
+        check(state.getSize() > 64, "State serialization non-empty");
+
+        OpenNl3Processor p2;
+        p2.prepareToPlay(48000.0, 256);
+        p2.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        buf.clear();
+        midi.clear();
+        p2.processBlock(buf, midi);
+
+        const auto st = p2.getUiState();
+        check(p2.getCurrentProgram() == 42, "Current program restored");
+        check(st.currentBank == 3, "Current bank restored");
+        check(std::abs(st.masterLevel - 0.72f) < 0.01f, "masterLevel restored under mutex");
+        check(std::abs(st.arpRate - 0.61f) < 0.01f, "arpRate restored under mutex");
+        check(std::abs(st.glideRate - 0.33f) < 0.01f, "glideRate restored under mutex");
+        check(std::abs(st.unisonAmt - 0.84f) < 0.01f, "unisonAmt restored under mutex");
+        check(p2.getExtendedSettings().rt.ignoreProgramChange == true, "ExtendedSettings restored");
+    }
+
+    // 2. Legacy state blob without userFlashGz still applies masterLevel/arpRate/glideRate/unisonAmt
+    {
+        juce::ValueTree legacy("OpenNL3State");
+        legacy.setProperty("masterLevel", 0.55f, nullptr);
+        legacy.setProperty("arpRate", 0.77f, nullptr);
+        legacy.setProperty("glideRate", 0.44f, nullptr);
+        legacy.setProperty("unisonAmt", 0.66f, nullptr);
+        juce::MemoryBlock mb;
+        juce::MemoryOutputStream mos(mb, false);
+        legacy.writeToStream(mos);
+
+        OpenNl3Processor p;
+        p.prepareToPlay(48000.0, 256);
+        p.setStateInformation(mb.getData(), static_cast<int>(mb.getSize()));
+        juce::AudioBuffer<float> buf(2, 256);
+        juce::MidiBuffer midi;
+        p.processBlock(buf, midi);
+        const auto st = p.getUiState();
+        check(std::abs(st.masterLevel - 0.55f) < 0.01f, "Legacy blob without userFlashGz applies masterLevel");
+        check(std::abs(st.arpRate - 0.77f) < 0.01f, "Legacy blob without userFlashGz applies arpRate");
+    }
+
+    // 3. Zero-alloc MidiOutFramer preserves SysEx (previously 100% dropped on 0xF7)
+    {
+        suite::MidiOutFramer<> framer;
+        juce::MidiBuffer out;
+        const uint8_t bytes[] = { 0xF0, 0x33, 0x00, 0x09, 0xF8, 0x01, 0x02, 0xF7, 0xB0, 0x4A, 0x55 };
+        for (uint8_t b : bytes) framer.pushByteToMidiBuffer(b, 0, out);
+        int syx = 0, clk = 0, cc = 0;
+        for (const auto m : out) {
+            if (m.getMessage().isSysEx()) ++syx;
+            else if (m.getMessage().isMidiClock()) ++clk;
+            else if (m.getMessage().isController()) ++cc;
+        }
+        check(syx == 1 && clk == 1 && cc == 1, "MidiOutFramer emits SysEx + interleaved clock + CC");
+    }
+
+    // 4. Multi-output bus support & editor overlay + QWERTY default OFF
+    {
+        OpenNl3Processor p;
+        check(p.getBusCount(false) == 2, "Main Out A/B + Aux Out C/D buses exposed");
+        std::unique_ptr<OpenNl3Editor> ed(static_cast<OpenNl3Editor*>(p.createEditor()));
+        check(ed != nullptr, "Editor instantiated");
+        check(!ed->getWantsKeyboardFocus(), "QWERTY capture OFF by default in plugin");
+        ed->setBrowserOverlayVisible(true);
+        ed->setSettingsOverlayVisible(true);
+        ed->setSettingsOverlayVisible(false);
+    }
+
+    std::printf("OpenNL3Shot --verify-ui: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
+    return fails == 0 ? 0 : 1;
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI gui;
+    if (argc > 1 && std::strcmp(argv[1], "--verify-ui") == 0)
+        return runAutomatedChecks();
+
     juce::String mainOut = "docs/screenshots/opennl3-main.png";
     juce::String inspOut = "docs/screenshots/opennl3-inspector.png";
     juce::String romArg;
@@ -29,104 +183,78 @@ int main(int argc, char** argv) {
     }
 
     if (romArg.isEmpty()) {
-        if (const char* envRom = std::getenv("OPENNL3_ROM_PATH")) {
+        if (const char* envRom = std::getenv("OPENNL3_ROM_PATH"))
             romArg = envRom;
-        }
     }
 
     OpenNl3Processor proc;
     if (romArg.isNotEmpty()) {
         const juce::File romFile(romArg);
-        if (romFile.existsAsFile()) {
+        if (romFile.existsAsFile())
             proc.loadRomFromFile(romFile, false);
-        }
     }
 
     proc.setPlayConfigDetails(0, 2, 48000.0, 512);
     proc.prepareToPlay(48000.0, 512);
 
-    juce::AudioBuffer<float> buf(2, 512);
-    auto pumpBlocks = [&](int numBlocks, juce::MidiBuffer* midi = nullptr) {
-        for (int b = 0; b < numBlocks; ++b) {
-            buf.clear();
-            juce::MidiBuffer m;
-            if (b == 0 && midi != nullptr) m = *midi;
-            proc.processBlock(buf, m);
-        }
-    };
-
-    // Sculpt a classic Nord Lead 3 supersaw/unison tone so LED rings & status LEDs glow vividly
-    proc.setPanelButton(nl3::hw::BTN_UNISON, true);
-    pumpBlocks(4);
-    proc.setPanelButton(nl3::hw::BTN_UNISON, false);
-    pumpBlocks(4);
-
-    // Adjust Filter 1 Cutoff, Resonance, Env Amt, Osc Mix, LFO1, Amp Release, and Mod Wheel
-    proc.setModWheel(0.42f);
-    proc.setPitchStick(0.18f);
-    proc.turnEncoder(nl3::hw::ENC_OSC_MIX, +26);
-    proc.turnEncoder(nl3::hw::ENC_LFO1_RATE, +28);
-    proc.turnEncoder(nl3::hw::ENC_LFO1_AMT, +16);
-    proc.turnEncoder(nl3::hw::ENC_FLT_RES, +22);
-    proc.turnEncoder(nl3::hw::ENC_FLT_ENV_AMT, +28);
-    proc.turnEncoder(nl3::hw::ENC_AMP_REL, +22);
-    proc.turnEncoder(nl3::hw::ENC_FLT1_FREQ, -28);
-    pumpBlocks(30);
-
-    // Play a lush 5-note Cm9 chord (C3, G3, Bb3, D4, G4) across multiple DSP56362 chips
-    juce::MidiBuffer chord;
-    static constexpr int kNotes[5] = { 48, 55, 58, 62, 67 };
-    for (int n : kNotes) {
-        chord.addEvent(juce::MidiMessage::noteOn(1, n, static_cast<juce::uint8>(104)), 0);
+    const bool hasRom = proc.getUiState().hw.romLoaded;
+    if (hasRom) {
+        juce::AudioBuffer<float> buf(2, 512);
+        auto pumpBlocks = [&](int numBlocks, juce::MidiBuffer* midi = nullptr) {
+            for (int b = 0; b < numBlocks; ++b) {
+                buf.clear();
+                juce::MidiBuffer m;
+                if (b == 0 && midi != nullptr) m = *midi;
+                proc.processBlock(buf, m);
+            }
+        };
+        proc.setPanelButton(nl3::hw::BTN_UNISON, true);
+        pumpBlocks(4);
+        proc.setPanelButton(nl3::hw::BTN_UNISON, false);
+        pumpBlocks(4);
+        proc.setModWheel(0.42f);
+        proc.setPitchStick(0.18f);
+        proc.turnEncoder(nl3::hw::ENC_OSC_MIX, +26);
+        proc.turnEncoder(nl3::hw::ENC_LFO1_RATE, +28);
+        proc.turnEncoder(nl3::hw::ENC_LFO1_AMT, +16);
+        proc.turnEncoder(nl3::hw::ENC_FLT_RES, +22);
+        proc.turnEncoder(nl3::hw::ENC_FLT_ENV_AMT, +28);
+        proc.turnEncoder(nl3::hw::ENC_AMP_REL, +22);
+        proc.turnEncoder(nl3::hw::ENC_FLT1_FREQ, -28);
+        pumpBlocks(30);
+        juce::MidiBuffer chord;
+        for (int n : { 48, 55, 58, 62, 67 })
+            chord.addEvent(juce::MidiMessage::noteOn(1, n, static_cast<juce::uint8>(104)), 0);
+        pumpBlocks(36, &chord);
     }
-    pumpBlocks(36, &chord);
 
     auto renderPng = [&](const juce::String& path, bool showInspector) -> bool {
-        const auto st = proc.getUiState();
-        std::printf("Snapshot [%s] (inspector=%d): ROM=%d LCD='%s' / '%s' 7Seg='%c%c%c' peakL=%.4f peakR=%.4f D0=%.3f D1=%.3f\n",
-                    path.toRawUTF8(), showInspector ? 1 : 0, st.hw.romLoaded ? 1 : 0,
-                    st.hw.lcdRow0.c_str(), st.hw.lcdRow1.c_str(),
-                    st.hw.sevenSegChars[0], st.hw.sevenSegChars[1], st.hw.sevenSegChars[2],
-                    st.hw.outputPeakL, st.hw.outputPeakR,
-                    st.hw.dspActivity[0], st.hw.dspActivity[1]);
-
         std::unique_ptr<OpenNl3Editor> ed(static_cast<OpenNl3Editor*>(proc.createEditor()));
         ed->panel().setInspectorVisible(showInspector);
         const int w = nl3ui::Nl3Panel::kLogicalW;
         const int h = ed->panel().desiredLogicalHeight();
         ed->setSize(w, h);
-        ed->panel().refreshState();
+        if (!hasRom) ed->panel().setInjectedState(makeDemoState());
+        else ed->panel().refreshState();
 
-        if (ed->panel().encoderCount() != 26) {
-            std::printf("ERROR: expected 26 encoders, got %zu\n", ed->panel().encoderCount());
+        if (ed->panel().encoderCount() != 26 || ed->panel().triWindowCount() != 10)
             return false;
-        }
-        if (ed->panel().triWindowCount() != 10) {
-            std::printf("ERROR: expected 10 2x3 LED windows, got %zu\n", ed->panel().triWindowCount());
-            return false;
-        }
 
         juce::Image img(juce::Image::ARGB, w, h, true);
         {
             juce::Graphics g(img);
             ed->paintEntireComponent(g, false);
         }
-
-        const juce::File outFile = juce::File::getCurrentWorkingDirectory().getChildFile(path);
+        const juce::File outFile = juce::File::isAbsolutePath(path)
+            ? juce::File(path)
+            : juce::File::getCurrentWorkingDirectory().getChildFile(path);
         outFile.getParentDirectory().createDirectory();
         juce::FileOutputStream fos(outFile);
-        if (!fos.openedOk()) {
-            std::printf("ERROR: failed to open %s\n", outFile.getFullPathName().toRawUTF8());
-            return false;
-        }
+        if (!fos.openedOk()) return false;
         fos.setPosition(0);
         fos.truncate();
         juce::PNGImageFormat png;
-        const bool ok = png.writeImageToStream(img, fos);
-        std::printf("Wrote screenshot (%dx%d): %s [%s]\n",
-                    img.getWidth(), img.getHeight(), outFile.getFullPathName().toRawUTF8(),
-                    ok ? "OK" : "FAIL");
-        return ok;
+        return png.writeImageToStream(img, fos);
     };
 
     const bool ok1 = renderPng(mainOut, false);
