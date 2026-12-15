@@ -793,8 +793,8 @@ void Nl3Board::setSustainPedal(bool pressed) {
 
 void Nl3Board::triggerInitSound(bool fmInit) {
     if (!rom.valid) return;
-    // Execute genuine hardware Shift + Synth (Init Sound) or Shift + Sound (Init FM Sound)
-    const int targetBtn = fmInit ? hw::BTN_SOUND_MENU : hw::BTN_SYNTH_MENU;
+    // Execute genuine hardware Shift + Sound (36 = Init Sound) or Shift + Synth (35 = Init FM Sound)
+    const int targetBtn = fmInit ? hw::BTN_SYNTH_MENU : hw::BTN_SOUND_MENU;
     setButton(hw::BTN_SHIFT, true);
     for (int i = 0; i < 15; ++i) {
         stepCpuForDuration(0.001);
