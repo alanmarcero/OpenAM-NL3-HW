@@ -5,14 +5,27 @@
 
 #include "hw/Nl3Board.h"
 #include "hw/Nl3RomLoader.h"
+#include "suite/AbSlots.h"
+#include "suite/ExtendedSettings.h"
+#include "suite/ExtendedSettingsDialog.h"
+#include "suite/LastSessionState.h"
+#include "suite/LockFreeQueue.h"
+#include "suite/MidiCcMapping.h"
+#include "suite/MidiOutFramer.h"
+#include "suite/ParameterUndo.h"
+#include "suite/PatchBankManager.h"
+#include "suite/PostFxRack.h"
+#include "suite/SafetyLimiter.h"
+#include "suite/StandaloneAudioBridge.h"
 
 #include <array>
 #include <atomic>
-#include <deque>
+#include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
-class OpenNl3Processor : public juce::AudioProcessor {
+class OpenNl3Processor : public juce::AudioProcessor, private juce::Timer {
 public:
     struct UiState {
         nl3::Nl3Board::UiSnapshot hw;
@@ -26,10 +39,40 @@ public:
         float modWheel    = 0.0f;
         bool  auditionOn  = false;
         std::array<bool, 128> heldNotes{};
+        float peakL = 0.0f;
+        float peakR = 0.0f;
+        float limiterGrDb = 0.0f;
+        bool  clipped = false;
+        float cpuLoadPct = 0.0f;
+        int   currentBank = 0;
+        int   currentProgram = 0;
+        int   activeSlot = 0;
+    };
+
+    struct UiStatePod {
+        nl3::Nl3Board::UiSnapshotPod hw;
+        char romFilename[96]{};
+        char statusToast[128]{};
+        float masterLevel = 0.90f;
+        float arpRate     = 0.38f;
+        float glideRate   = 0.16f;
+        float unisonAmt   = 0.25f;
+        float pitchStick  = 0.0f;
+        float modWheel    = 0.0f;
+        bool  auditionOn  = false;
+        std::array<bool, 128> heldNotes{};
+        float peakL = 0.0f;
+        float peakR = 0.0f;
+        float limiterGrDb = 0.0f;
+        bool  clipped = false;
+        float cpuLoadPct = 0.0f;
+        int   currentBank = 0;
+        int   currentProgram = 0;
+        int   activeSlot = 0;
     };
 
     OpenNl3Processor();
-    ~OpenNl3Processor() override = default;
+    ~OpenNl3Processor() override;
 
     // AudioProcessor overrides
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
@@ -46,18 +89,21 @@ public:
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 4.0; }
 
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram(int) override {}
-    const juce::String getProgramName(int) override { return "Nord Lead 3"; }
-    void changeProgramName(int, const juce::String&) override {}
+    int getNumPrograms() override { return 128; }
+    int getCurrentProgram() override;
+    void setCurrentProgram(int index) override;
+    const juce::String getProgramName(int index) override;
+    void changeProgramName(int index, const juce::String& newName) override;
 
     void getStateInformation(juce::MemoryBlock& destData) override;
     void setStateInformation(const void* data, int sizeInBytes) override;
 
-    // Thread-safe UI -> Hardware actions
+    // Lock-free UI -> Hardware actions
     bool loadRomFromFile(const juce::File& file, bool persistPath = true);
     bool importSysexFromFile(const juce::File& file);
+    bool exportSysexDump(const juce::File& file);
+    bool exportFlashBackup(const juce::File& file);
+    bool importFlashBackup(const juce::File& file);
     void turnEncoder(int hwEncId, int steps);
     void turnDial(int steps);
     void setPanelButton(int hwBtnId, bool pressed);
@@ -69,14 +115,59 @@ public:
     void setGlideRate(float norm0To1);
     void setUnisonAmt(float norm0To1);
     void setAftertouch(float norm0To1);
+    void selectBankAndProgram(int bank0to7, int prog0to127);
+    void selectSlot(int slot0to3);
+    void copySlotToSlot(int srcSlot, int dstSlot);
+    void swapSlots(int slotA, int slotB);
     void triggerInitSound(bool fmInit = false);
     void triggerAuditionChord(bool down);
     void sendAllNotesOff();
     void sendVirtualNote(int midiNote, bool isOn, int velocity = 100);
     void sendVirtualMidi(const juce::MidiMessage& msg);
+    void uiBeginParamGesture(const juce::String& id);
+    void uiEndParamGesture(const juce::String& id);
 
+    // Shared Suite API
     UiState getUiState() const;
     bool isPanelButtonDown(int hwBtnId) const;
+    suite::HardwareRomInfo buildHardwareRomInfo() const;
+    juce::AudioProcessorValueTreeState& apvts() { return apvts_; }
+    MidiCcMapping& midiCc() { return midiCc_; }
+    const suite::ExtendedSettings& getExtendedSettings() const noexcept { return extSettings_; }
+    void applyExtendedSettings(const suite::ExtendedSettings& next);
+    suite::MtsEspClient& mtsClient() noexcept { return mtsEsp_; }
+    suite::PatchBankManager& patchManager() noexcept { return patchManager_; }
+    void rebuildPatchManagerBanks();
+    bool loadPatchRecord(const suite::PatchRecord& rec);
+    bool saveCurrentPatchToUserBank(const juce::String& name, const juce::String& bankId);
+    void revertToSavedPatch();
+    void mutateCurrentPatch(float amount);
+    void copyPatchToClipboard();
+    bool pastePatchFromClipboard();
+    bool importPatchFile(const juce::File& file);
+    bool exportPatchPackZip(const juce::File& destZip);
+    bool createUserPatchBank(const juce::String& name);
+    bool renameUserPatchBank(const juce::String& bankId, const juce::String& newName);
+    bool duplicateUserPatchBank(const juce::String& bankId);
+    bool deleteUserPatchBank(const juce::String& bankId);
+    bool performUndo();
+    bool performRedo();
+    bool canUndo() const;
+    bool canRedo() const;
+    void selectAbSlot(int slot);
+    void copyActiveAbSlot();
+    int abActiveSlot() const noexcept { return abSlots_.activeSlot(); }
+    bool isPatchDirty() const noexcept { return patchDirty_.load(std::memory_order_relaxed); }
+    juce::File renderPreviewWav();
+    juce::File renderArpMidiClip();
+
+    int savedEditorWidth() const noexcept { return savedEditorW_.load(std::memory_order_relaxed); }
+    int savedEditorHeight() const noexcept { return savedEditorH_.load(std::memory_order_relaxed); }
+    void setSavedEditorSize(int w, int h) noexcept {
+        savedEditorW_.store(w, std::memory_order_relaxed);
+        savedEditorH_.store(h, std::memory_order_relaxed);
+    }
+
     juce::MidiKeyboardState keyboardState;
 
 private:
@@ -84,7 +175,7 @@ private:
         enum Type : uint8_t {
             EncTurn, DialTurn, BtnSet, ShiftDeferredRelease,
             PitchStick, ModWheel, MasterLevel, ArpRate, GlideRate, UnisonAmt, Aftertouch,
-            MidiMsg, InitSound
+            MidiMsg, InitSound, SelectProg, SelectSlot, Panic
         } type = EncTurn;
         int   id = 0;
         int   iVal = 0;
@@ -93,24 +184,59 @@ private:
         uint8_t midiLen = 0;
     };
 
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    void timerCallback() override;
+    void autoDiscoverAndLoadRom();
+    void saveRomPathConfig(const juce::String& path);
+    juce::File getRomConfigFile() const;
+    void enqueueCmd(const PendingCmd& cmd) noexcept;
+    void flushCommandsLocked();
+    void syncApvtsToBoardLocked();
+    void syncBoardToApvtsLocked();
+    void emitMidiClockIfNeededLocked(int numSamples, double bpm, bool playing);
+    void advanceButtonDwellLocked(int numSamples);
+    void publishSnapshotLocked();
+    void setToastLocked(const juce::String& msg);
+    void trackMidiMessage(const uint8_t* data, int len);
+    juce::MemoryBlock capturePatchStateBlock();
+    void applyPatchStateBlock(const juce::MemoryBlock& mb);
+
     mutable std::mutex boardMutex_;
     nl3::Nl3Board board_;
 
-    mutable std::mutex cmdMutex_;
-    std::deque<PendingCmd> cmdQueue_;
+    juce::AudioProcessorValueTreeState apvts_;
+    MidiCcMapping midiCc_{ apvts_ };
+    suite::StateUndoManager undo_;
+    suite::AbCompareSlots abSlots_;
+    suite::ExtendedSettings extSettings_;
+    mutable suite::TripleBuffer<suite::RtSettings> rtSettings_;
+    suite::MtsEspClient mtsEsp_;
+    suite::SafetyLimiter safetyLimiter_;
+    suite::PostFxRack postFx_;
+    suite::MidiOutFramer<> midiOutFramer_;
+    suite::PatchBankManager patchManager_{ "OpenAM-NL3-HW" };
+    juce::File userBanksRoot_;
+    juce::MemoryBlock lastSavedBlock_;
+    juce::MemoryBlock clipboardBlock_;
 
-    mutable std::mutex snapMutex_;
-    UiState uiState_;
+    suite::SpscRing<PendingCmd, 512> cmdFifo_;
+    mutable suite::TripleBuffer<UiStatePod> snapPodBuf_;
+    std::array<std::atomic<bool>, 80> btnDownAtomic_{};
 
     juce::String loadedRomPath_;
     juce::String loadedRomName_;
-    juce::String statusToast_;
+    std::string loadedRomSha256_;
+    uint32_t loadedRomCrc32_ = 0;
+    char statusToastBuf_[128]{};
     int toastFramesRemaining_ = 0;
     bool auditionDown_ = false;
     std::array<bool, 128> heldNotes_{};
     std::array<int, 80>   buttonHoldSamples_{};
     std::array<bool, 80>  buttonPendingRelease_{};
     double hostSampleRate_ = 48000.0;
+    bool hostWasPlaying_ = false;
+    double midiClockPhase_ = 0.0;
+    float lastCpuPct_ = 0.0f;
 
     float masterLevel_ = 0.90f;
     float arpRate_     = 0.38f;
@@ -119,18 +245,24 @@ private:
     float pitchStick_  = 0.0f;
     float modWheel_    = 0.0f;
 
-    // MIDI OUT parser state (reassembles raw bytes from MC68331 SCI TX)
-    std::vector<uint8_t> midiOutBuf_;
+    float lastApvtsMaster_ = 0.90f;
+    float lastApvtsArp_    = 0.38f;
+    float lastApvtsGlide_  = 0.16f;
+    float lastApvtsUnison_ = 0.25f;
+    float lastApvtsPitch_  = 0.0f;
+    float lastApvtsMod_    = 0.0f;
+    float lastApvtsAt_     = 0.0f;
+    int   lastApvtsSlot_   = 0;
+    std::array<int, 20> lastSynthCcVal_{};
 
-    void autoDiscoverAndLoadRom();
-    void saveRomPathConfig(const juce::String& path);
-    juce::File getRomConfigFile() const;
-    void enqueueCmd(const PendingCmd& cmd);
-    void flushCommandsLocked();
-    void advanceButtonDwellLocked(int numSamples);
-    void publishSnapshotLocked();
-    void setToastLocked(const juce::String& msg);
-    void trackMidiMessage(const uint8_t* data, int len);
+    std::atomic<int> currentBank_{ 0 };
+    std::atomic<int> currentProgram_{ 0 };
+    std::atomic<int> activeSlot_{ 0 };
+    std::atomic<bool> patchDirty_{ false };
+    std::atomic<int> savedEditorW_{ 0 };
+    std::atomic<int> savedEditorH_{ 0 };
+
+    suite::LastSessionState lastSession_{ *this, "OpenAM-NL3-HW" };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenNl3Processor)
 };
