@@ -532,7 +532,7 @@ void Nl3Panel::paintTopBar(juce::Graphics& g) {
     g.drawHorizontalLine(int(topBarRect_.getBottom()) - 1, 0.0f, float(kLogicalW));
 
     // Monogram crimson pill + clean instrument title
-    juce::Rectangle<float> badge(18.0f, 9.0f, 76.0f, 24.0f);
+    juce::Rectangle<float> badge(18.0f, 9.0f, 112.0f, 24.0f);
     juce::ColourGradient badgeGrad(juce::Colour(Palette::kNordRedTop), badge.getX(), badge.getY(),
                                    juce::Colour(Palette::kNordRedBot), badge.getX(), badge.getBottom(), false);
     g.setGradientFill(badgeGrad);
@@ -540,12 +540,12 @@ void Nl3Panel::paintTopBar(juce::Graphics& g) {
     g.setColour(juce::Colours::white.withAlpha(0.25f));
     g.drawRoundedRectangle(badge, 4.0f, 0.8f);
     g.setColour(juce::Colours::white);
-    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-    g.drawText("OpenNL3", badge, juce::Justification::centred);
+    g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
+    g.drawFittedText("OpenAM-NL3-HW", badge.reduced(4.0f, 0.0f).toNearestInt(), juce::Justification::centred, 1);
 
     g.setColour(juce::Colour(0xFFE6E4E8u));
-    g.setFont(juce::FontOptions(12.5f, juce::Font::bold));
-    g.drawText("CLAVIA NORD LEAD 3", 106, 0, 174, 42, juce::Justification::centredLeft);
+    g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
+    g.drawFittedText("CLAVIA NORD LEAD 3", 138, 0, 144, 42, juce::Justification::centredLeft, 1);
 
     // Recessed hardware telemetry status pill (zero collision with title or buttons!)
     juce::Rectangle<float> pill(288.0f, 8.0f, 476.0f, 26.0f);
