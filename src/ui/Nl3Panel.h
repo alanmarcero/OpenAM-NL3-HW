@@ -15,9 +15,9 @@ class Nl3Panel : public juce::Component,
                  public juce::FileDragAndDropTarget,
                  private juce::Timer {
 public:
-    static constexpr int kLogicalW      = 1440;
-    static constexpr int kLogicalHBase  = 780;
-    static constexpr int kLogicalHInsp  = 910;
+    static constexpr int kLogicalW      = 1600;
+    static constexpr int kLogicalHBase  = 960;
+    static constexpr int kLogicalHInsp  = 1096;
 
     explicit Nl3Panel(OpenNl3Processor& processor);
     ~Nl3Panel() override;
@@ -28,6 +28,10 @@ public:
     std::function<void()> onLayoutChanged;
 
     void refreshState();
+
+    // Exposed for headless layout verification
+    size_t encoderCount() const { return encoders_.size(); }
+    size_t buttonCount() const { return buttons_.size(); }
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -49,6 +53,7 @@ private:
         juce::String label;
         int hwEncId = 0;
         uint16_t ringBase = 0;
+        RingColorMode colorMode = RingColorMode::AllRed;
         juce::Point<float> center;
         float visualAngle = 0.0f;
     };
@@ -56,6 +61,8 @@ private:
     struct PotCtrl {
         juce::String label;
         int potId = 0; // 0=Master, 1=ArpRate, 2=GlideRate, 3=UnisonAmt
+        float radius = 16.5f;
+        bool masterWedgeArc = false;
         juce::Point<float> center;
     };
 
@@ -64,18 +71,24 @@ private:
         juce::String shiftSub;
         int hwBtnId = 0;
         uint16_t ledId = 0xFFFFu;
+        LedColor ledColor = LedColor::Red;
+        ButtonStyle style = ButtonStyle::Standard;
+        bool onDarkSlate = false;
+        bool latchable = false;
+        bool isMorphBtn = false;
         juce::Rectangle<float> bounds;
-        bool isSlot = false;
-        bool isShift = false;
     };
 
-    struct LedGroup {
+    struct TriLedWindowCtrl {
         uint16_t groupBase = 0;
-        int count = 6;
-        bool horizontal = false;
-        std::array<const char*, 6> labels{};
-        juce::Point<float> origin;
-        float step = 14.0f;
+        juce::Point<float> center;
+        bool isOscWave = false;
+    };
+
+    struct UtilBtn {
+        juce::String label;
+        int id = 0;
+        juce::Rectangle<float> bounds;
     };
 
     OpenNl3Processor& processor_;
@@ -84,27 +97,25 @@ private:
     std::vector<EncoderCtrl> encoders_;
     std::vector<PotCtrl> pots_;
     std::vector<ButtonCtrl> buttons_;
-    std::vector<LedGroup> ledGroups_;
+    std::vector<TriLedWindowCtrl> triWindows_;
+    std::vector<UtilBtn> utilBtns_;
+    std::unique_ptr<juce::FileChooser> fileChooser_;
 
     juce::Rectangle<float> topBarRect_;
-    juce::Rectangle<float> displayWindowRect_;
-    juce::Rectangle<float> lcdRect_;
+    juce::Rectangle<float> topScopeRect_;
+    juce::Rectangle<float> topMeterLRect_;
+    juce::Rectangle<float> topMeterRRect_;
+    juce::Rectangle<float> lcdBezelRect_;
     juce::Rectangle<float> sevenSegRect_;
     juce::Point<float>     dialCenter_;
     float                  dialAngle_ = -0.8f;
-    juce::Rectangle<float> pitchStickRect_;
     juce::Rectangle<float> modWheelRect_;
-    juce::Rectangle<float> faceMonitorRect_;
+    juce::Rectangle<float> pitchStickRect_;
     juce::Rectangle<float> keybedRect_;
     juce::Rectangle<float> inspectorRect_;
 
-    struct UtilBtn {
-        juce::String label;
-        int id = 0;
-        juce::Rectangle<float> bounds;
-    };
-    std::vector<UtilBtn> utilBtns_;
-    std::unique_ptr<juce::FileChooser> fileChooser_;
+    juce::Image staticBg_;
+    bool staticBgDirty_ = true;
 
     enum class DragKind { None, Encoder, Dial, Pot, PitchStick, ModWheel, Keybed, Button };
     DragKind dragKind_ = DragKind::None;
@@ -120,18 +131,23 @@ private:
     int   activeNote_  = -1;
     bool  dragHoverFile_ = false;
     bool  showInspector_ = false;
+    bool  shiftLatched_  = false;
+    int   latchedMorphBtnId_ = -1;
 
     void buildLayout();
+    void ensureStaticBackground();
     void timerCallback() override;
     void openRomPicker();
     void openSysexPicker();
+    void releaseLatchedMorph();
+    void releaseLatchedShift();
     int  hitTestKeybed(juce::Point<float> pos) const;
     float getPotValue(int potId) const;
     void setPotValue(int potId, float v);
 
+    void paintStaticFaceplate(juce::Graphics& g);
     void paintTopBar(juce::Graphics& g);
-    void paintChassisAndSections(juce::Graphics& g);
-    void paintFaceplateBrandAndMonitor(juce::Graphics& g);
+    void paintDynamicDisplaysAndBrandLeds(juce::Graphics& g);
     void paintPitchAndMod(juce::Graphics& g);
     void paintKeybed(juce::Graphics& g);
     void paintInspector(juce::Graphics& g);

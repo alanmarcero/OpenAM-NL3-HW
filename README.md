@@ -48,7 +48,7 @@ Click **Silicon** in the top bar to open the collapsible Silicon Hardware Inspec
 ![OpenAM-NL3-HW Silicon Hardware Inspector](docs/screenshots/opennl3-inspector.png)
 
 - Drag vertically or scroll over any of the 26 infinite encoders (hold `Shift` for fine resolution) and the Master Program Dial.
-- Hold on-panel **SHIFT** (or use top-bar **Init Sound** / **Init FM** buttons) for secondary silkscreen functions (`INIT`, `FM`, `LEG`, `KBT`, `DUAL`, `VEL`, `RUN`, `SPLIT`).
+- Click on-panel **SHIFT** to latch (or use top-bar **Init Sound** / **Init FM** buttons) for secondary silkscreen functions (`INIT`, `FM`, `LEG`, `KBT`, `DUAL`, `VEL`, `RUN`, `SPLIT`), and click any **MORPH ASSIGN** button (`VEL`, `KBD`, `A.T.`, `WHL`) to latch hardware morph mapping while dragging encoders.
 - Once booted, Slot A initializes automatically via hardware `Shift + Synth` (`Init sound`). Play via MIDI, the on-screen 49-key keybed (`C2-C6`), QWERTY (`Z-M` = C3-B3, `Q-I` = C4-C5), or the **Audition** chord toggle. Press `Esc` or **Panic** for All Notes Off.
 - Click **Import .syx** (or drag and drop a `.syx` patch/bank) to load Nord Lead 3 programs through the MC68331 MIDI UART.
 
