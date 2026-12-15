@@ -360,7 +360,7 @@ public:
     void setAftertouch(float norm0To1);
     void setSustainPedal(bool pressed);
 
-    // Trigger real OS Init Sound (Shift + Synth) or Init FM Sound (Shift + Sound)
+    // Trigger real OS Init Sound (Shift + Sound) or Init FM Sound (Shift + Synth)
     void triggerInitSound(bool fmInit = false);
 
     // Query LED state directly from emulated LED matrix ($13B840)
