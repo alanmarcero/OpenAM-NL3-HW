@@ -199,7 +199,7 @@ private:
     void setToastLocked(const juce::String& msg);
     void trackMidiMessage(const uint8_t* data, int len);
     juce::MemoryBlock capturePatchStateBlock();
-    void applyPatchStateBlock(const juce::MemoryBlock& mb);
+    void applyPatchStateBlock(const juce::MemoryBlock& mb, bool preserveLocked = false);
 
     mutable std::mutex boardMutex_;
     nl3::Nl3Board board_;
