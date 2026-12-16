@@ -355,9 +355,10 @@ suite::HardwareRomInfo OpenNl3Processor::buildHardwareRomInfo() const {
     return info;
 }
 
-void OpenNl3Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
+void OpenNl3Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     std::lock_guard<std::mutex> lk(boardMutex_);
     hostSampleRate_ = (sampleRate > 0.0) ? sampleRate : 48000.0;
+    monoScratchR_.assign(static_cast<size_t>(std::max(16384, samplesPerBlock)), 0.0f);
     board_.setHostSampleRate(hostSampleRate_);
     safetyLimiter_.prepare(hostSampleRate_);
     postFx_.prepare(hostSampleRate_);
@@ -839,22 +840,28 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     const auto t0 = std::chrono::steady_clock::now();
 
     const int numSamples = buffer.getNumSamples();
-    auto mainBus = getBusBuffer(buffer, false, 0);
-    if (mainBus.getNumChannels() < 2 || numSamples <= 0) {
+    const int totalBufCh = buffer.getNumChannels();
+    if (totalBufCh <= 0 || numSamples <= 0) {
         buffer.clear();
         return;
     }
 
-    float* outL = mainBus.getWritePointer(0);
-    float* outR = mainBus.getWritePointer(1);
+    // Bounds-check bus pointers directly against buffer.getNumChannels() so 1-ch buffers never read OOB.
+    const int bus0Ch = getChannelCountOfBus(false, 0);
+    const int mainCh = std::min(totalBufCh, std::max(1, bus0Ch));
+    const bool isStereoMain = (mainCh > 1);
+    float* outL = buffer.getWritePointer(0);
+    float* outR = isStereoMain ? buffer.getWritePointer(1) : nullptr;
+    const bool useMonoScratch = (!isStereoMain && numSamples <= static_cast<int>(monoScratchR_.size()));
+    if (useMonoScratch)
+        outR = monoScratchR_.data();
+
     float* auxL = nullptr;
     float* auxR = nullptr;
-    if (getBusCount(false) > 1 && getBus(false, 1)->isEnabled()) {
-        auto auxBus = getBusBuffer(buffer, false, 1);
-        if (auxBus.getNumChannels() >= 2) {
-            auxL = auxBus.getWritePointer(0);
-            auxR = auxBus.getWritePointer(1);
-        }
+    const int bus1Ch = (getBusCount(false) > 1) ? getChannelCountOfBus(false, 1) : 0;
+    if (getBusCount(false) > 1 && getBus(false, 1)->isEnabled() && bus1Ch >= 2 && bus0Ch + 2 <= totalBufCh) {
+        auxL = buffer.getWritePointer(bus0Ch);
+        auxR = buffer.getWritePointer(bus0Ch + 1);
     }
 
     keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples, false);
@@ -974,41 +981,79 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
         board_.pushMidiMessage(raw, static_cast<size_t>(sz));
     };
 
+    auto renderSpan = [&](int start, int count) {
+        if (count <= 0) return;
+        if (outR != nullptr) {
+            board_.processAudio4(outL + start, outR + start,
+                                 auxL ? (auxL + start) : nullptr,
+                                 auxR ? (auxR + start) : nullptr, count);
+            return;
+        }
+        const int scratchCap = static_cast<int>(monoScratchR_.size());
+        int pos = 0;
+        while (pos < count) {
+            const int chunk = scratchCap > 0 ? std::min(count - pos, scratchCap) : (count - pos);
+            float* tmpR = scratchCap > 0 ? monoScratchR_.data() : (outL + start + pos);
+            board_.processAudio4(outL + start + pos, tmpR,
+                                 auxL ? (auxL + start + pos) : nullptr,
+                                 auxR ? (auxR + start + pos) : nullptr, chunk);
+            if (tmpR != outL + start + pos) {
+                for (int i = 0; i < chunk; ++i)
+                    outL[start + pos + i] = 0.5f * (outL[start + pos + i] + tmpR[i]);
+            }
+            pos += chunk;
+        }
+    };
+
     // Sample-accurate MIDI sub-block rendering across metadata.samplePosition boundaries
     int cursor = 0;
     for (const auto metadata : midiMessages) {
         const int evPos = std::clamp(metadata.samplePosition, cursor, numSamples);
         if (evPos > cursor) {
-            const int chunk = evPos - cursor;
-            board_.processAudio4(outL + cursor, outR + cursor,
-                                 auxL ? (auxL + cursor) : nullptr,
-                                 auxR ? (auxR + cursor) : nullptr, chunk);
+            renderSpan(cursor, evPos - cursor);
             cursor = evPos;
         }
         handleIncomingMidi(metadata.getMessage());
     }
-    if (cursor < numSamples) {
-        const int chunk = numSamples - cursor;
-        board_.processAudio4(outL + cursor, outR + cursor,
-                             auxL ? (auxL + cursor) : nullptr,
-                             auxR ? (auxR + cursor) : nullptr, chunk);
-    }
+    if (cursor < numSamples)
+        renderSpan(cursor, numSamples - cursor);
 
     advanceButtonDwellLocked(numSamples);
 
     // Optional studio Post-FX Rack (bypassed by default for authentic hardware playback)
-    postFx_.process(outL, outR, numSamples, rt.postFx, hostBpm);
+    if (outR != nullptr) {
+        postFx_.process(outL, outR, numSamples, rt.postFx, hostBpm);
+        if (useMonoScratch) {
+            for (int i = 0; i < numSamples; ++i)
+                outL[i] = 0.5f * (outL[i] + outR[i]);
+        }
+    } else {
+        const int scratchCap = static_cast<int>(monoScratchR_.size());
+        int pos = 0;
+        while (pos < numSamples) {
+            const int chunk = scratchCap > 0 ? std::min(numSamples - pos, scratchCap) : (numSamples - pos);
+            float* tmpR = scratchCap > 0 ? monoScratchR_.data() : (outL + pos);
+            if (tmpR != outL + pos)
+                std::memcpy(tmpR, outL + pos, static_cast<size_t>(chunk) * sizeof(float));
+            postFx_.process(outL + pos, tmpR, chunk, rt.postFx, hostBpm);
+            if (tmpR != outL + pos) {
+                for (int i = 0; i < chunk; ++i)
+                    outL[pos + i] = 0.5f * (outL[pos + i] + tmpR[i]);
+            }
+            pos += chunk;
+        }
+    }
 
     // Master Volume + Safety Limiter (smooth gain + zero-alloc metering)
     safetyLimiter_.setMasterVolumeDb(rt.masterVolumeDb);
     safetyLimiter_.setMode(static_cast<suite::SafetyLimiter::Mode>(rt.limiterMode));
     safetyLimiter_.setCeilingDb(rt.limiterCeilingDb);
-    safetyLimiter_.process(outL, outR, numSamples);
+    safetyLimiter_.process(outL, isStereoMain ? outR : nullptr, numSamples);
 
     // Standalone metronome & WAV quick-recorder tap
     auto& bridge = suite::StandaloneAudioBridge::instance();
-    bridge.mixMetronomeIfEnabled(outL, outR, numSamples, hostSampleRate_);
-    const float* tapPtrs[2] = { outL, outR };
+    bridge.mixMetronomeIfEnabled(outL, isStereoMain ? outR : nullptr, numSamples, hostSampleRate_);
+    const float* tapPtrs[2] = { outL, isStereoMain ? outR : outL };
     bridge.tapAudioBlock(tapPtrs, 2, numSamples);
 
     // Zero-allocation streaming MIDI Out framing (fixes 100% SysEx drop bug!)
@@ -1217,11 +1262,18 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
         const auto sramVec  = decompressProp("sramGz");
 
         std::lock_guard<std::mutex> lk(boardMutex_);
+        const bool prevLock = extSettings_.rt.lockMasterSection;
+        const float prevMasterDb = extSettings_.rt.masterVolumeDb;
+        const int prevLimiterMode = extSettings_.rt.limiterMode;
+        const float prevCeilingDb = extSettings_.rt.limiterCeilingDb;
+        const auto* masterRaw = apvts_.getRawParameterValue("masterLevel");
+        const float prevMasterLevel = masterRaw != nullptr ? masterRaw->load() : masterLevel_;
+
         if (auto apvtsTree = state.getChildWithName(apvts_.state.getType()); apvtsTree.isValid())
             apvts_.replaceState(apvtsTree.createCopy());
 
         // Thread-safe restoration under boardMutex_, always applied even when userFlashGz is absent!
-        masterLevel_ = std::clamp(float(state.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
+        masterLevel_ = prevLock ? prevMasterLevel : std::clamp(float(state.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
         arpRate_     = std::clamp(float(state.getProperty("arpRate", 0.38f)), 0.0f, 1.0f);
         glideRate_   = std::clamp(float(state.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
         unisonAmt_   = std::clamp(float(state.getProperty("unisonAmt", 0.25f)), 0.0f, 1.0f);
@@ -1259,6 +1311,12 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
             if (auto extXml = extTree.createXml()) {
                 suite::ExtendedSettings restored;
                 restored.fromXml(extXml.get());
+                if (prevLock) {
+                    restored.rt.lockMasterSection = true;
+                    restored.rt.masterVolumeDb = prevMasterDb;
+                    restored.rt.limiterMode = prevLimiterMode;
+                    restored.rt.limiterCeilingDb = prevCeilingDb;
+                }
                 extSettings_ = restored;
                 rtSettings_.publish(extSettings_.rt);
                 board_.setTurboMidi(extSettings_.rt.turboMidi);
@@ -1608,6 +1666,8 @@ juce::File OpenNl3Processor::renderPreviewWav() {
     auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("OpenAM-NL3-HW");
     dir.createDirectory();
     auto file = dir.getNonexistentChildFile("OpenAM-NL3-HW-preview", ".wav", false);
+    if (file.existsAsFile())
+        file.deleteFile();
     juce::WavAudioFormat wav;
     std::unique_ptr<juce::OutputStream> os(file.createOutputStream());
     if (!os) return {};

@@ -104,6 +104,37 @@ int runAutomatedChecks() {
         check(std::abs(st.glideRate - 0.33f) < 0.01f, "glideRate restored under mutex");
         check(std::abs(st.unisonAmt - 0.84f) < 0.01f, "unisonAmt restored under mutex");
         check(p2.getExtendedSettings().rt.ignoreProgramChange == true, "ExtendedSettings restored");
+
+        // Regression: lockMasterSection preserves master volume & limiter across setStateInformation()
+        auto lockExt = p2.getExtendedSettings();
+        lockExt.rt.lockMasterSection = true;
+        lockExt.rt.masterVolumeDb = -5.5f;
+        lockExt.rt.limiterMode = 2;
+        p2.applyExtendedSettings(lockExt);
+        p2.setMasterLevel(0.37f);
+        p2.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        buf.clear();
+        midi.clear();
+        p2.processBlock(buf, midi);
+        const auto lockedSt = p2.getUiState();
+        const auto afterExt = p2.getExtendedSettings();
+        check(afterExt.rt.lockMasterSection
+                  && std::abs(afterExt.rt.masterVolumeDb - (-5.5f)) < 0.01f
+                  && afterExt.rt.limiterMode == 2
+                  && std::abs(lockedSt.masterLevel - 0.37f) < 0.01f,
+              "lockMasterSection preserves master volume & limiter across setStateInformation()");
+
+        // Regression: mono 1-channel 2048-sample buffer under stereo bus layout never reads OOB
+        juce::AudioBuffer<float> monoBuf(1, 2048);
+        monoBuf.clear();
+        juce::MidiBuffer mm;
+        mm.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)), 0);
+        p2.processBlock(monoBuf, mm);
+        bool allFinite = true;
+        for (int i = 0; i < monoBuf.getNumSamples(); ++i) {
+            if (!std::isfinite(monoBuf.getSample(0, i))) allFinite = false;
+        }
+        check(allFinite, "mono 1-ch 2048-sample buffer renders safely under stereo bus layout");
     }
 
     // 2. Legacy state blob without userFlashGz still applies masterLevel/arpRate/glideRate/unisonAmt

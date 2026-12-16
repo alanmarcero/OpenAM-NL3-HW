@@ -234,6 +234,7 @@ private:
     std::array<int, 80>   buttonHoldSamples_{};
     std::array<bool, 80>  buttonPendingRelease_{};
     double hostSampleRate_ = 48000.0;
+    std::vector<float> monoScratchR_;
     bool hostWasPlaying_ = false;
     double midiClockPhase_ = 0.0;
     float lastCpuPct_ = 0.0f;
