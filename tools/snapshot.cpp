@@ -124,6 +124,32 @@ int runAutomatedChecks() {
                   && std::abs(lockedSt.masterLevel - 0.37f) < 0.01f,
               "lockMasterSection preserves master volume & limiter across setStateInformation()");
 
+        // Regression: pastePatchFromClipboard preserves locked masterLevel & locked parameters
+        p2.setMasterLevel(0.88f);
+        p2.copyPatchToClipboard();
+        p2.setMasterLevel(0.24f);
+        p2.setArpRate(0.73f);
+        p2.midiCc().setLocked("arpRate", true);
+        p2.pastePatchFromClipboard();
+        buf.clear();
+        midi.clear();
+        p2.processBlock(buf, midi);
+        const auto pastedSt = p2.getUiState();
+        check(std::abs(pastedSt.masterLevel - 0.24f) < 0.01f && std::abs(pastedSt.arpRate - 0.73f) < 0.01f,
+              "pastePatchFromClipboard preserves locked masterLevel and locked parameters");
+        p2.midiCc().setLocked("arpRate", false);
+
+        // Regression: sendAllNotesOff() uses keyboardState.reset() so next block does not inject stale NoteOff
+        p2.keyboardState.noteOn(1, 60, 0.85f);
+        p2.sendAllNotesOff();
+        juce::MidiBuffer postPanicMidi;
+        postPanicMidi.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)), 0);
+        p2.keyboardState.processNextMidiBuffer(postPanicMidi, 0, 128, true);
+        bool hadStaleNoteOff = false;
+        for (const auto meta : postPanicMidi)
+            if (meta.getMessage().isNoteOff()) hadStaleNoteOff = true;
+        check(!hadStaleNoteOff, "sendAllNotesOff() does not inject stale MidiKeyboardState NoteOff on next block");
+
         // Regression: mono 1-channel 2048-sample buffer under stereo bus layout never reads OOB
         juce::AudioBuffer<float> monoBuf(1, 2048);
         monoBuf.clear();

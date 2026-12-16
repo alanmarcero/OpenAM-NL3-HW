@@ -597,7 +597,7 @@ void OpenNl3Processor::triggerAuditionChord(bool down) {
 
 void OpenNl3Processor::sendAllNotesOff() {
     auditionDown_ = false;
-    keyboardState.allNotesOff(0);
+    keyboardState.reset();
     midiCc_.clearPerformance();
     PendingCmd c;
     c.type = PendingCmd::Panic;
@@ -1493,7 +1493,7 @@ void OpenNl3Processor::copyPatchToClipboard() {
 
 bool OpenNl3Processor::pastePatchFromClipboard() {
     if (clipboardBlock_.getSize() == 0) return false;
-    applyPatchStateBlock(clipboardBlock_);
+    applyPatchStateBlock(clipboardBlock_, true);
     patchDirty_.store(true, std::memory_order_relaxed);
     lastSession_.markDirty();
     return true;
@@ -1506,7 +1506,7 @@ bool OpenNl3Processor::importPatchFile(const juce::File& file) {
     if (ext == ".nl3patch") {
         juce::MemoryBlock mb;
         if (!file.loadFileAsData(mb)) return false;
-        applyPatchStateBlock(mb);
+        applyPatchStateBlock(mb, true);
         return true;
     }
     if (ext == ".zip" || ext == ".exe" || ext == ".bin")
@@ -1596,22 +1596,43 @@ juce::MemoryBlock OpenNl3Processor::capturePatchStateBlock() {
     return mb;
 }
 
-void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb) {
+void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb, bool preserveLocked) {
     if (mb.getSize() == 0) return;
     auto t = juce::ValueTree::readFromData(mb.getData(), mb.getSize());
     if (!t.isValid()) return;
     std::lock_guard<std::mutex> lk(boardMutex_);
+    std::vector<std::pair<juce::RangedAudioParameter*, float>> preserved;
+    const bool keepMaster = preserveLocked && (extSettings_.rt.lockMasterSection || midiCc_.isLocked("masterLevel"));
+    const bool keepArp = preserveLocked && midiCc_.isLocked("arpRate");
+    const bool keepGlide = preserveLocked && midiCc_.isLocked("glideRate");
+    const bool keepUnison = preserveLocked && midiCc_.isLocked("unisonAmt");
+    const float prevMaster = masterLevel_;
+    const float prevArp = arpRate_;
+    const float prevGlide = glideRate_;
+    const float prevUnison = unisonAmt_;
+    if (preserveLocked) {
+        const bool lockMaster = extSettings_.rt.lockMasterSection;
+        for (auto* p : getParameters()) {
+            if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(p)) {
+                const auto id = ranged->getParameterID();
+                if (midiCc_.isLocked(id) || (lockMaster && id == "masterLevel"))
+                    preserved.emplace_back(ranged, ranged->getValue());
+            }
+        }
+    }
     if (auto apvtsTree = t.getChildWithName(apvts_.state.getType()); apvtsTree.isValid())
         apvts_.replaceState(apvtsTree.createCopy());
-    masterLevel_ = std::clamp(float(t.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
-    arpRate_     = std::clamp(float(t.getProperty("arpRate", 0.38f)), 0.0f, 1.0f);
-    glideRate_   = std::clamp(float(t.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
-    unisonAmt_   = std::clamp(float(t.getProperty("unisonAmt", 0.25f)), 0.0f, 1.0f);
+    masterLevel_ = keepMaster ? prevMaster : std::clamp(float(t.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
+    arpRate_     = keepArp    ? prevArp    : std::clamp(float(t.getProperty("arpRate", 0.38f)), 0.0f, 1.0f);
+    glideRate_   = keepGlide  ? prevGlide  : std::clamp(float(t.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
+    unisonAmt_   = keepUnison ? prevUnison : std::clamp(float(t.getProperty("unisonAmt", 0.25f)), 0.0f, 1.0f);
     board_.setMasterLevel(masterLevel_);
     board_.setArpRate(arpRate_);
     board_.setGlideRate(glideRate_);
     board_.setUnisonAmt(unisonAmt_);
     syncBoardToApvtsLocked();
+    for (const auto& [ranged, val] : preserved)
+        ranged->setValueNotifyingHost(val);
     publishSnapshotLocked();
 }
 
