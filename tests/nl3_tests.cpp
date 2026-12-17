@@ -226,6 +226,19 @@ static void testDsp56362() {
             dsp.a = 1LL << 46; dsp.sr = 0x0300u | Dsp56362::SR_S1; dsp.pc = 0x15C; dsp.step();
             const bool euS1 = (dsp.sr & (Dsp56362::SR_E | Dsp56362::SR_U)) == Dsp56362::SR_E;
             CHECK(euS0 && euS1, "DSP56362 E/U flags shift with SR_S0/SR_S1 scaling modes");
+
+            // Wave 4A regression: ADDL/SUBL intermediate left-shift overflow sets V|L
+            dsp.writeP(0x15E, 0x200012u); dsp.writeP(0x15F, 0x0C015Fu); // ADDL B, A
+            dsp.writeP(0x160, 0x200016u); dsp.writeP(0x161, 0x0C0161u); // SUBL B, A
+            dsp.a = 0x0040000000000000LL; dsp.b = 0; dsp.sr = 0x0300u; dsp.pc = 0x15E; dsp.step();
+            const bool addlStep = (dsp.a == -0x0080000000000000LL) &&
+                ((dsp.sr & (Dsp56362::SR_V | Dsp56362::SR_L)) == (Dsp56362::SR_V | Dsp56362::SR_L));
+            dsp.a = 0x0040000000000000LL; dsp.b = 0; dsp.sr = 0x0300u; dsp.pc = 0x15E; dsp.runOneAudioPair(16);
+            const bool addlRun = (dsp.a == -0x0080000000000000LL) &&
+                ((dsp.sr & (Dsp56362::SR_V | Dsp56362::SR_L)) == (Dsp56362::SR_V | Dsp56362::SR_L));
+            dsp.a = -0x0040000000000001LL; dsp.b = 0; dsp.sr = 0x0300u; dsp.pc = 0x160; dsp.runOneAudioPair(16);
+            const bool sublRun = ((dsp.sr & (Dsp56362::SR_V | Dsp56362::SR_L)) == (Dsp56362::SR_V | Dsp56362::SR_L));
+            CHECK(addlStep && addlRun && sublRun, "DSP56362 ADDL/SUBL set V|L on intermediate left-shift overflow");
         }
     }
 
