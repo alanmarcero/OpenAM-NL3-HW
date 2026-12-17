@@ -204,6 +204,28 @@ static void testDsp56362() {
             const bool immRunOk = (dsp.a & 0xFFFFFFLL) == 0x34LL && ((dsp.a >> 24) & 0xFFFFFFLL) == 0x56LL &&
                                   ((dsp.a >> 48) & 0xFFLL) == 0x78LL && dsp.x0 == 0x120000u;
             CHECK(immStepOk && immRunOk, "DSP56362 MOVE #xx, D loads LSBs for A0..B2 and MSBs for X0..Y1");
+
+            // Wave 3B regressions: DO #0 skips body; MOVE A, L:$10 saturates 48-bit; E/U respects S0/S1
+            dsp.writeP(0x156, 0x060080u); dsp.writeP(0x157, 0x000158u);
+            dsp.writeP(0x158, 0x200040u); dsp.writeP(0x159, 0x0C0159u);
+            dsp.a = 0; dsp.x0 = 1; dsp.sr = 0x0300u; dsp.pc = 0x156; dsp.step();
+            const bool do0Step = (dsp.pc == 0x159u && dsp.a == 0);
+            dsp.a = 0; dsp.x0 = 1; dsp.sr = 0x0300u; dsp.pc = 0x156; dsp.runOneAudioPair(16);
+            CHECK(do0Step && dsp.a == 0, "DSP56362 DO #0 skips loop body in step() and runOneAudioPair()");
+            dsp.writeP(0x15A, 0x481000u); // MOVE A, L:$10
+            dsp.writeP(0x15B, 0x0C015Bu);
+            dsp.a = 0x0123456789ABCDELL; dsp.sr = 0x0300u; dsp.pc = 0x15A; dsp.runOneAudioPair(16);
+            const bool lPos = (dsp.readX(0x10) == 0x7FFFFFu && dsp.readY(0x10) == 0xFFFFFFu && (dsp.sr & Dsp56362::SR_L) != 0u);
+            dsp.a = -0x0123456789ABCDELL; dsp.sr = 0x0300u; dsp.pc = 0x15A; dsp.step();
+            const bool lNeg = (dsp.readX(0x10) == 0x800000u && dsp.readY(0x10) == 0x000000u && (dsp.sr & Dsp56362::SR_L) != 0u);
+            CHECK(lPos && lNeg, "DSP56362 MOVE A, L:$10 performs 48-bit saturation on overflow");
+            dsp.writeP(0x15C, 0x200003u); // TST A
+            dsp.writeP(0x15D, 0x0C015Du);
+            dsp.a = 1LL << 46; dsp.sr = 0x0300u | Dsp56362::SR_S0; dsp.pc = 0x15C; dsp.runOneAudioPair(16);
+            const bool euS0 = (dsp.sr & (Dsp56362::SR_E | Dsp56362::SR_U)) == Dsp56362::SR_U;
+            dsp.a = 1LL << 46; dsp.sr = 0x0300u | Dsp56362::SR_S1; dsp.pc = 0x15C; dsp.step();
+            const bool euS1 = (dsp.sr & (Dsp56362::SR_E | Dsp56362::SR_U)) == Dsp56362::SR_E;
+            CHECK(euS0 && euS1, "DSP56362 E/U flags shift with SR_S0/SR_S1 scaling modes");
         }
     }
 
