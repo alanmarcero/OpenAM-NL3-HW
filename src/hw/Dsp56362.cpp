@@ -1487,17 +1487,21 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 }
                 return;
             }
-            // JCLR / JSET qq: 0000 0001 10qq qqqq 1S b bbbbb
-            if ((op & 0xFFC080u) == 0x018080u) {
+            // JCLR / JSET / JSCLR / JSSET qq: 0000 0001 1Jqq qqqq 1S b bbbbb
+            if ((op & 0xFF8080u) == 0x018080u) {
                 uint32_t target = readP(pc);
                 pc = (pc + 1) & kMask24;
+                bool isSub   = ((op >> 14) & 1u) != 0;
                 uint32_t qq  = 0xFFFF80u + ((op >> 8) & 0x3Fu);
                 bool isY     = ((op >> 6) & 1u) != 0;
                 bool isSet   = ((op >> 5) & 1u) != 0;
                 uint32_t bit = op & 0x1Fu;
                 uint32_t v   = isY ? readY(qq) : readX(qq);
                 bool set     = (v & (1u << bit)) != 0;
-                if (set == isSet) pc = target & kMask24;
+                if (set == isSet) {
+                    if (isSub) pushStack(pc, sr);
+                    pc = target & kMask24;
+                }
                 return;
             }
             break;
@@ -1595,11 +1599,12 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 writeReg(dst, res);
                 return;
             }
-            // BRCLR / BRSET qq: 0000 0100 10qq qqqq 0S b bbbbb
-            if ((op & 0xFFC080u) == 0x048000u) {
+            // BRCLR / BRSET / BSCLR / BSSET qq: 0000 0100 10qq qqqq JS b bbbbb
+            if ((op & 0xFFC000u) == 0x048000u) {
                 uint32_t base = pc - 1;
                 int32_t rel = signExt24(readP(pc));
                 pc = (pc + 1) & kMask24;
+                bool isSub   = ((op >> 7) & 1u) != 0;
                 uint32_t qq  = 0xFFFF80u + ((op >> 8) & 0x3Fu);
                 bool isY     = ((op >> 6) & 1u) != 0;
                 bool isSet   = ((op >> 5) & 1u) != 0;
@@ -1607,9 +1612,10 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 uint32_t v   = isY ? readY(qq) : readX(qq);
                 bool set     = (v & (1u << bit)) != 0;
                 if (set == isSet) {
-                    if (rel == 0 && qq == 0xFFFFB3u && bit == 13 && !isSet) {
+                    if (!isSub && rel == 0 && qq == 0xFFFFB3u && bit == 13 && !isSet) {
                         waitingForFrame = true;
                     }
+                    if (isSub) pushStack(pc, sr);
                     pc = static_cast<uint32_t>(base + rel) & kMask24;
                 }
                 return;
@@ -2022,7 +2028,7 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                             // Overflow if any bit shifted out differs from final sign bit
                             int64_t signBits = val >> (55 - sh);
                             ovf = (signBits != 0 && signBits != -1);
-                            res = signExt56(val << sh);
+                            res = signExt56(static_cast<int64_t>(static_cast<uint64_t>(val) << sh));
                         }
                     }
                     writeAcc56(dIdx, res);
@@ -2090,7 +2096,7 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                             carry = ((val >> (56 - sh)) & 1LL) != 0;
                             int64_t signBits = val >> (55 - sh);
                             ovf = (signBits != 0 && signBits != -1);
-                            res = signExt56(val << sh);
+                            res = signExt56(static_cast<int64_t>(static_cast<uint64_t>(val) << sh));
                         }
                     } else if (cnt > 0) {
                         uint32_t sh = static_cast<uint32_t>(cnt);
@@ -2144,16 +2150,36 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                     return;
                 }
             }
-            // BRCLR / BRSET pp: 0000 1100 11pp pppp 0S b bbbbb
-            if ((op & 0xFFC080u) == 0x0CC000u) {
+            // BRCLR / BRSET reg: 0000 1100 11dd dddd 10B bbbbb
+            if ((op & 0xFFC0C0u) == 0x0CC080u) {
                 uint32_t base = pc - 1;
                 int32_t rel = signExt24(readP(pc));
                 pc = (pc + 1) & kMask24;
-                uint32_t pp  = 0xFFFFC0u + ((op >> 8) & 0x3Fu);
+                uint8_t reg  = static_cast<uint8_t>((op >> 8) & 0x3Fu);
+                bool isSet   = ((op >> 5) & 1u) != 0;
+                uint32_t bit = op & 0x1Fu;
+                if (((readReg(reg) & (1u << bit)) != 0) == isSet) {
+                    pc = static_cast<uint32_t>(base + rel) & kMask24;
+                }
+                return;
+            }
+            // BRCLR / BRSET pp (0x0CC000), ea (0x0C8000), aa (0x0C8080)
+            if ((op & 0xFFC080u) == 0x0CC000u || (op & 0xFFC000u) == 0x0C8000u) {
+                uint32_t base = pc - 1;
+                bool isPp    = ((op >> 14) & 1u) != 0;
+                bool isAa    = (!isPp) && (((op >> 7) & 1u) != 0);
+                uint32_t addr = (op >> 8) & 0x3Fu;
+                if (isPp) addr += 0xFFFFC0u;
+                else if (!isAa) {
+                    bool isImm = false, usedExt = false; uint32_t extW = 0;
+                    addr = calcEa(static_cast<uint8_t>(addr), isImm, extW, usedExt);
+                }
+                int32_t rel  = signExt24(readP(pc));
+                pc = (pc + 1) & kMask24;
                 bool isY     = ((op >> 6) & 1u) != 0;
                 bool isSet   = ((op >> 5) & 1u) != 0;
                 uint32_t bit = op & 0x1Fu;
-                uint32_t v   = isY ? readY(pp) : readX(pp);
+                uint32_t v   = isY ? readY(addr) : readX(addr);
                 if (((v & (1u << bit)) != 0) == isSet) {
                     pc = static_cast<uint32_t>(base + rel) & kMask24;
                 }
@@ -2193,6 +2219,81 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 pc = (pc + 1) & kMask24;
                 pushStack(pc, sr);
                 pc = static_cast<uint32_t>(base + rel) & kMask24;
+                return;
+            }
+            // BScc xxxx (long relative): 0000 1101 0001 0000 0000 CCCC
+            if ((op & 0xFFFFF0u) == 0x0D1000u) {
+                uint32_t base = pc - 1;
+                int32_t rel = signExt24(readP(pc));
+                pc = (pc + 1) & kMask24;
+                if (evalCond(static_cast<uint8_t>(op & 0xFu))) {
+                    pushStack(pc, sr);
+                    pc = static_cast<uint32_t>(base + rel) & kMask24;
+                }
+                return;
+            }
+            // BRA Rn (0x0D18C0), BSR Rn (0x0D1880), Bcc Rn (0x0D1840), BScc Rn (0x0D1800)
+            if ((op & 0xFFF800u) == 0x0D1800u) {
+                uint32_t base = pc - 1;
+                int32_t rel = signExt24(r[(op >> 8) & 7u]);
+                if ((op & 0xFFF8FFu) == 0x0D18C0u) {
+                    pc = static_cast<uint32_t>(base + rel) & kMask24;
+                    return;
+                }
+                if ((op & 0xFFF8FFu) == 0x0D1880u) {
+                    pushStack(pc, sr);
+                    pc = static_cast<uint32_t>(base + rel) & kMask24;
+                    return;
+                }
+                if ((op & 0xFFF8F0u) == 0x0D1840u) {
+                    if (evalCond(static_cast<uint8_t>(op & 0xFu))) {
+                        pc = static_cast<uint32_t>(base + rel) & kMask24;
+                    }
+                    return;
+                }
+                if ((op & 0xFFF8F0u) == 0x0D1800u) {
+                    if (evalCond(static_cast<uint8_t>(op & 0xFu))) {
+                        pushStack(pc, sr);
+                        pc = static_cast<uint32_t>(base + rel) & kMask24;
+                    }
+                    return;
+                }
+            }
+            // BSCLR / BSSET reg: 0000 1101 11dd dddd 10B bbbbb
+            if ((op & 0xFFC0C0u) == 0x0DC080u) {
+                uint32_t base = pc - 1;
+                int32_t rel = signExt24(readP(pc));
+                pc = (pc + 1) & kMask24;
+                uint8_t reg  = static_cast<uint8_t>((op >> 8) & 0x3Fu);
+                bool isSet   = ((op >> 5) & 1u) != 0;
+                uint32_t bit = op & 0x1Fu;
+                if (((readReg(reg) & (1u << bit)) != 0) == isSet) {
+                    pushStack(pc, sr);
+                    pc = static_cast<uint32_t>(base + rel) & kMask24;
+                }
+                return;
+            }
+            // BSCLR / BSSET pp (0x0DC000), ea (0x0D8000), aa (0x0D8080)
+            if ((op & 0xFFC080u) == 0x0DC000u || (op & 0xFFC000u) == 0x0D8000u) {
+                uint32_t base = pc - 1;
+                bool isPp    = ((op >> 14) & 1u) != 0;
+                bool isAa    = (!isPp) && (((op >> 7) & 1u) != 0);
+                uint32_t addr = (op >> 8) & 0x3Fu;
+                if (isPp) addr += 0xFFFFC0u;
+                else if (!isAa) {
+                    bool isImm = false, usedExt = false; uint32_t extW = 0;
+                    addr = calcEa(static_cast<uint8_t>(addr), isImm, extW, usedExt);
+                }
+                int32_t rel  = signExt24(readP(pc));
+                pc = (pc + 1) & kMask24;
+                bool isY     = ((op >> 6) & 1u) != 0;
+                bool isSet   = ((op >> 5) & 1u) != 0;
+                uint32_t bit = op & 0x1Fu;
+                uint32_t v   = isY ? readY(addr) : readX(addr);
+                if (((v & (1u << bit)) != 0) == isSet) {
+                    pushStack(pc, sr);
+                    pc = static_cast<uint32_t>(base + rel) & kMask24;
+                }
                 return;
             }
             break;
@@ -3126,7 +3227,7 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
                         carry = ((val >> (56 - sh)) & 1LL) != 0;
                         int64_t signBits = val >> (55 - sh);
                         ovf = (signBits != 0 && signBits != -1);
-                        res = signExt56(val << sh);
+                        res = signExt56(static_cast<int64_t>(static_cast<uint64_t>(val) << sh));
                     }
                 } else {
                     if (sh >= 56) { carry = (val < 0); res = (val < 0) ? -1LL : 0LL; }
@@ -3153,7 +3254,7 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
                     carry = ((val >> (56 - sh)) & 1LL) != 0;
                     int64_t signBits = val >> (55 - sh);
                     ovf = (signBits != 0 && signBits != -1);
-                    res = signExt56(val << sh);
+                    res = signExt56(static_cast<int64_t>(static_cast<uint64_t>(val) << sh));
                 }
             } else if (cnt > 0) {
                 uint32_t sh = static_cast<uint32_t>(cnt);
@@ -3392,7 +3493,7 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
     };
     auto limAcc = [&](int64_t acc) NL3_INL -> uint32_t {
         if (__builtin_expect((rSr & (SR_S0 | SR_S1)) != 0, 0)) {
-            if (rSr & SR_S1) acc <<= 1;
+            if (rSr & SR_S1) acc = static_cast<int64_t>(static_cast<uint64_t>(acc) << 1);
             else             acc >>= 1;
         }
         int64_t ext = acc >> 47;
@@ -3401,6 +3502,21 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
             return (acc >= 0) ? 0x7FFFFFu : 0x800000u;
         }
         return static_cast<uint32_t>((acc >> 24) & kMask24);
+    };
+    auto limAcc48 = [&](int64_t acc, uint32_t& hi, uint32_t& lo) NL3_INL {
+        if (__builtin_expect((rSr & (SR_S0 | SR_S1)) != 0, 0)) {
+            if (rSr & SR_S1) acc = static_cast<int64_t>(static_cast<uint64_t>(acc) << 1);
+            else             acc >>= 1;
+        }
+        int64_t ext = acc >> 47;
+        if (__builtin_expect(ext != 0 && ext != -1, 0)) {
+            rSr |= SR_L;
+            if (acc >= 0) { hi = 0x7FFFFFu; lo = 0xFFFFFFu; }
+            else          { hi = 0x800000u; lo = 0x000000u; }
+            return;
+        }
+        hi = static_cast<uint32_t>((acc >> 24) & kMask24);
+        lo = static_cast<uint32_t>(acc & kMask24);
     };
     auto fastRdReg = [&](uint8_t idx) NL3_INL -> uint32_t {
         if (idx >= REG_X0 && idx <= REG_Y1) return xyP[idx - REG_X0];
@@ -4053,8 +4169,8 @@ L_ParLMove: {
             case 1: vx = static_cast<uint32_t>((rB >> 24) & kMask24); vy = static_cast<uint32_t>(rB & kMask24); break;
             case 2: vx = xyP[1]; vy = xyP[0]; break;
             case 3: vx = xyP[3]; vy = xyP[2]; break;
-            case 4: { sr = rSr; fastReadAcc48Limited(rA, vx, vy); rSr = sr; break; }
-            case 5: { sr = rSr; fastReadAcc48Limited(rB, vx, vy); rSr = sr; break; }
+            case 4: limAcc48(rA, vx, vy); break;
+            case 5: limAcc48(rB, vx, vy); break;
             case 6: vx = limAcc(rA); vy = limAcc(rB); break;
             case 7: vx = limAcc(rB); vy = limAcc(rA); break;
         }
@@ -4094,7 +4210,7 @@ L_Normf: {
             carry = ((val >> (56 - sh)) & 1LL) != 0;
             int64_t sb = val >> (55 - sh);
             ovf = (sb != 0 && sb != -1);
-            res = signExt56(val << sh);
+            res = signExt56(static_cast<int64_t>(static_cast<uint64_t>(val) << sh));
         }
     } else if (cnt > 0) {
         uint32_t sh = static_cast<uint32_t>(cnt);

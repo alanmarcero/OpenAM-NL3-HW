@@ -239,6 +239,66 @@ static void testDsp56362() {
             dsp.a = -0x0040000000000001LL; dsp.b = 0; dsp.sr = 0x0300u; dsp.pc = 0x160; dsp.runOneAudioPair(16);
             const bool sublRun = ((dsp.sr & (Dsp56362::SR_V | Dsp56362::SR_L)) == (Dsp56362::SR_V | Dsp56362::SR_L));
             CHECK(addlStep && addlRun && sublRun, "DSP56362 ADDL/SUBL set V|L on intermediate left-shift overflow");
+
+            // Wave 5B/5C regression: DSP563xx branch/bit-branch opcodes
+            const auto unkBefore = dsp.unknownOpCount;
+            dsp.sr = 0x0300u; dsp.sp = 0; dsp.r[2] = 0x000010u;
+            dsp.writeP(0x170, 0x0D100Au); dsp.writeP(0x171, 0x000008u); // BScc xxxx (CC=EQ=0xA, Z=0 -> not taken)
+            dsp.writeP(0x172, 0x0D100Au); dsp.writeP(0x173, 0x000008u); // BScc xxxx (Z=1 -> taken to 0x17A, push 0x174)
+            dsp.pc = 0x170; dsp.step();
+            const bool bsccNt = (dsp.pc == 0x172u && (dsp.sp & 0xFu) == 0u);
+            dsp.sr = 0x0304u; dsp.step(); // Z=1
+            const bool bsccTk = (dsp.pc == 0x17Au && (dsp.sp & 0xFu) == 1u && dsp.stackH[(dsp.sp - 1u) & 15u] == 0x174u);
+            dsp.sp = 0; dsp.sr = 0x0300u; dsp.r[2] = 0x000006u;
+            dsp.writeP(0x174, 0x0D1AC0u); // BRA R2 -> 0x174 + 6 = 0x17A
+            dsp.pc = 0x174; dsp.step();
+            const bool braRn = (dsp.pc == 0x17Au && (dsp.sp & 0xFu) == 0u);
+            dsp.writeP(0x175, 0x0D1A80u); // BSR R2 -> 0x175 + 6 = 0x17B, push 0x176
+            dsp.pc = 0x175; dsp.step();
+            const bool bsrRn = (dsp.pc == 0x17Bu && (dsp.sp & 0xFu) == 1u && dsp.stackH[(dsp.sp - 1u) & 15u] == 0x176u);
+            dsp.sp = 0; dsp.sr = 0x0304u; // Z=1
+            dsp.writeP(0x176, 0x0D1A4Au); // BEQ R2 -> 0x176 + 6 = 0x17C
+            dsp.pc = 0x176; dsp.step();
+            const bool bccRn = (dsp.pc == 0x17Cu);
+            dsp.writeP(0x177, 0x0D1A0Au); // BSEQ R2 -> 0x177 + 6 = 0x17D, push 0x178
+            dsp.pc = 0x177; dsp.step();
+            const bool bsccRn = (dsp.pc == 0x17Du && (dsp.sp & 0xFu) == 1u && dsp.stackH[(dsp.sp - 1u) & 15u] == 0x178u);
+            dsp.sp = 0; dsp.x0 = 0x000008u; // bit 3 set
+            dsp.writeP(0x178, 0x0CC4A3u); dsp.writeP(0x179, 0x000010u); // BRSET #3, X0(4), +16 -> 0x188
+            dsp.pc = 0x178; dsp.step();
+            const bool brsetReg = (dsp.pc == 0x188u);
+            dsp.writeX(0x12, 0x000004u); // bit 2 set
+            dsp.writeP(0x17A, 0x0C92A2u); dsp.writeP(0x17B, 0x00000Cu); // BRSET #2, X:$12 (aa), +12 -> 0x186
+            dsp.pc = 0x17A; dsp.step();
+            const bool brsetAa = (dsp.pc == 0x186u);
+            dsp.r[1] = 0x12u;
+            dsp.writeP(0x17C, 0x0CA122u); dsp.writeP(0x17D, 0x00000Au); // BRSET #2, X:(R1), +10 -> 0x186
+            dsp.pc = 0x17C; dsp.step();
+            const bool brsetEa = (dsp.pc == 0x186u);
+            dsp.sp = 0; dsp.writeX(0xFFFFB0u, 0x000002u); // ESAI reg (qq = 0x30), bit 1 set
+            dsp.writeP(0x17E, 0x01F0A1u); dsp.writeP(0x17F, 0x000190u); // JSSET #1, X:$FFFFB0, $190
+            dsp.pc = 0x17E; dsp.step();
+            const bool jssetQq = (dsp.pc == 0x190u && (dsp.sp & 0xFu) == 1u && dsp.stackH[(dsp.sp - 1u) & 15u] == 0x180u);
+            dsp.sp = 0; dsp.waitingForFrame = false;
+            dsp.writeP(0x180, 0x04B0A1u); dsp.writeP(0x181, 0x00000Eu); // BSSET #1, X:$FFFFB0, +14 -> 0x18E
+            dsp.pc = 0x180; dsp.step();
+            const bool bssetQq = (dsp.pc == 0x18Eu && (dsp.sp & 0xFu) == 1u && dsp.stackH[(dsp.sp - 1u) & 15u] == 0x182u && !dsp.waitingForFrame);
+            dsp.sp = 0; dsp.waitingForFrame = false; dsp.audio.tfsPulse = false; dsp.writeX(0xFFFFB3u, 0u);
+            dsp.writeP(0x182, 0x04B38Du); dsp.writeP(0x183, 0x000000u); // BSCLR #13, X:$FFFFB3, +0 (subroutine must NOT set waitingForFrame)
+            dsp.pc = 0x182; dsp.step();
+            const bool bsclrNoWait = (dsp.pc == 0x182u && (dsp.sp & 0xFu) == 1u && !dsp.waitingForFrame);
+            dsp.sp = 0;
+            dsp.writeP(0x184, 0x0DC4A3u); dsp.writeP(0x185, 0x000008u); // BSSET #3, X0(4), +8 -> 0x18C
+            dsp.pc = 0x184; dsp.step();
+            const bool bssetReg = (dsp.pc == 0x18Cu && (dsp.sp & 0xFu) == 1u && dsp.stackH[(dsp.sp - 1u) & 15u] == 0x186u);
+            dsp.sp = 0;
+            dsp.writeP(0x186, 0x0D92A2u); dsp.writeP(0x187, 0x000008u); // BSSET #2, X:$12 (aa), +8 -> 0x18E
+            dsp.pc = 0x186; dsp.step();
+            const bool bssetAa = (dsp.pc == 0x18Eu && (dsp.sp & 0xFu) == 1u && dsp.stackH[(dsp.sp - 1u) & 15u] == 0x188u);
+            CHECK(bsccNt && bsccTk && braRn && bsrRn && bccRn && bsccRn &&
+                  brsetReg && brsetAa && brsetEa && jssetQq && bssetQq && bsclrNoWait && bssetReg && bssetAa &&
+                  dsp.unknownOpCount == unkBefore,
+                  "DSP56362 BScc/BRA/BSR/Bcc/BScc Rn and BRCLR/BRSET/BSCLR/BSSET/JSSET bit-branch opcodes");
         }
     }
 
