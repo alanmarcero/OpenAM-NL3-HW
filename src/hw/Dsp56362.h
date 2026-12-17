@@ -4,6 +4,19 @@
 #include <cstdint>
 #include <vector>
 
+#if defined(__clang__) && defined(__x86_64__) && defined(__has_attribute)
+#if __has_attribute(preserve_most)
+#define NL3_COLD_ABI __attribute__((noinline, cold, preserve_most))
+#endif
+#endif
+#ifndef NL3_COLD_ABI
+#if defined(__GNUC__) || defined(__clang__)
+#define NL3_COLD_ABI __attribute__((noinline, cold))
+#else
+#define NL3_COLD_ABI
+#endif
+#endif
+
 namespace nl3 {
 
 // Clean-room Motorola DSP56362 24-bit fixed-point DSP core with HI08, ESAI, and DMA0/DMA1.
@@ -359,13 +372,13 @@ private:
         }
     }
 
-    const DecodedOp& getDecoded(uint32_t addr);
-    void     decodeSlot(uint32_t addr);
+    NL3_COLD_ABI const DecodedOp& getDecoded(uint32_t addr);
+    NL3_COLD_ABI void     decodeSlot(uint32_t addr);
     void     execDecoded(const DecodedOp& dec);
     inline void execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& bOut, bool& wA, bool& wB);
 
-    uint32_t readReg(uint8_t regIdx);
-    void     writeReg(uint8_t regIdx, uint32_t val);
+    NL3_COLD_ABI uint32_t readReg(uint8_t regIdx);
+    NL3_COLD_ABI void     writeReg(uint8_t regIdx, uint32_t val);
     uint32_t readAccLimited(int64_t acc); // Read A/B with 24-bit saturation + SR_L flag
     int64_t  readAcc56(int idx) const { return idx == 0 ? a : b; }
     void     writeAcc56(int idx, int64_t v) { if (idx == 0) a = signExt56(v); else b = signExt56(v); }
@@ -375,20 +388,28 @@ private:
     uint32_t calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt = true);
     void     updateAddrReg(uint8_t regIdx, int32_t delta);
 
-    void     pushStack(uint32_t hi, uint32_t lo);
-    void     popStack(uint32_t& hi, uint32_t& lo);
+    inline void pushStack(uint32_t hi, uint32_t lo) {
+        stackH[sp & 15] = hi & kMask24;
+        stackL[sp & 15] = lo & kMask24;
+        sp = static_cast<uint8_t>((sp + 1) & 15);
+    }
+    inline void popStack(uint32_t& hi, uint32_t& lo) {
+        sp = static_cast<uint8_t>((sp - 1) & 15);
+        hi = stackH[sp & 15];
+        lo = stackL[sp & 15];
+    }
     void     checkLoopEnd();
 
     // Execute a single opcode word (used both by step() and by HI08 fast interrupt vectors)
     void     execInstruction(uint32_t op, bool inFastInt);
     void     serviceHostCommand();
 
-    void     execParallel(uint32_t op, uint8_t moveType);
-    void     execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut, bool& writeA, bool& writeB, bool updateCcr = true);
-    void     execNonParallel(uint32_t op);
+    NL3_COLD_ABI void     execParallel(uint32_t op, uint8_t moveType);
+    NL3_COLD_ABI void     execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut, bool& writeA, bool& writeB, bool updateCcr = true);
+    NL3_COLD_ABI void     execNonParallel(uint32_t op);
 
-    uint32_t readPeriphX(uint32_t addr);
-    void     writePeriphX(uint32_t addr, uint32_t val);
+    NL3_COLD_ABI uint32_t readPeriphX(uint32_t addr);
+    NL3_COLD_ABI void     writePeriphX(uint32_t addr, uint32_t val);
     void     triggerDma0();
     void     triggerDma1();
 

@@ -163,6 +163,48 @@ static void testDsp56362() {
         dsp.a = 0x00000000000001LL; dsp.x0 = uint32_t(-56) & 0xFFFFFFu; dsp.sr = 0x0300u; dsp.pc = 0x135; dsp.step();
         CHECK(dsp.a == 0 && (dsp.sr & Dsp56362::SR_C) != 0u && (dsp.sr & Dsp56362::SR_V) != 0u,
               "DSP56362 NORMF -56 sets C from bit 0 and V");
+
+        // Wave 3A regression: sticky SR_L is preserved when !needCcr (next op overwrites CCR)
+        {
+            struct LCase { uint32_t op; int64_t a; int64_t b; uint32_t x0; };
+            const LCase cases[] = {
+                { 0x200010u, 0x007FFFFFFFFFFF00LL, 0x00000000000200LL, 0u },          // ADD B, A (AddSubAcc)
+                { 0x200040u, 0x007FFFFFFFFFFF00LL, 0LL, 0x7FFFFFu },                   // ADD X0, A (AddSubXy)
+                { 0x200032u, 0x0040000000000000LL, 0LL, 0u },                          // ASL A (Shift1)
+                { 0x0C1D02u, 0x0040000000000000LL, 0LL, 0u },                          // ASL #1, A, A (AslAsrImm)
+                { 0x0C1E28u, 0x0040000000000000LL, 0LL, uint32_t(-1) & 0xFFFFFFu },    // NORMF X0, A (left 1)
+            };
+            bool stickyLOk = true;
+            dsp.hi08.icr = 0x08u;
+            for (const auto& c : cases) {
+                dsp.writeP(0x140, c.op);
+                dsp.writeP(0x141, 0x200048u); // ADD X0, B (kills N/Z/E/U/V/C without overflow -> forces needCcr=0 on 0x140)
+                dsp.writeP(0x142, 0x0C0142u); // JMP $142 (stop at budget check without executing earlier test ops)
+                dsp.a = c.a; dsp.b = c.b; dsp.x0 = c.x0; dsp.sr = 0x0300u; dsp.pc = 0x140;
+                dsp.runOneAudioPair(16);
+                if ((dsp.sr & Dsp56362::SR_L) == 0u || (dsp.sr & Dsp56362::SR_V) != 0u) {
+                    std::cerr << "  stickyL fail op=0x" << std::hex << c.op << " sr=0x" << dsp.sr << std::dec << "\n";
+                    stickyLOk = false;
+                }
+            }
+            CHECK(stickyLOk, "DSP56362 runOneAudioPair preserves sticky SR_L when !needCcr");
+
+            // MOVE #xx, D shifts <<16 only for X0..Y1 and A/B; A0..B2 load LSBs (both step and runOneAudioPair)
+            dsp.writeP(0x150, 0x283400u); // MOVE #$34, A0
+            dsp.writeP(0x151, 0x2C5600u); // MOVE #$56, A1
+            dsp.writeP(0x152, 0x2A7800u); // MOVE #$78, A2
+            dsp.writeP(0x153, 0x241200u); // MOVE #$12, X0
+            dsp.writeP(0x154, 0x0C0154u); // JMP $154
+            dsp.a = 0; dsp.x0 = 0; dsp.pc = 0x150;
+            for (int i = 0; i < 4; ++i) dsp.step();
+            const bool immStepOk = (dsp.a & 0xFFFFFFLL) == 0x34LL && ((dsp.a >> 24) & 0xFFFFFFLL) == 0x56LL &&
+                                   ((dsp.a >> 48) & 0xFFLL) == 0x78LL && dsp.x0 == 0x120000u;
+            dsp.a = 0; dsp.x0 = 0; dsp.pc = 0x150;
+            dsp.runOneAudioPair(16);
+            const bool immRunOk = (dsp.a & 0xFFFFFFLL) == 0x34LL && ((dsp.a >> 24) & 0xFFFFFFLL) == 0x56LL &&
+                                  ((dsp.a >> 48) & 0xFFLL) == 0x78LL && dsp.x0 == 0x120000u;
+            CHECK(immStepOk && immRunOk, "DSP56362 MOVE #xx, D loads LSBs for A0..B2 and MSBs for X0..Y1");
+        }
     }
 
     // Regression: Nl3Board null/non-positive processAudio4 guards
