@@ -1599,6 +1599,21 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 writeReg(dst, res);
                 return;
             }
+            // LRA xxxx, D (0x044040) / LRA Rn, D (0x04C040)
+            if ((op & 0xFFFFE0u) == 0x044040u) {
+                uint32_t base = pc - 1;
+                int32_t rel = signExt24(readP(pc));
+                pc = (pc + 1) & kMask24;
+                writeReg(static_cast<uint8_t>(op & 0x1Fu), static_cast<uint32_t>(static_cast<int32_t>(base) + rel) & kMask24);
+                return;
+            }
+            if ((op & 0xFFF8E0u) == 0x04C040u) {
+                uint32_t base = pc - 1;
+                uint8_t rn = static_cast<uint8_t>((op >> 8) & 7u);
+                int32_t rel = signExt24(r[rn]);
+                writeReg(static_cast<uint8_t>(op & 0x1Fu), static_cast<uint32_t>(static_cast<int32_t>(base) + rel) & kMask24);
+                return;
+            }
             // BRCLR / BRSET / BSCLR / BSSET qq: 0000 0100 10qq qqqq JS b bbbbb
             if ((op & 0xFFC000u) == 0x048000u) {
                 uint32_t base = pc - 1;
@@ -1718,11 +1733,7 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
         }
 
         case 0x6: {
-            // DO #xxx, expr: 0000 0110 iiii iiii 1000 hhhh
-            if ((op & 0xFF00F0u) == 0x060080u) {
-                uint32_t cnt = (((op & 0xFu) << 8) | ((op >> 8) & 0xFFu));
-                uint32_t endAddr = readP(pc);
-                pc = (pc + 1) & kMask24;
+            auto startDo = [&](uint32_t cnt, uint32_t endAddr) {
                 if (cnt == 0) {
                     pc = (endAddr + 1) & kMask24;
                     return;
@@ -1732,22 +1743,48 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 la = endAddr & kMask24;
                 lc = cnt;
                 sr = (sr & ~SR_FV) | SR_LF;
+            };
+            // DO #xxx, expr (0x06xx8x) & DOR #xxx, expr (0x06xx9x)
+            if ((op & 0xFF00E0u) == 0x060080u) {
+                const bool isRel = ((op >> 4) & 1u) != 0;
+                const uint32_t base = pc - 1;
+                uint32_t cnt = (((op & 0xFu) << 8) | ((op >> 8) & 0xFFu));
+                uint32_t word = readP(pc);
+                pc = (pc + 1) & kMask24;
+                uint32_t endAddr = isRel ? (static_cast<uint32_t>(static_cast<int32_t>(base) + signExt24(word)) & kMask24)
+                                         : (word & kMask24);
+                startDo(cnt, endAddr);
                 return;
             }
-            // DO S, expr: 0000 0110 11DD DDDD 0000 0000
-            if ((op & 0xFFC0FFu) == 0x06C000u) {
+            // DO S, expr (0x06C000) & DOR S, expr (0x06C010)
+            if ((op & 0xFFC0EFu) == 0x06C000u) {
+                const bool isRel = ((op >> 4) & 1u) != 0;
+                const uint32_t base = pc - 1;
                 uint32_t cnt = readReg(static_cast<uint8_t>((op >> 8) & 0x3Fu)) & 0xFFFFu;
-                uint32_t endAddr = readP(pc);
+                uint32_t word = readP(pc);
                 pc = (pc + 1) & kMask24;
-                if (cnt == 0) {
-                    pc = (endAddr + 1) & kMask24; // Zero count skips loop!
-                    return;
+                uint32_t endAddr = isRel ? (static_cast<uint32_t>(static_cast<int32_t>(base) + signExt24(word)) & kMask24)
+                                         : (word & kMask24);
+                startDo(cnt, endAddr);
+                return;
+            }
+            // DO/DOR [X/Y]:ea/aa, expr (0x060000 / 0x064000 / 0x060010 / 0x064010)
+            if ((op & 0xFF80AFu) == 0x060000u) {
+                const bool isRel = ((op >> 4) & 1u) != 0;
+                const bool isEa = ((op >> 14) & 1u) != 0;
+                const bool isY = ((op >> 6) & 1u) != 0;
+                const uint32_t base = pc - 1;
+                uint32_t addr = (op >> 8) & 0x3Fu;
+                if (isEa) {
+                    bool isImm = false, usedExt = false; uint32_t extW = 0;
+                    addr = calcEa(static_cast<uint8_t>(addr), isImm, extW, usedExt);
                 }
-                pushStack(la, lc);
-                pushStack(pc, sr);
-                la = endAddr & kMask24;
-                lc = cnt;
-                sr = (sr & ~SR_FV) | SR_LF;
+                uint32_t cnt = (isY ? readY(addr) : readX(addr)) & 0xFFFFu;
+                uint32_t word = readP(pc);
+                pc = (pc + 1) & kMask24;
+                uint32_t endAddr = isRel ? (static_cast<uint32_t>(static_cast<int32_t>(base) + signExt24(word)) & kMask24)
+                                         : (word & kMask24);
+                startDo(cnt, endAddr);
                 return;
             }
             // REP #xxx: 0000 0110 iiii iiii 1010 hhhh
@@ -1805,6 +1842,15 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 uint32_t addr = calcEa(ea, isImm, extW, usedExt);
                 if (isRead) writeReg(reg, readP(addr));
                 else        writeP(addr, readReg(reg));
+                return;
+            }
+            // MOVEM P:aa <-> R: 0000 0111 W0aa aaaa 10dd dddd
+            if ((op & 0xFF40C0u) == 0x070080u) {
+                bool isRead = ((op >> 15) & 1u) != 0;
+                uint32_t aa = (op >> 8) & 0x3Fu;
+                uint8_t reg = static_cast<uint8_t>(op & 0x3Fu);
+                if (isRead) writeReg(reg, readP(aa));
+                else        writeP(aa, readReg(reg));
                 return;
             }
             break;
@@ -1983,15 +2029,34 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 }
                 return;
             }
-            // JCLR/JSET/JSCLR/JSSET pp: 0000 101x 10pp pppp 1S b bbbbb
-            if ((op & 0xFEC080u) == 0x0A8080u) {
+            // JCLR/JSET/JSCLR/JSSET #n, S, xxxx (reg: 0x0AC000/020, 0x0BC000/020)
+            if ((op & 0xFEC0C0u) == 0x0AC000u) {
                 uint32_t target = readP(pc);
                 pc = (pc + 1) & kMask24;
-                uint32_t pp  = 0xFFFFC0u + ((op >> 8) & 0x3Fu);
+                uint8_t reg  = static_cast<uint8_t>((op >> 8) & 0x3Fu);
+                bool isSet   = ((op >> 5) & 1u) != 0;
+                uint32_t bit = op & 0x1Fu;
+                if (((readReg(reg) & (1u << bit)) != 0) == isSet) {
+                    if (pfx == 0xB) pushStack(pc, sr);
+                    pc = target & kMask24;
+                }
+                return;
+            }
+            // JCLR/JSET/JSCLR/JSSET pp / ea / aa
+            if ((op & 0xFEC080u) == 0x0A8080u || (op & 0xFEC080u) == 0x0A4080u || (op & 0xFEC080u) == 0x0A0080u) {
+                const uint8_t modeBits = static_cast<uint8_t>((op >> 14) & 3u);
                 bool isY     = ((op >> 6) & 1u) != 0;
                 bool isSet   = ((op >> 5) & 1u) != 0;
                 uint32_t bit = op & 0x1Fu;
-                uint32_t v   = isY ? readY(pp) : readX(pp);
+                uint32_t addr = (op >> 8) & 0x3Fu;
+                if (modeBits == 2) addr += 0xFFFFC0u;
+                else if (modeBits == 1) {
+                    bool isImm = false, usedExt = false; uint32_t extW = 0;
+                    addr = calcEa(static_cast<uint8_t>(addr), isImm, extW, usedExt);
+                }
+                uint32_t target = readP(pc);
+                pc = (pc + 1) & kMask24;
+                uint32_t v   = isY ? readY(addr) : readX(addr);
                 if (((v & (1u << bit)) != 0) == isSet) {
                     if (pfx == 0xB) pushStack(pc, sr);
                     pc = target & kMask24;
@@ -2571,11 +2636,21 @@ void Dsp56362::analyzeProgramCache() {
             uint32_t endAddr = pMem[(a + 1) & (kMemSize - 1)] & (kMemSize - 1);
             isLoopEnd[endAddr] = 1;
             isRepBody[(a + 1) & (kMemSize - 1)] = 1; // ext word
-        } else if (op == 0x000202u) {
+        } else if (op == 0x000202u || (op & 0xFF00F0u) == 0x060090u || (op & 0xFFC0FFu) == 0x06C010u) {
             int32_t rel = signExt24(pMem[(a + 1) & (kMemSize - 1)]);
-            uint32_t endAddr = static_cast<uint32_t>(a + rel) & (kMemSize - 1);
+            uint32_t endAddr = static_cast<uint32_t>(static_cast<int32_t>(a) + rel) & (kMemSize - 1);
             isLoopEnd[endAddr] = 1;
             isRepBody[(a + 1) & (kMemSize - 1)] = 1;
+        } else if ((op & 0xFF80AFu) == 0x060000u) {
+            const bool isRel = ((op >> 4) & 1u) != 0;
+            const bool hasEaExt = ((op & 0x004000u) != 0) && (((op >> 11) & 7u) == 6u);
+            const uint32_t wIdx = (a + (hasEaExt ? 2u : 1u)) & (kMemSize - 1);
+            uint32_t w = pMem[wIdx];
+            uint32_t endAddr = isRel ? (static_cast<uint32_t>(static_cast<int32_t>(a) + signExt24(w)) & (kMemSize - 1))
+                                     : (w & (kMemSize - 1));
+            isLoopEnd[endAddr] = 1;
+            isRepBody[(a + 1) & (kMemSize - 1)] = 1;
+            if (hasEaExt) isRepBody[wIdx] = 1;
         } else if ((op & 0xFF00F0u) == 0x0600A0u || (op & 0xFFC0FFu) == 0x06C020u) {
             isRepBody[(a + 1) & (kMemSize - 1)] = 1;
         }

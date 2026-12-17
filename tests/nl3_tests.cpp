@@ -299,6 +299,46 @@ static void testDsp56362() {
                   brsetReg && brsetAa && brsetEa && jssetQq && bssetQq && bsclrNoWait && bssetReg && bssetAa &&
                   dsp.unknownOpCount == unkBefore,
                   "DSP56362 BScc/BRA/BSR/Bcc/BScc Rn and BRCLR/BRSET/BSCLR/BSSET/JSSET bit-branch opcodes");
+
+            // Wave 5D regressions: LRA, DOR (#xxx/S/X:aa), MOVEM P:aa, JCLR/JSET/JSCLR/JSSET reg/ea/aa
+            const uint32_t unk5d = dsp.unknownOpCount;
+            dsp.writeP(0x1A0, 0x044050u); dsp.writeP(0x1A1, 0x000010u); // LRA +16, R0 -> 0x1B0
+            dsp.r[1] = 0xFFFFFCu; // -4
+            dsp.writeP(0x1A2, 0x04C152u); // LRA R1, R2 -> 0x19E
+            dsp.writeP(0x005, 0x13579Bu);
+            dsp.writeP(0x1A3, 0x078590u); // MOVEM P:$05, R0
+            dsp.writeP(0x1A4, 0x070692u); // MOVEM R2, P:$06
+            dsp.pc = 0x1A0; dsp.step(); const bool lraImm = (dsp.r[0] == 0x1B0u);
+            dsp.step(); const bool lraRn = (dsp.r[2] == 0x19Eu);
+            dsp.step(); const bool movemRd = (dsp.r[0] == 0x13579Bu);
+            dsp.step(); const bool movemWr = (dsp.readP(0x006) == 0x19Eu);
+            // DOR #2, +3 (LA = 0x1B0 + 3 = 0x1B3, body 0x1B2..0x1B3)
+            dsp.sp = 0; dsp.sr = 0x0300u; dsp.x0 = 0;
+            dsp.writeP(0x1B0, 0x060290u); dsp.writeP(0x1B1, 0x000002u); // DOR #2, +2 -> LA=0x1B2
+            dsp.writeP(0x1B2, 0x000000u); // NOP
+            dsp.writeP(0x1B3, 0x060090u); dsp.writeP(0x1B4, 0x000005u); // DOR #0, +5 -> skip to 0x1B9
+            dsp.pc = 0x1B0; dsp.step();
+            const bool dorSet = (dsp.la == 0x1B2u && dsp.lc == 2u && (dsp.sr & Dsp56362::SR_LF) != 0u);
+            dsp.step(); dsp.step(); // 2 iterations of NOP at 0x1B2 -> pc=0x1B3
+            const bool dorEnd = (dsp.pc == 0x1B3u && (dsp.sr & Dsp56362::SR_LF) == 0u);
+            dsp.step(); // DOR #0 -> skip to 0x1B3+5+1 = 0x1B9
+            const bool dorZero = (dsp.pc == 0x1B9u);
+            // DO X:$10, 0x1C2 (cnt=3)
+            dsp.writeX(0x10, 3u);
+            dsp.writeP(0x1C0, 0x061000u); dsp.writeP(0x1C1, 0x0001C2u); dsp.writeP(0x1C2, 0x000000u);
+            dsp.pc = 0x1C0; dsp.step();
+            const bool doAa = (dsp.la == 0x1C2u && dsp.lc == 3u);
+            // JSET #1, X0, 0x1D0 (reg) & JSSET #1, X:$10, 0x1D4 (aa) & JCLR #0, X:(R0), 0x1D8 (ea)
+            dsp.sp = 0; dsp.x0 = 2u; dsp.r[0] = 0x10u; dsp.writeX(0x10, 2u);
+            dsp.writeP(0x1C8, 0x0AC421u); dsp.writeP(0x1C9, 0x0001D0u); // JSET #1, X0, 0x1D0
+            dsp.writeP(0x1D0, 0x0B10A1u); dsp.writeP(0x1D1, 0x0001D4u); // JSSET #1, X:$10, 0x1D4
+            dsp.writeP(0x1D4, 0x0A6080u); dsp.writeP(0x1D5, 0x0001D8u); // JCLR #0, X:(R0), 0x1D8
+            dsp.pc = 0x1C8; dsp.step(); const bool jsetReg = (dsp.pc == 0x1D0u);
+            dsp.step(); const bool jssetAa = (dsp.pc == 0x1D4u && (dsp.sp & 0xFu) == 1u && dsp.stackH[(dsp.sp - 1u) & 15u] == 0x1D2u);
+            dsp.step(); const bool jclrEa = (dsp.pc == 0x1D8u);
+            CHECK(lraImm && lraRn && movemRd && movemWr && dorSet && dorEnd && dorZero && doAa &&
+                  jsetReg && jssetAa && jclrEa && dsp.unknownOpCount == unk5d,
+                  "DSP56362 LRA, DOR, DO mem, MOVEM P:aa, and JCLR/JSET/JSSET reg/aa/ea");
         }
     }
 
