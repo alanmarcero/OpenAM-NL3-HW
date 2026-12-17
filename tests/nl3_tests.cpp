@@ -153,6 +153,16 @@ static void testDsp56362() {
         CHECK(dsp.a == 0, "DSP56362 RND respects SR_S0");
         dsp.a = 0x00000000500000LL; dsp.sr = 0x0300u | Dsp56362::SR_S1; dsp.pc = 0x133; dsp.step();
         CHECK(dsp.a == 0x00000000800000LL, "DSP56362 RND respects SR_S1");
+
+        // Wave 2F regression: ASL #56 and NORMF -56 latch old bit 0 into Carry
+        dsp.writeP(0x134, 0x0C1D71u); // ASL #56, A, B
+        dsp.writeP(0x135, 0x0C1E28u); // NORMF X0, A
+        dsp.a = 0x00000000000001LL; dsp.b = -1LL; dsp.sr = 0x0300u; dsp.pc = 0x134; dsp.step();
+        CHECK(dsp.b == 0 && (dsp.sr & Dsp56362::SR_C) != 0u && (dsp.sr & Dsp56362::SR_V) != 0u,
+              "DSP56362 ASL #56 sets C from bit 0 and V");
+        dsp.a = 0x00000000000001LL; dsp.x0 = uint32_t(-56) & 0xFFFFFFu; dsp.sr = 0x0300u; dsp.pc = 0x135; dsp.step();
+        CHECK(dsp.a == 0 && (dsp.sr & Dsp56362::SR_C) != 0u && (dsp.sr & Dsp56362::SR_V) != 0u,
+              "DSP56362 NORMF -56 sets C from bit 0 and V");
     }
 
     // Regression: Nl3Board null/non-positive processAudio4 guards

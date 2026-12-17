@@ -2092,7 +2092,7 @@ void Dsp56362::execNonParallel(uint32_t op) {
                     bool carry   = false;
                     if (cnt < 0) {
                         uint32_t sh = static_cast<uint32_t>(-cnt);
-                        if (sh >= 56) { ovf = (val != 0); res = 0; }
+                        if (sh >= 56) { carry = (sh == 56) ? ((val & 1LL) != 0) : false; ovf = (val != 0); res = 0; }
                         else {
                             carry = ((val >> (56 - sh)) & 1LL) != 0;
                             int64_t signBits = val >> (55 - sh);
@@ -3123,7 +3123,7 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
             bool ovf = false;
             if (sh > 0) {
                 if (!isRight) {
-                    if (sh >= 56) { ovf = (val != 0); res = 0; }
+                    if (sh >= 56) { carry = (sh == 56) ? ((val & 1LL) != 0) : false; ovf = (val != 0); res = 0; }
                     else {
                         carry = ((val >> (56 - sh)) & 1LL) != 0;
                         int64_t signBits = val >> (55 - sh);
@@ -3150,7 +3150,7 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
             bool ovf = false, carry = false;
             if (cnt < 0) {
                 uint32_t sh = static_cast<uint32_t>(-cnt);
-                if (sh >= 56) { ovf = (val != 0); res = 0; }
+                if (sh >= 56) { carry = (sh == 56) ? ((val & 1LL) != 0) : false; ovf = (val != 0); res = 0; }
                 else {
                     carry = ((val >> (56 - sh)) & 1LL) != 0;
                     int64_t signBits = val >> (55 - sh);
@@ -4079,7 +4079,7 @@ L_Normf: {
     bool ovf = false, carry = false;
     if (cnt < 0) {
         uint32_t sh = static_cast<uint32_t>(-cnt);
-        if (sh >= 56) { ovf = (val != 0); res = 0; }
+        if (sh >= 56) { carry = (sh == 56) ? ((val & 1LL) != 0) : false; ovf = (val != 0); res = 0; }
         else {
             carry = ((val >> (56 - sh)) & 1LL) != 0;
             int64_t sb = val >> (55 - sh);
