@@ -809,8 +809,10 @@ NL3_COLD_ABI void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int6
                     return;
                 }
                 case 2: { // ADDL S, D -> (D << 1) + S
-                    int64_t dl = signExt56(accD << 1);
+                    const int64_t rawDl = static_cast<int64_t>(static_cast<uint64_t>(accD) << 1);
+                    const int64_t dl = signExt56(rawDl);
                     setDest(dIdx, doAdd56(dl, accS, false));
+                    if (dl != rawDl) sr |= (SR_L | (updateCcr ? SR_V : 0u));
                     return;
                 }
                 case 3: // CLR D
@@ -838,8 +840,10 @@ NL3_COLD_ABI void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int6
                     }
                     return;
                 case 6: { // SUBL S, D -> (D << 1) - S
-                    int64_t dl = signExt56(accD << 1);
+                    const int64_t rawDl = static_cast<int64_t>(static_cast<uint64_t>(accD) << 1);
+                    const int64_t dl = signExt56(rawDl);
                     setDest(dIdx, doAdd56(dl, accS, true));
+                    if (dl != rawDl) sr |= (SR_L | (updateCcr ? SR_V : 0u));
                     return;
                 }
                 case 7: { // NOT D (complements D1 bits 47..24!)
