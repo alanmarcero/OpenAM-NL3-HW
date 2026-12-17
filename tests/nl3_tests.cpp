@@ -339,6 +339,28 @@ static void testDsp56362() {
             CHECK(lraImm && lraRn && movemRd && movemWr && dorSet && dorEnd && dorZero && doAa &&
                   jsetReg && jssetAa && jclrEa && dsp.unknownOpCount == unk5d,
                   "DSP56362 LRA, DOR, DO mem, MOVEM P:aa, and JCLR/JSET/JSSET reg/aa/ea");
+
+            // Regression: FastPm4WrX / FastPm4WrY evaluate EA before reading source Rn, matching step()
+            bool fastWrOk = true;
+            for (uint32_t op : { 0x605800u, 0x607800u, 0x684000u }) { // MOVE R0,X:(R0)+ / X:-(R0) / Y:(R0)-N0
+                auto s = std::make_unique<Dsp56362>();
+                auto f = std::make_unique<Dsp56362>();
+                s->reset(0); f->reset(0);
+                s->hi08.booting = f->hi08.booting = false;
+                s->hi08.icr = f->hi08.icr = 0x08u;
+                s->writeP(0x100, op); s->writeP(0x101, 0x0C0050u);
+                f->writeP(0x100, op); f->writeP(0x101, 0x0C0050u);
+                s->r[0] = f->r[0] = 0x100u; s->n[0] = f->n[0] = 5u; s->m[0] = f->m[0] = 0xFFFFFFu;
+                s->pc = f->pc = 0x100u;
+                s->step(); s->step();
+                f->runOneAudioPair(1);
+                const uint32_t addr = (op == 0x607800u) ? 0x0FFu : 0x100u;
+                const bool isY = (op & 0x080000u) != 0u;
+                const uint32_t sv = isY ? s->yMem[addr] : s->xMem[addr];
+                const uint32_t fv = isY ? f->yMem[addr] : f->xMem[addr];
+                if (sv != fv || s->r[0] != f->r[0]) fastWrOk = false;
+            }
+            CHECK(fastWrOk, "DSP56362 FastPm4WrX/Y matches step() on auto-update MOVE R0, X/Y:ea");
         }
     }
 
