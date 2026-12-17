@@ -3835,15 +3835,14 @@ L_FastPm4RdX: {
 }
 
 L_FastPm4WrX: {
-    uint32_t v = fastRdReg(dec->a);
     if (dec->c & 1u) {
         uint8_t eaMode = dec->b;
         uint32_t addr;
         if (((eaMode >> 3) & 7u) == 6u) { addr = pP[rPc & (kMemSize - 1)]; rPc = (rPc + 1u) & (kMemSize - 1); }
         else addr = fastEaInline(eaMode);
-        fastWrX(addr, v);
+        fastWrX(addr, fastRdReg(dec->a));
     } else {
-        xP[dec->b] = v & kMask24;
+        xP[dec->b] = fastRdReg(dec->a) & kMask24;
     }
     DISPATCH_NEXT();
 }
@@ -3867,15 +3866,14 @@ L_FastPm4RdY: {
 }
 
 L_FastPm4WrY: {
-    uint32_t v = fastRdReg(dec->a);
     if (dec->c & 1u) {
         uint8_t eaMode = dec->b;
         uint32_t addr;
         if (((eaMode >> 3) & 7u) == 6u) { addr = pP[rPc & (kMemSize - 1)]; rPc = (rPc + 1u) & (kMemSize - 1); }
         else addr = fastEaInline(eaMode);
-        fastWrY(addr, v);
+        fastWrY(addr, fastRdReg(dec->a));
     } else {
-        yP[dec->b] = v & kMask24;
+        yP[dec->b] = fastRdReg(dec->a) & kMask24;
     }
     DISPATCH_NEXT();
 }
