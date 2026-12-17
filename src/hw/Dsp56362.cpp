@@ -557,14 +557,12 @@ void Dsp56362::updateCcrFromAcc(int64_t /*raw*/, int64_t res56, bool updateC, bo
     if (res56 == 0) sr |= SR_Z;
     if (res56 < 0)  sr |= SR_N;
 
-    // Extension (E) = 1 if bits 55..47 are not all identical
-    int64_t ext = res56 >> 47;
+    // Extension (E) & Unnormalized (U) depend on scaling mode S1:S0 (DSP56300FM)
+    int64_t v = res56;
+    if ((sr & (SR_S0 | SR_S1)) != 0) v = (sr & SR_S1) ? (v << 1) : (v >> 1);
+    int64_t ext = v >> 47;
     if (ext != 0 && ext != -1) sr |= SR_E;
-
-    // Unnormalized (U) = 1 if bit 47 == bit 46 (in normal scaling mode)
-    int b47 = static_cast<int>((res56 >> 47) & 1);
-    int b46 = static_cast<int>((res56 >> 46) & 1);
-    if (b47 == b46) sr |= SR_U;
+    if (((v ^ (v << 1)) & (1LL << 47)) == 0) sr |= SR_U;
 
     if (updateV && overflow) {
         sr |= (SR_V | SR_L);
@@ -1170,8 +1168,8 @@ NL3_COLD_ABI void Dsp56362::execParallel(uint32_t op, uint8_t moveType) {
                     case 1: vx = readReg(REG_B1); vy = readReg(REG_B0); break;
                     case 2: vx = x1; vy = x0; break;
                     case 3: vx = y1; vy = y0; break;
-                    case 4: vx = readReg(REG_A); vy = readReg(REG_A0); break;
-                    case 5: vx = readReg(REG_B); vy = readReg(REG_B0); break;
+                    case 4: fastReadAcc48Limited(a, vx, vy); break;
+                    case 5: fastReadAcc48Limited(b, vx, vy); break;
                     case 6: vx = readReg(REG_A); vy = readReg(REG_B); break;
                     case 7: vx = readReg(REG_B); vy = readReg(REG_A); break;
                 }
@@ -1715,6 +1713,10 @@ NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
                 uint32_t cnt = (((op & 0xFu) << 8) | ((op >> 8) & 0xFFu));
                 uint32_t endAddr = readP(pc);
                 pc = (pc + 1) & kMask24;
+                if (cnt == 0) {
+                    pc = (endAddr + 1) & kMask24;
+                    return;
+                }
                 pushStack(la, lc);
                 pushStack(pc, sr);
                 la = endAddr & kMask24;
@@ -3018,8 +3020,8 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
                     case 1: vx = static_cast<uint32_t>((b >> 24) & kMask24); vy = static_cast<uint32_t>(b & kMask24); break;
                     case 2: vx = x1; vy = x0; break;
                     case 3: vx = y1; vy = y0; break;
-                    case 4: vx = fastReadAccLimited(a); vy = static_cast<uint32_t>(a & kMask24); break;
-                    case 5: vx = fastReadAccLimited(b); vy = static_cast<uint32_t>(b & kMask24); break;
+                    case 4: fastReadAcc48Limited(a, vx, vy); break;
+                    case 5: fastReadAcc48Limited(b, vx, vy); break;
                     case 6: vx = fastReadAccLimited(a); vy = fastReadAccLimited(b); break;
                     case 7: vx = fastReadAccLimited(b); vy = fastReadAccLimited(a); break;
                 }
@@ -3423,9 +3425,11 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
         uint32_t s = rSr & ~(SR_N | SR_Z | SR_E | SR_U | SR_V);
         if (res56 == 0) s |= SR_Z;
         if (res56 < 0)  s |= SR_N;
-        int64_t ext = res56 >> 47;
+        int64_t v = res56;
+        if (__builtin_expect((s & (SR_S0 | SR_S1)) != 0, 0)) v = (s & SR_S1) ? (v << 1) : (v >> 1);
+        int64_t ext = v >> 47;
         if (ext != 0 && ext != -1) s |= SR_E;
-        if (((res56 ^ (res56 << 1)) & (1LL << 47)) == 0) s |= SR_U;
+        if (((v ^ (v << 1)) & (1LL << 47)) == 0) s |= SR_U;
         rSr = s;
     };
     auto evalCondLocal = [&](uint8_t cc) NL3_INL -> bool {
@@ -4045,8 +4049,8 @@ L_ParLMove: {
             case 1: vx = static_cast<uint32_t>((rB >> 24) & kMask24); vy = static_cast<uint32_t>(rB & kMask24); break;
             case 2: vx = xyP[1]; vy = xyP[0]; break;
             case 3: vx = xyP[3]; vy = xyP[2]; break;
-            case 4: vx = limAcc(rA); vy = static_cast<uint32_t>(rA & kMask24); break;
-            case 5: vx = limAcc(rB); vy = static_cast<uint32_t>(rB & kMask24); break;
+            case 4: { sr = rSr; fastReadAcc48Limited(rA, vx, vy); rSr = sr; break; }
+            case 5: { sr = rSr; fastReadAcc48Limited(rB, vx, vy); rSr = sr; break; }
             case 6: vx = limAcc(rA); vy = limAcc(rB); break;
             case 7: vx = limAcc(rB); vy = limAcc(rA); break;
         }
@@ -4110,7 +4114,11 @@ L_DoImm: {
     uint32_t cnt = (((op & 0xFu) << 8) | ((op >> 8) & 0xFFu));
     uint32_t endAddr = pP[rPc] & (kMemSize - 1);
     rPc = (rPc + 1u) & (kMemSize - 1);
-    if (cnt > 0u && endAddr == rPc && pP[rPc] == 0u) {
+    if (__builtin_expect(cnt == 0u, 0)) {
+        rPc = (endAddr + 1u) & (kMemSize - 1);
+        DISPATCH_NEXT();
+    }
+    if (endAddr == rPc && pP[rPc] == 0u) {
         rPc = (rPc + 1u) & (kMemSize - 1);
         DISPATCH_NEXT();
     }
