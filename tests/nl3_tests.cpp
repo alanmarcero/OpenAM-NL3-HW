@@ -136,6 +136,23 @@ static void testDsp56362() {
             if ((dsp.pc == 0x200u) != nrExp) nnNrOk = false;
         }
         CHECK(nnNrOk, "DSP56362 NN/NR condition codes match DSP56300FM across all Z/U/E states");
+
+        // Wave 2C regressions: CMPM -2^55 V|L, ADC/SBC src=-1 C=1, DIV negative divisor, S0/S1 RND
+        dsp.writeP(0x130, 0x200007u); // CMPM B, A
+        dsp.a = -0x0080000000000000LL; dsp.b = 0; dsp.sr = 0x0300u; dsp.pc = 0x130; dsp.step();
+        CHECK((dsp.sr & (Dsp56362::SR_V | Dsp56362::SR_L)) == (Dsp56362::SR_V | Dsp56362::SR_L),
+              "DSP56362 CMPM B, A sets V|L for A=-2^55, B=0");
+        dsp.writeP(0x131, 0x200021u); // ADC X, A
+        dsp.a = 0x1000000LL; dsp.x1 = 0xFFFFFFu; dsp.x0 = 0xFFFFFFu; dsp.sr = 0x0301u; dsp.pc = 0x131; dsp.step();
+        CHECK((dsp.sr & Dsp56362::SR_C) != 0u, "DSP56362 ADC sets carry when X=-1 and C=1");
+        dsp.writeP(0x132, 0x018040u); // DIV X0, A
+        dsp.a = 0x00100000000000LL; dsp.x0 = 0xA00000u; dsp.sr = 0x0300u; dsp.pc = 0x132; dsp.step();
+        CHECK((dsp.sr & Dsp56362::SR_C) == 0u, "DSP56362 DIV clears C when result bit 55 is set");
+        dsp.writeP(0x133, 0x200011u); // RND A
+        dsp.a = 0x00000001000000LL; dsp.sr = 0x0300u | Dsp56362::SR_S0; dsp.pc = 0x133; dsp.step();
+        CHECK(dsp.a == 0, "DSP56362 RND respects SR_S0");
+        dsp.a = 0x00000000500000LL; dsp.sr = 0x0300u | Dsp56362::SR_S1; dsp.pc = 0x133; dsp.step();
+        CHECK(dsp.a == 0x00000000800000LL, "DSP56362 RND respects SR_S1");
     }
 
     // Regression: Nl3Board null/non-positive processAudio4 guards

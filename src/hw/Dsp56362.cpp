@@ -68,15 +68,22 @@ inline uint8_t decodeSssReg(uint8_t sss) {
     }
 }
 
-inline int64_t roundAcc56(int64_t acc, bool twoComplementRound) {
+inline int64_t roundAcc56(int64_t acc, uint32_t srFlags) {
+    const bool twoComplementRound = (srFlags & 0x00200000u) != 0; // SR_RM
+#if defined(__clang__) || defined(__GNUC__)
+    if (__builtin_expect((srFlags & 0x00000C00u) != 0u, 0)) {
+#else
+    if ((srFlags & 0x00000C00u) != 0u) {
+#endif
+        const int64_t half = (srFlags & 0x00000800u) ? 0x00400000LL : 0x01000000LL; // SR_S1: bit 22, SR_S0: bit 24
+        const int64_t mask = (half << 1) - 1;
+        int64_t res = acc + half;
+        if (!twoComplementRound && (res & mask) == 0) res &= ~(mask + 1);
+        return res & ~mask;
+    }
     constexpr int64_t kHalf = 0x0000000000800000LL;
     int64_t res = acc + kHalf;
-    if (!twoComplementRound) {
-        // Convergent (round-to-even) rounding: if low 24 bits == 0 after adding 0x800000, clear bit 24
-        if ((res & 0x00FFFFFFLL) == 0) {
-            res &= ~0x01000000LL;
-        }
-    }
+    if (!twoComplementRound && (res & 0x00FFFFFFLL) == 0) res &= ~0x01000000LL;
     return res & ~0x00FFFFFFLL;
 }
 
@@ -747,7 +754,7 @@ void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
 
         int64_t res = (kind >= 2) ? (readAcc56(dIdx) + prod) : prod;
         if (kind == 1 || kind == 3) {
-            res = roundAcc56(res, (sr & SR_RM) != 0);
+            res = roundAcc56(res, sr);
         }
         int64_t res56 = signExt56(res);
         bool ovf = (res != res56);
@@ -763,16 +770,15 @@ void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
     int64_t accD = readAcc56(dIdx);
     int64_t accS = readAcc56(sIdx);
 
-    auto doAdd56 = [&](int64_t dst, int64_t src, bool isSub) {
-        // 56-bit add/sub with exact carry and signed overflow
-        uint64_t uDst = static_cast<uint64_t>(dst) & 0x00FFFFFFFFFFFFFFULL;
-        uint64_t uSrc = static_cast<uint64_t>(src) & 0x00FFFFFFFFFFFFFFULL;
-        uint64_t uRes = isSub ? (uDst - uSrc) : (uDst + uSrc);
-        bool carry = isSub ? (uDst < uSrc) : ((uRes >> 56) != 0);
-        int64_t res56 = signExt56(static_cast<int64_t>(uRes));
-        bool ovf = isSub
-            ? (((dst ^ src) & (dst ^ res56)) < 0)
-            : (((~(dst ^ src)) & (dst ^ res56)) < 0);
+    auto doAdd56 = [&](int64_t dst, int64_t src, bool isSub, uint64_t cin = 0) {
+        // 56-bit add/sub with exact carry and signed overflow (handles cin with src=-1 and CMPM -2^55)
+        const uint64_t uDst = static_cast<uint64_t>(dst) & 0x00FFFFFFFFFFFFFFULL;
+        const uint64_t uSrc = static_cast<uint64_t>(src) & 0x00FFFFFFFFFFFFFFULL;
+        const uint64_t uRes = isSub ? (uDst - uSrc - cin) : (uDst + uSrc + cin);
+        const bool carry = isSub ? (uDst < uSrc + cin) : ((uRes >> 56) != 0);
+        const int64_t full = isSub ? (dst - src - static_cast<int64_t>(cin)) : (dst + src + static_cast<int64_t>(cin));
+        const int64_t res56 = signExt56(static_cast<int64_t>(uRes));
+        const bool ovf = (full != res56);
         if (updateCcr) updateCcrFromAcc(res56, res56, true, carry, true, ovf);
         return res56;
     };
@@ -810,7 +816,7 @@ void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
                     setDest(dIdx, doAdd56(accD, accS, false));
                     return;
                 case 1: { // RND D
-                    int64_t res = roundAcc56(accD, (sr & SR_RM) != 0);
+                    int64_t res = roundAcc56(accD, sr);
                     int64_t res56 = signExt56(res);
                     setDest(dIdx, res56);
                     if (updateCcr) updateCcrFromAcc(res, res56, false, false, true, res != res56);
@@ -874,8 +880,8 @@ void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
                     setDest(dIdx, doAdd56(accD, xy56, false));
                     return;
                 case 1: { // ADC X/Y, D
-                    int64_t cVal = (sr & SR_C) ? 1LL : 0LL;
-                    setDest(dIdx, doAdd56(accD, xy56 + cVal, false));
+                    const uint64_t cVal = (sr & SR_C) ? 1ULL : 0ULL;
+                    setDest(dIdx, doAdd56(accD, xy56, false, cVal));
                     return;
                 }
                 case 2:
@@ -922,8 +928,8 @@ void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
                     setDest(dIdx, doAdd56(accD, xy56, true));
                     return;
                 case 5: { // SBC X/Y, D
-                    int64_t cVal = (sr & SR_C) ? 1LL : 0LL;
-                    setDest(dIdx, doAdd56(accD, xy56 + cVal, true));
+                    const uint64_t cVal = (sr & SR_C) ? 1ULL : 0ULL;
+                    setDest(dIdx, doAdd56(accD, xy56, true, cVal));
                     return;
                 }
                 case 6:
@@ -1391,7 +1397,7 @@ void Dsp56362::execNonParallel(uint32_t op) {
                 int64_t prod = (s1 * s2) << 1;
                 if (negate) prod = -prod;
                 int64_t res = (kind >= 2) ? (readAcc56(dIdx) + prod) : prod;
-                if (kind == 1 || kind == 3) res = roundAcc56(res, (sr & SR_RM) != 0);
+                if (kind == 1 || kind == 3) res = roundAcc56(res, sr);
                 int64_t res56 = signExt56(res);
                 writeAcc56(dIdx, res56);
                 updateCcrFromAcc(res, res56, false, false, true, res != res56);
@@ -1408,7 +1414,7 @@ void Dsp56362::execNonParallel(uint32_t op) {
                 int64_t prod  = (shift <= 24) ? (sVal << (24 - shift)) : (sVal >> (shift - 24));
                 if (negate) prod = -prod;
                 int64_t res = (kind >= 2) ? (readAcc56(dIdx) + prod) : prod;
-                if (kind == 1 || kind == 3) res = roundAcc56(res, (sr & SR_RM) != 0);
+                if (kind == 1 || kind == 3) res = roundAcc56(res, sr);
                 int64_t res56 = signExt56(res);
                 writeAcc56(dIdx, res56);
                 updateCcrFromAcc(res, res56, false, false, true, res != res56);
@@ -1463,8 +1469,7 @@ void Dsp56362::execNonParallel(uint32_t op) {
                 int64_t s56 = int64_t(signExt24(s24)) << 24;
                 int64_t res = prevSame ? signExt56(shifted - s56) : signExt56(shifted + s56);
                 writeAcc56(dIdx, res);
-                bool newSame = (((res >> 55) & 1LL) == ((s24 >> 23) & 1u));
-                if (newSame) sr |= SR_C; else sr &= ~SR_C;
+                if (res >= 0) sr |= SR_C; else sr &= ~SR_C;
                 return;
             }
             // BCLR / BSET qq: 0000 0001 00qq qqqq 0S b bbbbb
@@ -2612,7 +2617,7 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
             if (meta & 2u) prod = -prod;
             int dIdx = meta & 1;
             int64_t res = (meta & 8u) ? ((dIdx == 0 ? a : b) + prod) : prod;
-            if (meta & 4u) res = roundAcc56(res, (sr & SR_RM) != 0);
+            if (meta & 4u) res = roundAcc56(res, sr);
             int64_t res56 = signExt56(res);
             if (dIdx == 0) { aOut = res56; wA = true; }
             else           { bOut = res56; wB = true; }
@@ -2715,7 +2720,7 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
         case AluKind::Rnd: {
             int dIdx = dec.aluMeta & 1;
             int64_t accD = (dIdx == 0) ? a : b;
-            int64_t res = roundAcc56(accD, (sr & SR_RM) != 0);
+            int64_t res = roundAcc56(accD, sr);
             int64_t res56 = signExt56(res);
             if (dIdx == 0) { aOut = res56; wA = true; }
             else           { bOut = res56; wB = true; }
@@ -2769,7 +2774,7 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
             if (meta & 2u) prod = -prod;
             int dIdx = meta & 1;
             int64_t res = (meta & 8u) ? ((dIdx == 0 ? a : b) + prod) : prod;
-            if (meta & 4u) res = roundAcc56(res, (sr & SR_RM) != 0);
+            if (meta & 4u) res = roundAcc56(res, sr);
             int64_t res56 = signExt56(res);
             if (dec.needCcr) {
                 fastUpdateCcr(res56);
@@ -2823,7 +2828,7 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
             if (meta & 2u) prod = -prod;
             int dIdx = meta & 1;
             int64_t res = (meta & 8u) ? ((dIdx == 0 ? a : b) + prod) : prod;
-            if (meta & 4u) res = roundAcc56(res, (sr & SR_RM) != 0);
+            if (meta & 4u) res = roundAcc56(res, sr);
             int64_t res56 = signExt56(res);
             if (dec.needCcr) {
                 fastUpdateCcr(res56);
@@ -2859,7 +2864,7 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
             if (meta & 2u) prod = -prod;
             int dIdx = meta & 1;
             int64_t res = (meta & 8u) ? ((dIdx == 0 ? a : b) + prod) : prod;
-            if (meta & 4u) res = roundAcc56(res, (sr & SR_RM) != 0);
+            if (meta & 4u) res = roundAcc56(res, sr);
             int64_t res56 = signExt56(res);
             if (dIdx == 0) a = res56; else b = res56;
             if (dec.needCcr) {
@@ -3059,7 +3064,7 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
             int dIdx = (dec.c >> 3) & 1;
             uint8_t kind = dec.c & 3u;
             int64_t res = (kind >= 2) ? ((dIdx == 0 ? a : b) + prod) : prod;
-            if (kind == 1 || kind == 3) res = roundAcc56(res, (sr & SR_RM) != 0);
+            if (kind == 1 || kind == 3) res = roundAcc56(res, sr);
             int64_t res56 = signExt56(res);
             if (dIdx == 0) a = res56; else b = res56;
             fastUpdateCcr(res56);
@@ -3464,7 +3469,7 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
                 if (meta & 2u) prod = -prod;
                 int dIdx = meta & 1;
                 int64_t res = (meta & 8u) ? ((dIdx == 0 ? rA : rB) + prod) : prod;
-                if (meta & 4u) res = roundAcc56(res, (rSr & SR_RM) != 0);
+                if (meta & 4u) res = roundAcc56(res, rSr);
                 int64_t res56 = signExt56(res);
                 if (dIdx == 0) { aOut = res56; wA = true; } else { bOut = res56; wB = true; }
                 if (allowCcr && d->needCcr) { fastCcr(res56); if (res != res56) rSr |= (SR_V | SR_L); }
@@ -3547,7 +3552,7 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
                 return;
             case AluKind::Rnd: {
                 int dIdx = d->aluMeta & 1;
-                int64_t res = roundAcc56((dIdx == 0) ? rA : rB, (rSr & SR_RM) != 0);
+                int64_t res = roundAcc56((dIdx == 0) ? rA : rB, rSr);
                 int64_t res56 = signExt56(res);
                 if (dIdx == 0) { aOut = res56; wA = true; } else { bOut = res56; wB = true; }
                 if (allowCcr && d->needCcr) { fastCcr(res56); if (res != res56) rSr |= (SR_V | SR_L); }
@@ -3686,7 +3691,7 @@ L_FastPm4Mpy: {
     if (meta & 2u) prod = -prod;
     int dIdx = meta & 1;
     int64_t res = (meta & 8u) ? ((dIdx == 0 ? rA : rB) + prod) : prod;
-    if (meta & 4u) res = roundAcc56(res, (rSr & SR_RM) != 0);
+    if (meta & 4u) res = roundAcc56(res, rSr);
     int64_t res56 = signExt56(res);
     if (dec->needCcr) {
         fastCcr(res56);
@@ -3742,7 +3747,7 @@ L_FastPm8Mpy: {
     if (meta & 2u) prod = -prod;
     int dIdx = meta & 1;
     int64_t res = (meta & 8u) ? ((dIdx == 0 ? rA : rB) + prod) : prod;
-    if (meta & 4u) res = roundAcc56(res, (rSr & SR_RM) != 0);
+    if (meta & 4u) res = roundAcc56(res, rSr);
     int64_t res56 = signExt56(res);
     if (dec->needCcr) {
         fastCcr(res56);
@@ -3780,7 +3785,7 @@ L_FastAluMpy: {
     if (meta & 2u) prod = -prod;
     int dIdx = meta & 1;
     int64_t res = (meta & 8u) ? ((dIdx == 0 ? rA : rB) + prod) : prod;
-    if (meta & 4u) res = roundAcc56(res, (rSr & SR_RM) != 0);
+    if (meta & 4u) res = roundAcc56(res, rSr);
     int64_t res56 = signExt56(res);
     if (dIdx == 0) rA = res56; else rB = res56;
     if (dec->needCcr) {
@@ -3819,7 +3824,7 @@ L_MulShift: {
     int dIdx = (dec->c >> 3) & 1;
     uint8_t kind = dec->c & 3u;
     int64_t res = (kind >= 2) ? ((dIdx == 0 ? rA : rB) + prod) : prod;
-    if (kind == 1 || kind == 3) res = roundAcc56(res, (rSr & SR_RM) != 0);
+    if (kind == 1 || kind == 3) res = roundAcc56(res, rSr);
     int64_t res56 = signExt56(res);
     if (dIdx == 0) rA = res56; else rB = res56;
     if (dec->needCcr) {
@@ -4124,7 +4129,7 @@ L_Mpyi: {
     int dIdx = (dec->b >> 3) & 1;
     uint8_t kind = dec->b & 3u;
     int64_t res = (kind >= 2) ? ((dIdx == 0 ? rA : rB) + prod) : prod;
-    if (kind == 1 || kind == 3) res = roundAcc56(res, (rSr & SR_RM) != 0);
+    if (kind == 1 || kind == 3) res = roundAcc56(res, rSr);
     int64_t res56 = signExt56(res);
     if (dIdx == 0) rA = res56; else rB = res56;
     fastCcr(res56);
@@ -4173,8 +4178,7 @@ L_Div: {
     int64_t s56 = int64_t(signExt24(s24)) << 24;
     int64_t res = prevSame ? signExt56(shifted - s56) : signExt56(shifted + s56);
     if (dec->b) rB = res; else rA = res;
-    bool newSame = (((res >> 55) & 1LL) == ((s24 >> 23) & 1u));
-    if (newSame) rSr |= SR_C; else rSr &= ~SR_C;
+    if (res >= 0) rSr |= SR_C; else rSr &= ~SR_C;
     DISPATCH_NEXT();
 }
 
