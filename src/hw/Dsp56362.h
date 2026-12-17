@@ -339,7 +339,7 @@ private:
     }
     inline void fastReadAcc48Limited(int64_t acc, uint32_t& hi, uint32_t& lo) {
         if ((sr & (SR_S0 | SR_S1)) != 0) {
-            if (sr & SR_S1) acc <<= 1;
+            if (sr & SR_S1) acc = static_cast<int64_t>(static_cast<uint64_t>(acc) << 1);
             else            acc >>= 1;
         }
         int64_t ext = acc >> 47;
