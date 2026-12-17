@@ -525,8 +525,22 @@ private:
     // Current native audio pair from DSP0 TX0..TX3 (4 channels x 2 samples)
     std::array<std::array<float, 4>, 2> nativePair{};
     int nativePairReadIdx = 2; // 2 = need new pair from 6-DSP chain
-    std::array<float, 4> prevFrame{};
-    std::array<float, 4> currFrame{};
+    std::array<std::array<float, 4>, 4> hist{}; // 4-point Hermite history [ch][tap]
+    struct Bq2 {
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f, z1 = 0.0f, z2 = 0.0f;
+        void reset() noexcept { z1 = z2 = 0.0f; }
+        inline float process(float x) noexcept {
+            float y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            if (z1 > -1e-20f && z1 < 1e-20f) z1 = 0.0f;
+            if (z2 > -1e-20f && z2 < 1e-20f) z2 = 0.0f;
+            return y;
+        }
+    };
+    Bq2 recon[4][2]{};
+    bool reconActive = false;
+    void updateReconFilter();
 
     // Pipelined ESAI TDM double-buffer (matches hardware 1-pair serial shift register across DSP5->DSP0)
     std::array<std::array<std::array<int32_t, 4>, 2>, 6> tdmPrevTx{};

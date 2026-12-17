@@ -369,6 +369,60 @@ void OpenNl3Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     publishSnapshotLocked();
 }
 
+void OpenNl3Processor::releaseTrackedNotesLocked(int channelOrNegAll) {
+    // Nord Lead 3 OS v1.20 ignores CC 123 (All Notes Off) alone, so explicitly emit
+    // Note Off + Sustain Off for every tracked active note.
+    const int chStart = (channelOrNegAll >= 0 && channelOrNegAll < 16) ? channelOrNegAll : 0;
+    const int chEnd   = (channelOrNegAll >= 0 && channelOrNegAll < 16) ? (channelOrNegAll + 1) : 16;
+    for (int ch = chStart; ch < chEnd; ++ch) {
+        uint64_t lo = activeNotesChLo_[size_t(ch)];
+        uint64_t hi = activeNotesChHi_[size_t(ch)];
+        if (lo || hi) {
+            const uint8_t susOff[3] = { static_cast<uint8_t>(0xB0u | ch), 64u, 0u };
+            board_.pushMidiMessage(susOff, 3);
+            for (int n = 0; lo != 0 && n < 64; ++n, lo >>= 1) {
+                if (lo & 1ULL) {
+                    const uint8_t noff[3] = { static_cast<uint8_t>(0x80u | ch), static_cast<uint8_t>(n), 0u };
+                    board_.pushMidiMessage(noff, 3);
+                }
+            }
+            for (int n = 0; hi != 0 && n < 64; ++n, hi >>= 1) {
+                if (hi & 1ULL) {
+                    const uint8_t noff[3] = { static_cast<uint8_t>(0x80u | ch), static_cast<uint8_t>(64 + n), 0u };
+                    board_.pushMidiMessage(noff, 3);
+                }
+            }
+        }
+        activeNotesChLo_[size_t(ch)] = 0;
+        activeNotesChHi_[size_t(ch)] = 0;
+    }
+    uint64_t anyLo = 0, anyHi = 0;
+    for (int ch = 0; ch < 16; ++ch) {
+        anyLo |= activeNotesChLo_[size_t(ch)];
+        anyHi |= activeNotesChHi_[size_t(ch)];
+    }
+    for (int n = 0; n < 64; ++n) heldNotes_[size_t(n)] = ((anyLo >> n) & 1ULL) != 0;
+    for (int n = 0; n < 64; ++n) heldNotes_[size_t(64 + n)] = ((anyHi >> n) & 1ULL) != 0;
+}
+
+void OpenNl3Processor::reset() {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    auditionDown_ = false;
+    keyboardState.reset();
+    releaseTrackedNotesLocked(-1);
+    board_.setSustainPedal(false);
+    for (uint8_t ch = 0; ch < 4; ++ch) {
+        const uint8_t m1[3] = { static_cast<uint8_t>(0xB0u | ch), 123u, 0u };
+        const uint8_t m2[3] = { static_cast<uint8_t>(0xB0u | ch), 120u, 0u };
+        board_.pushMidiMessage(m1, 3);
+        board_.pushMidiMessage(m2, 3);
+    }
+    safetyLimiter_.reset();
+    postFx_.reset();
+    midiOutFramer_.reset();
+    publishSnapshotLocked();
+}
+
 bool OpenNl3Processor::isBusesLayoutSupported(const BusesLayout& layouts) const {
     if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
         return false;
@@ -607,10 +661,18 @@ void OpenNl3Processor::sendAllNotesOff() {
 void OpenNl3Processor::trackMidiMessage(const uint8_t* data, int len) {
     if (len < 2) return;
     const uint8_t status = data[0] & 0xF0u;
+    const uint8_t ch = data[0] & 0x0Fu;
     if (status == 0x90u && len >= 3) {
-        heldNotes_[data[1] & 0x7Fu] = (data[2] > 0);
+        const uint8_t n = data[1] & 0x7Fu;
+        const bool on = (data[2] > 0);
+        heldNotes_[n] = on;
+        if (n < 64) { if (on) activeNotesChLo_[ch] |= (1ULL << n); else activeNotesChLo_[ch] &= ~(1ULL << n); }
+        else { if (on) activeNotesChHi_[ch] |= (1ULL << (n - 64)); else activeNotesChHi_[ch] &= ~(1ULL << (n - 64)); }
     } else if (status == 0x80u && len >= 2) {
-        heldNotes_[data[1] & 0x7Fu] = false;
+        const uint8_t n = data[1] & 0x7Fu;
+        heldNotes_[n] = false;
+        if (n < 64) activeNotesChLo_[ch] &= ~(1ULL << n);
+        else activeNotesChHi_[ch] &= ~(1ULL << (n - 64));
     } else if (status == 0xB0u && len >= 3) {
         if (data[1] == 1) {
             modWheel_ = float(data[2]) / 127.0f;
@@ -724,7 +786,7 @@ void OpenNl3Processor::flushCommandsLocked() {
                 break;
             }
             case PendingCmd::Panic: {
-                heldNotes_.fill(false);
+                releaseTrackedNotesLocked(-1);
                 pitchStick_ = 0.0f;
                 board_.setPitchStick(0.0f);
                 board_.setSustainPedal(false);
@@ -905,7 +967,7 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
             const int cc = msg.getControllerNumber();
             const int val = msg.getControllerValue();
             if (cc == 120 || cc == 123) {
-                heldNotes_.fill(false);
+                releaseTrackedNotesLocked(std::clamp(msg.getChannel() - 1, 0, 15));
                 board_.pushMidiMessage(raw, static_cast<size_t>(sz));
                 if (cc == 120) {
                     safetyLimiter_.reset();
@@ -1278,6 +1340,8 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
         glideRate_   = std::clamp(float(state.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
         unisonAmt_   = std::clamp(float(state.getProperty("unisonAmt", 0.25f)), 0.0f, 1.0f);
 
+        const int prevProg = currentProgram_.load(std::memory_order_relaxed);
+        const int prevBank = currentBank_.load(std::memory_order_relaxed);
         const int prog = std::clamp(int(state.getProperty("program", 0)), 0, 127);
         const int bank = std::clamp(int(state.getProperty("bank", 0)), 0, 7);
         const int slot = std::clamp(int(state.getProperty("activeSlot", 0)), 0, 3);
@@ -1285,16 +1349,37 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
         currentBank_.store(bank, std::memory_order_relaxed);
         activeSlot_.store(slot, std::memory_order_relaxed);
 
+        // Overwriting all 256 KB of live MC68331 SRAM onto a freshly booted board (whose PC/SP,
+        // heap, and 6 DSPs are in a different state) corrupts the OS and silences/crashes the DSPs.
+        // Only reboot when user Flash actually changed (or the board is not yet booted).
+        (void)sramVec;
+        const bool flashEmpty = flashVec.empty() || std::all_of(flashVec.begin(), flashVec.end(),
+                                                                [](uint8_t b) { return b == 0xFFu; });
         if (!flashVec.empty()) {
-            board_.setUserFlash(flashVec);
-            if (board_.rom.valid) {
-                board_.reset(false);
-                board_.boot(6000);
+            const bool flashChanged = !board_.booted || (flashVec != board_.getUserFlash());
+            if (flashChanged) {
+                releaseTrackedNotesLocked(-1);
+                board_.setUserFlash(flashVec);
+                if (board_.rom.valid) {
+                    board_.reset(false);
+                    if (board_.boot(6000)) {
+                        if (flashEmpty)
+                            board_.triggerInitSound(false);
+                        else {
+                            const uint8_t bsel[3] = { 0xB0u, 32u, static_cast<uint8_t>(bank) };
+                            const uint8_t pchg[2] = { 0xC0u, static_cast<uint8_t>(prog) };
+                            board_.pushMidiMessage(bsel, 3);
+                            board_.pushMidiMessage(pchg, 2);
+                        }
+                    }
+                }
+            } else if (!flashEmpty && (bank != prevBank || prog != prevProg)) {
+                const uint8_t bsel[3] = { 0xB0u, 32u, static_cast<uint8_t>(bank) };
+                const uint8_t pchg[2] = { 0xC0u, static_cast<uint8_t>(prog) };
+                board_.pushMidiMessage(bsel, 3);
+                board_.pushMidiMessage(pchg, 2);
             }
         }
-        // Restore live unsaved SRAM edit buffer AFTER Flash mount so edits survive DAW reload!
-        if (!sramVec.empty())
-            board_.setSramSnapshot(sramVec);
 
         board_.setMasterLevel(masterLevel_);
         board_.setArpRate(arpRate_);

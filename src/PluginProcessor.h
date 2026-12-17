@@ -77,6 +77,7 @@ public:
     // AudioProcessor overrides
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
+    void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
@@ -198,6 +199,7 @@ private:
     void publishSnapshotLocked();
     void setToastLocked(const juce::String& msg);
     void trackMidiMessage(const uint8_t* data, int len);
+    void releaseTrackedNotesLocked(int channelOrNegAll);
     juce::MemoryBlock capturePatchStateBlock();
     void applyPatchStateBlock(const juce::MemoryBlock& mb, bool preserveLocked = false);
 
@@ -231,6 +233,8 @@ private:
     int toastFramesRemaining_ = 0;
     bool auditionDown_ = false;
     std::array<bool, 128> heldNotes_{};
+    std::array<uint64_t, 16> activeNotesChLo_{};
+    std::array<uint64_t, 16> activeNotesChHi_{};
     std::array<int, 80>   buttonHoldSamples_{};
     std::array<bool, 80>  buttonPendingRelease_{};
     double hostSampleRate_ = 48000.0;

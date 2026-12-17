@@ -69,6 +69,24 @@ static void testDsp56362() {
     uint32_t a1 = static_cast<uint32_t>((dsp.a >> 24) & 0xFFFFFFu);
     CHECK(a1 == 0x200000u, "DSP56362 MPY 0.5 * 0.5 == 0.25 (0x200000)");
     CHECK(dsp.unknownOpCount == 0, "DSP56362 zero unknown ops");
+
+    // Regression: REG_A2 sign-extension on 24-bit bus read (MOVE A2, X0 = 0x214400)
+    dsp.a = -1LL; // A2 = 0xFF
+    dsp.x0 = 0u;
+    dsp.writeP(0x101, 0x214400u);
+    dsp.pc = 0x101;
+    dsp.step();
+    CHECK(dsp.x0 == 0xFFFFFFu, "DSP56362 REG_A2 sign-extended on 24-bit read");
+
+    // Regression: Nl3Board null/non-positive processAudio4 guards
+    {
+        Nl3Board emptyBoard;
+        float s = 2.0f;
+        emptyBoard.processAudio4(&s, &s, nullptr, nullptr, -8);
+        emptyBoard.processAudio4(&s, &s, nullptr, nullptr, 0);
+        emptyBoard.processAudio4(nullptr, nullptr, nullptr, nullptr, 16);
+        CHECK(s == 2.0f, "Nl3Board::processAudio4 preserves buffer on non-positive count");
+    }
 }
 
 static double estimateDominantFreqHz(const std::vector<float>& mono, double sr) {
@@ -315,6 +333,41 @@ static void testRealRomBootAudioAndPanel(const std::string& romPath) {
     CHECK(snapFm.isLedOn(hw::LED_OSC1_SYNC) && snapFm.isLedOn(hw::LED_OSC2_PARTIAL) &&
           snapFm.ledGroup6Index(hw::GRP_OSC1_WAVE) == 5 && snapFm.ledGroup6Index(hw::GRP_OSC_MOD) == 4,
           "Hardware Shift+Synth (35) initializes FM Sound (Dual Sine + DFM + Partial)");
+
+    // 7. Regression: multicore DspWorkerPool vs single-core bit-exact agreement (6-note chord)
+    {
+        auto b1 = std::make_unique<Nl3Board>();
+        auto b2 = std::make_unique<Nl3Board>();
+        b1->loadRom(img); b1->boot(8000); b1->triggerInitSound(false); b1->setHostSampleRate(44100.0); b1->setMulticoreEnabled(false);
+        b2->loadRom(img); b2->boot(8000); b2->triggerInitSound(false); b2->setHostSampleRate(44100.0); b2->setMulticoreEnabled(true);
+        const uint8_t cn[6] = { 48, 52, 55, 59, 62, 67 };
+        for (uint8_t n : cn) { uint8_t m[3] = { 0x90, n, 100 }; b1->pushMidiMessage(m, 3); b2->pushMidiMessage(m, 3); }
+        std::vector<float> l1(8192), r1(8192), l2(8192), r2(8192);
+        const int blocks[] = { 16, 64, 128, 32, 256, 512, 7, 193, 64, 128 };
+        int off = 0, bi = 0;
+        auto m0 = std::chrono::steady_clock::now();
+        while (off < 8192) {
+            int n = std::min(blocks[bi++ % 10], 8192 - off);
+            b2->processAudio(l2.data() + off, r2.data() + off, n);
+            off += n;
+        }
+        auto m1 = std::chrono::steady_clock::now();
+        off = 0; bi = 0;
+        while (off < 8192) {
+            int n = std::min(blocks[bi++ % 10], 8192 - off);
+            b1->processAudio(l1.data() + off, r1.data() + off, n);
+            off += n;
+        }
+        float maxDiff = 0.0f;
+        for (int i = 0; i < 8192; ++i) {
+            maxDiff = std::max(maxDiff, std::fabs(l1[size_t(i)] - l2[size_t(i)]));
+            maxDiff = std::max(maxDiff, std::fabs(r1[size_t(i)] - r2[size_t(i)]));
+        }
+        double mcMs = std::chrono::duration<double, std::milli>(m1 - m0).count();
+        std::cout << "Multicore 6-note (8192 @44.1k): wall=" << mcMs << " ms ("
+                  << (8192.0 / 44.1 / std::max(0.01, mcMs)) << "x RT) | maxDiff vs 1-core=" << maxDiff << "\n";
+        CHECK(maxDiff == 0.0f, "Multicore DspWorkerPool matches single-core bit-exactly");
+    }
 }
 
 int main(int argc, char** argv) {
