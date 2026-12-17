@@ -78,6 +78,66 @@ static void testDsp56362() {
     dsp.step();
     CHECK(dsp.x0 == 0xFFFFFFu, "DSP56362 REG_A2 sign-extended on 24-bit read");
 
+    // Regression: RND and MACR 56-bit overflow set V|L; SR_S1 saturates without sign flip;
+    // L:ea -> A10 preserves A2; NN/NR condition codes are exact complements of normalized.
+    {
+        dsp.sr = 0x0300u;
+        dsp.a = 0x007FFFFFFFFFFFFELL;
+        dsp.writeP(0x110, 0x200011u); // RND A
+        dsp.pc = 0x110;
+        dsp.step();
+        CHECK(dsp.a == -0x0080000000000000LL &&
+              (dsp.sr & (Dsp56362::SR_V | Dsp56362::SR_L)) == (Dsp56362::SR_V | Dsp56362::SR_L),
+              "DSP56362 RND sets V|L on 56-bit overflow");
+
+        dsp.sr = 0x0300u;
+        dsp.a = 0x007FFFFFFFFFFFFELL;
+        dsp.x0 = 0x7FFFFFu;
+        dsp.writeP(0x111, 0x200083u); // MACR +X0,X0,A
+        dsp.pc = 0x111;
+        dsp.step();
+        CHECK((dsp.sr & (Dsp56362::SR_V | Dsp56362::SR_L)) == (Dsp56362::SR_V | Dsp56362::SR_L),
+              "DSP56362 MACR sets V|L on 56-bit overflow");
+
+        dsp.sr = 0x0300u | Dsp56362::SR_S1;
+        dsp.a = 0x0040000000000000LL;
+        dsp.x0 = 0u;
+        dsp.writeP(0x112, 0x21C400u); // MOVE A, X0
+        dsp.pc = 0x112;
+        dsp.step();
+        CHECK(dsp.x0 == 0x7FFFFFu && (dsp.sr & Dsp56362::SR_L) != 0,
+              "DSP56362 SR_S1 saturates +0x40000000000000 to +0x7FFFFF");
+
+        dsp.sr = 0x0300u;
+        dsp.a = (0x55LL << 48);
+        dsp.xMem[0x10] = 0x123456u;
+        dsp.yMem[0x10] = 0x789ABCu;
+        dsp.writeP(0x113, 0x409000u); // MOVE L:$10, A10
+        dsp.pc = 0x113;
+        dsp.step();
+        CHECK(((dsp.a >> 48) & 0xFFLL) == 0x55LL &&
+              ((dsp.a >> 24) & 0xFFFFFFLL) == 0x123456LL &&
+              (dsp.a & 0xFFFFFFLL) == 0x789ABCLL,
+              "DSP56362 MOVE L:$10, A10 preserves A2");
+
+        // NN (0x4) = !(Z || (!U && !E)), NR (0xC) = Z || (!U && !E)
+        bool nnNrOk = true;
+        for (uint32_t m = 0; m < 8; ++m) {
+            dsp.sr = 0x0300u |
+                     ((m & 1u) ? Dsp56362::SR_Z : 0u) |
+                     ((m & 2u) ? Dsp56362::SR_U : 0u) |
+                     ((m & 4u) ? Dsp56362::SR_E : 0u);
+            bool nrExp = (m & 1u) || (!(m & 2u) && !(m & 4u));
+            dsp.writeP(0x114, 0x0E4200u); // JNN $200
+            dsp.pc = 0x114; dsp.step();
+            if ((dsp.pc == 0x200u) != !nrExp) nnNrOk = false;
+            dsp.writeP(0x115, 0x0EC200u); // JNR $200
+            dsp.pc = 0x115; dsp.step();
+            if ((dsp.pc == 0x200u) != nrExp) nnNrOk = false;
+        }
+        CHECK(nnNrOk, "DSP56362 NN/NR condition codes match DSP56300FM across all Z/U/E states");
+    }
+
     // Regression: Nl3Board null/non-positive processAudio4 guards
     {
         Nl3Board emptyBoard;

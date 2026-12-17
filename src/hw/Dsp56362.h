@@ -125,6 +125,8 @@ public:
         DoImm,
         Mpyi,
         Extractu,
+        JsrEa,
+        Div,
         NonParFallback
     };
     enum class AluKind : uint8_t {
