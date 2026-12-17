@@ -356,17 +356,23 @@ suite::HardwareRomInfo OpenNl3Processor::buildHardwareRomInfo() const {
 }
 
 void OpenNl3Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
-    std::lock_guard<std::mutex> lk(boardMutex_);
-    hostSampleRate_ = (sampleRate > 0.0) ? sampleRate : 48000.0;
-    monoScratchR_.assign(static_cast<size_t>(std::max(16384, samplesPerBlock)), 0.0f);
-    board_.setHostSampleRate(hostSampleRate_);
-    safetyLimiter_.prepare(hostSampleRate_);
-    postFx_.prepare(hostSampleRate_);
-    midiOutFramer_.reset();
-    midiClockPhase_ = 0.0;
-    hostWasPlaying_ = false;
-    setLatencySamples(safetyLimiter_.latencySamples());
-    publishSnapshotLocked();
+    int latency = 0;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        hostSampleRate_ = (sampleRate > 0.0) ? sampleRate : 48000.0;
+        monoScratchR_.assign(static_cast<size_t>(std::max(16384, samplesPerBlock)), 0.0f);
+        board_.setHostSampleRate(hostSampleRate_);
+        safetyLimiter_.prepare(hostSampleRate_);
+        const auto mode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
+        safetyLimiter_.setMode(mode);
+        latency = suite::SafetyLimiter::latencyForMode(mode);
+        postFx_.prepare(hostSampleRate_);
+        midiOutFramer_.reset();
+        midiClockPhase_ = 0.0;
+        hostWasPlaying_ = false;
+        publishSnapshotLocked();
+    }
+    setLatencySamples(latency);
 }
 
 void OpenNl3Processor::releaseTrackedNotesLocked(int channelOrNegAll) {
@@ -412,8 +418,10 @@ void OpenNl3Processor::reset() {
     releaseTrackedNotesLocked(-1);
     board_.setSustainPedal(false);
     for (uint8_t ch = 0; ch < 4; ++ch) {
+        const uint8_t m0[3] = { static_cast<uint8_t>(0xB0u | ch), 64u, 0u };
         const uint8_t m1[3] = { static_cast<uint8_t>(0xB0u | ch), 123u, 0u };
         const uint8_t m2[3] = { static_cast<uint8_t>(0xB0u | ch), 120u, 0u };
+        board_.pushMidiMessage(m0, 3);
         board_.pushMidiMessage(m1, 3);
         board_.pushMidiMessage(m2, 3);
     }
@@ -1108,7 +1116,7 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
 
     // Master Volume + Safety Limiter (smooth gain + zero-alloc metering)
     safetyLimiter_.setMasterVolumeDb(rt.masterVolumeDb);
-    safetyLimiter_.setMode(static_cast<suite::SafetyLimiter::Mode>(rt.limiterMode));
+    safetyLimiter_.setMode(suite::SafetyLimiter::effectiveMode(rt.limiterMode, rt.zeroLatencyMode));
     safetyLimiter_.setCeilingDb(rt.limiterCeilingDb);
     safetyLimiter_.process(outL, isStereoMain ? outR : nullptr, numSamples);
 
@@ -1295,6 +1303,8 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
     auto state = juce::ValueTree::readFromData(data, static_cast<size_t>(sizeInBytes));
     if (!state.isValid() || !state.hasType("OpenNL3State")) return;
 
+    bool extRestored = false;
+    int restoredLat = 0;
     {
         auto suppress = lastSession_.suppressMarkingDirty();
 
@@ -1404,6 +1414,12 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
                 }
                 extSettings_ = restored;
                 rtSettings_.publish(extSettings_.rt);
+                const auto mode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
+                safetyLimiter_.setMode(mode);
+                safetyLimiter_.setCeilingDb(extSettings_.rt.limiterCeilingDb);
+                safetyLimiter_.setMasterVolumeDb(extSettings_.rt.masterVolumeDb);
+                restoredLat = suite::SafetyLimiter::latencyForMode(mode);
+                extRestored = true;
                 board_.setTurboMidi(extSettings_.rt.turboMidi);
                 board_.setMulticoreEnabled(extSettings_.rt.multicoreEnabled);
             }
@@ -1415,6 +1431,8 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
 
         publishSnapshotLocked();
     }
+    if (extRestored)
+        setLatencySamples(restoredLat);
 
     lastSavedBlock_ = capturePatchStateBlock();
     lastSession_.onExternalStateRestored();
@@ -1423,10 +1441,11 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
 void OpenNl3Processor::applyExtendedSettings(const suite::ExtendedSettings& next) {
     extSettings_ = next;
     rtSettings_.publish(extSettings_.rt);
-    safetyLimiter_.setMode(static_cast<suite::SafetyLimiter::Mode>(extSettings_.rt.limiterMode));
+    const auto mode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
+    safetyLimiter_.setMode(mode);
     safetyLimiter_.setCeilingDb(extSettings_.rt.limiterCeilingDb);
     safetyLimiter_.setMasterVolumeDb(extSettings_.rt.masterVolumeDb);
-    setLatencySamples(safetyLimiter_.latencySamples());
+    setLatencySamples(suite::SafetyLimiter::latencyForMode(mode));
     {
         std::lock_guard<std::mutex> lk(boardMutex_);
         board_.setTurboMidi(extSettings_.rt.turboMidi);
