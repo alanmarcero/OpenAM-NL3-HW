@@ -127,6 +127,7 @@ void Dsp56362::reset(int id) {
     yMem.assign(kMemSize, 0);
     pCache.assign(kMemSize, DecodedOp{});
     pCacheAnalyzed = false;
+    pHandlersBound = false;
 
     hi08 = Hi08{};
     audio = AudioIo{};
@@ -148,7 +149,9 @@ void Dsp56362::writeP(uint32_t addr, uint32_t val) {
     uint32_t idx = addr & (kMemSize - 1);
     pMem[idx] = val & kMask24;
     pCache[idx].kind = DecKind::Uncompiled;
+    pCache[idx].handler = nullptr;
     pCacheAnalyzed = false;
+    pHandlersBound = false;
 }
 
 uint32_t Dsp56362::readX(uint32_t addr) {
@@ -466,8 +469,8 @@ uint32_t Dsp56362::readReg(uint8_t idx) {
         case REG_Y1: return y1;
         case REG_A0: return static_cast<uint32_t>(a & kMask24);
         case REG_B0: return static_cast<uint32_t>(b & kMask24);
-        case REG_A2: return static_cast<uint32_t>((a >> 48) & 0xFFu);
-        case REG_B2: return static_cast<uint32_t>((b >> 48) & 0xFFu);
+        case REG_A2: return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>((a >> 48) & 0xFFu))) & kMask24;
+        case REG_B2: return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>((b >> 48) & 0xFFu))) & kMask24;
         case REG_A1: return static_cast<uint32_t>((a >> 24) & kMask24);
         case REG_B1: return static_cast<uint32_t>((b >> 24) & kMask24);
         case REG_A:  return readAccLimited(a);
@@ -1158,8 +1161,8 @@ void Dsp56362::execParallel(uint32_t op, uint8_t moveType) {
                 uint32_t vx = readX(addr);
                 uint32_t vy = readY(addr);
                 switch (lreg) {
-                    case 0: a = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteA = true; break; // A10
-                    case 1: b = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteB = true; break; // B10
+                    case 0: a = signExt56((a & 0xFF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); moveWroteA = true; break; // A10 (preserves A2)
+                    case 1: b = signExt56((b & 0xFF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); moveWroteB = true; break; // B10 (preserves B2)
                     case 2: x1 = vx; x0 = vy; break; // X
                     case 3: y1 = vx; y0 = vy; break; // Y
                     case 4: a = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteA = true; break; // A
@@ -2570,6 +2573,7 @@ void Dsp56362::analyzeProgramCache() {
     }
 
     pCacheAnalyzed = true;
+    pHandlersBound = false;
 }
 
 const Dsp56362::DecodedOp& Dsp56362::getDecoded(uint32_t addr) {
@@ -3299,11 +3303,12 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
         &&L_NonParFallback
     };
 
-    // Bind handler pointers once right after analyzeProgramCache()
-    if (!cache[0x14D].handler) {
+    // Bind handler pointers whenever cache was reset, modified via writeP, or re-analyzed
+    if (__builtin_expect(!pHandlersBound, 0)) {
         for (uint32_t i = 0; i < kMemSize; ++i) {
             cache[i].handler = kDispatch[static_cast<size_t>(cache[i].kind)];
         }
+        pHandlersBound = true;
     }
 
     uint32_t* const xP = xMem.data();
@@ -3576,7 +3581,7 @@ L_Uncompiled: {
     uint32_t slot = (rPc - dec->stepPc) & (kMemSize - 1);
     decodeSlot(slot);
     cache[slot].handler = kDispatch[static_cast<size_t>(cache[slot].kind)];
-    rPc = (slot + cache[slot].stepPc) & kMask24;
+    rPc = (slot + cache[slot].stepPc) & (kMemSize - 1);
     goto *(cache[slot].handler);
 }
 
@@ -3589,7 +3594,7 @@ L_FastPm4RdX: {
         uint8_t eaMode = dec->b;
         if (((eaMode >> 3) & 7u) == 6u) {
             uint32_t extW = pP[rPc & (kMemSize - 1)];
-            rPc = (rPc + 1u) & kMask24;
+            rPc = (rPc + 1u) & (kMemSize - 1);
             v = (eaMode & 4u) ? extW : fastRdX(extW);
         } else {
             v = fastRdX(fastEaInline(eaMode));
@@ -3621,7 +3626,7 @@ L_FastPm4RdY: {
         uint8_t eaMode = dec->b;
         if (((eaMode >> 3) & 7u) == 6u) {
             uint32_t extW = pP[rPc & (kMemSize - 1)];
-            rPc = (rPc + 1u) & kMask24;
+            rPc = (rPc + 1u) & (kMemSize - 1);
             v = (eaMode & 4u) ? extW : fastRdY(extW);
         } else {
             v = fastRdY(fastEaInline(eaMode));
@@ -3670,7 +3675,7 @@ L_FastPm4Mpy: {
         uint8_t eaMode = dec->b;
         if (((eaMode >> 3) & 7u) == 6u) {
             addr = pP[rPc & (kMemSize - 1)];
-            rPc = (rPc + 1u) & kMask24;
+            rPc = (rPc + 1u) & (kMemSize - 1);
             isImm = (eaMode & 4u) != 0;
         } else {
             addr = fastEaInline(eaMode);
@@ -4079,7 +4084,7 @@ L_DoImm: {
 
 L_Mpyi: {
     uint32_t imm24 = pP[rPc & (kMemSize - 1)];
-    rPc = (rPc + 1u) & kMask24;
+    rPc = (rPc + 1u) & (kMemSize - 1);
     int64_t s1 = signExt24(imm24);
     int64_t s2 = signExt24(xyP[dec->a]);
     int64_t prod = (s1 * s2) << 1;
@@ -4174,6 +4179,12 @@ L_NonParFallback:
         pc = (repPc + 1u) & kMask24;
     }
     syncIn();
+    if (__builtin_expect(!pHandlersBound, 0)) {
+        for (uint32_t i = 0; i < kMemSize; ++i) {
+            cache[i].handler = kDispatch[static_cast<size_t>(cache[i].kind)];
+        }
+        pHandlersBound = true;
+    }
     if (__builtin_expect(waitingForFrame, 0)) goto L_EXIT;
     DISPATCH_CHECK_BUDGET();
 

@@ -156,6 +156,7 @@ public:
     };
     std::vector<DecodedOp> pCache;
     bool pCacheAnalyzed = false;
+    bool pHandlersBound = false;
     void analyzeProgramCache();
 
     // HI08 Host Interface state (mapped on 68331 bus at $0FF9F0..$0FF8F8)
