@@ -759,6 +759,22 @@ int Cpu68331::execLine4(Bus68k& bus, uint16_t op) {
         return 16;
     }
 
+    // NBCD: 0100 1000 00 mmm rrr
+    if ((op & 0xFFC0u) == 0x4800u) {
+        EA ea = resolveEA(bus, (op >> 3) & 7, op & 7, Size::Byte);
+        uint8_t v = static_cast<uint8_t>(readEA(bus, ea, Size::Byte));
+        int lo = 0 - (v & 0x0F) - ((sr & SR_X) ? 1 : 0);
+        int borrow = 0;
+        if (lo < 0) { lo += 10; borrow = 1; }
+        int hi = 0 - ((v >> 4) & 0x0F) - borrow;
+        bool c = false;
+        if (hi < 0) { hi += 10; c = true; }
+        uint8_t res = static_cast<uint8_t>(((hi & 0x0F) << 4) | (lo & 0x0F));
+        writeEA(bus, ea, Size::Byte, res);
+        if (c) sr |= (SR_C | SR_X); else sr &= static_cast<uint16_t>(~(SR_C | SR_X));
+        if (res != 0) sr &= static_cast<uint16_t>(~SR_Z);
+        return 6;
+    }
     // SWAP: 0100 1000 0100 0rrr
     if ((op & 0xFFF8u) == 0x4840u) {
         uint8_t r = op & 7;
@@ -983,6 +999,35 @@ int Cpu68331::execLine8(Bus68k& bus, uint16_t op) {
         return 40;
     }
 
+    // SBCD: 1000 xxx 1 0000 m yyy
+    if ((op & 0x01F0u) == 0x0100u) {
+        const bool isMem = (op & 0x0008u) != 0;
+        uint32_t dstAddr = 0;
+        uint8_t src = 0, dst = 0;
+        if (isMem) {
+            a[reg] -= (reg == 7) ? 2u : 1u;
+            src = bus.read8(a[reg]);
+            a[dreg] -= (dreg == 7) ? 2u : 1u;
+            dstAddr = a[dreg];
+            dst = bus.read8(dstAddr);
+        } else {
+            src = static_cast<uint8_t>(d[reg] & 0xFFu);
+            dst = static_cast<uint8_t>(d[dreg] & 0xFFu);
+        }
+        int lo = (dst & 0x0F) - (src & 0x0F) - ((sr & SR_X) ? 1 : 0);
+        int borrow = 0;
+        if (lo < 0) { lo += 10; borrow = 1; }
+        int hi = ((dst >> 4) & 0x0F) - ((src >> 4) & 0x0F) - borrow;
+        bool c = false;
+        if (hi < 0) { hi += 10; c = true; }
+        uint8_t res = static_cast<uint8_t>(((hi & 0x0F) << 4) | (lo & 0x0F));
+        if (isMem) bus.write8(dstAddr, res);
+        else d[dreg] = (d[dreg] & 0xFFFFFF00u) | res;
+        if (c) sr |= (SR_C | SR_X); else sr &= static_cast<uint16_t>(~(SR_C | SR_X));
+        if (res != 0) sr &= static_cast<uint16_t>(~SR_Z);
+        return isMem ? 18 : 6;
+    }
+
     // OR
     Size sz = ((opmode & 3) == 0) ? Size::Byte : ((opmode & 3) == 1 ? Size::Word : Size::Long);
     EA ea = resolveEA(bus, mode, reg, sz);
@@ -1103,6 +1148,35 @@ int Cpu68331::execLineC(Bus68k& bus, uint16_t op) {
         d[regX] = r;
         setNZ(r, Size::Long);
         return 28;
+    }
+
+    // ABCD: 1100 xxx 1 0000 m yyy
+    if ((op & 0x01F0u) == 0x0100u) {
+        const bool isMem = (op & 0x0008u) != 0;
+        uint32_t dstAddr = 0;
+        uint8_t src = 0, dst = 0;
+        if (isMem) {
+            a[regY] -= (regY == 7) ? 2u : 1u;
+            src = bus.read8(a[regY]);
+            a[regX] -= (regX == 7) ? 2u : 1u;
+            dstAddr = a[regX];
+            dst = bus.read8(dstAddr);
+        } else {
+            src = static_cast<uint8_t>(d[regY] & 0xFFu);
+            dst = static_cast<uint8_t>(d[regX] & 0xFFu);
+        }
+        int lo = (dst & 0x0F) + (src & 0x0F) + ((sr & SR_X) ? 1 : 0);
+        int carry = 0;
+        if (lo > 9) { lo -= 10; carry = 1; }
+        int hi = ((dst >> 4) & 0x0F) + ((src >> 4) & 0x0F) + carry;
+        bool c = false;
+        if (hi > 9) { hi -= 10; c = true; }
+        uint8_t res = static_cast<uint8_t>(((hi & 0x0F) << 4) | (lo & 0x0F));
+        if (isMem) bus.write8(dstAddr, res);
+        else d[regX] = (d[regX] & 0xFFFFFF00u) | res;
+        if (c) sr |= (SR_C | SR_X); else sr &= static_cast<uint16_t>(~(SR_C | SR_X));
+        if (res != 0) sr &= static_cast<uint16_t>(~SR_Z);
+        return isMem ? 18 : 6;
     }
 
     // EXG: 1100 xxx 1 01000 yyy (Dx,Dy), 1100 xxx 1 01001 yyy (Ax,Ay), 1100 xxx 1 10001 yyy (Dx,Ay)
