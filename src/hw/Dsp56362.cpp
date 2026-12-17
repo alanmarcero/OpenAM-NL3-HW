@@ -331,7 +331,7 @@ void Dsp56362::serviceHostCommand() {
 // -----------------------------------------------------------------------------
 // DSP56362 Peripherals ($FFFF80..$FFFFFF): ESAI, HI08, DMA0/1, PLL
 // -----------------------------------------------------------------------------
-uint32_t Dsp56362::readPeriphX(uint32_t addr) {
+NL3_COLD_ABI uint32_t Dsp56362::readPeriphX(uint32_t addr) {
     if (addr >= 0xFFFFA0u && addr <= 0xFFFFBFu) {
         uint32_t idx = addr - 0xFFFFA0u;
         if (addr == 0xFFFFB3u) { // SAISR
@@ -371,7 +371,7 @@ uint32_t Dsp56362::readPeriphX(uint32_t addr) {
     }
 }
 
-void Dsp56362::writePeriphX(uint32_t addr, uint32_t val) {
+NL3_COLD_ABI void Dsp56362::writePeriphX(uint32_t addr, uint32_t val) {
     val &= kMask24;
     if (addr >= 0xFFFFA0u && addr <= 0xFFFFBFu) {
         uint32_t idx = addr - 0xFFFFA0u;
@@ -467,7 +467,7 @@ uint32_t Dsp56362::readAccLimited(int64_t acc) {
     return static_cast<uint32_t>((acc >> 24) & kMask24);
 }
 
-uint32_t Dsp56362::readReg(uint8_t idx) {
+NL3_COLD_ABI uint32_t Dsp56362::readReg(uint8_t idx) {
     switch (idx & 0x3Fu) {
         case REG_X0: return x0;
         case REG_X1: return x1;
@@ -509,7 +509,7 @@ uint32_t Dsp56362::readReg(uint8_t idx) {
     }
 }
 
-void Dsp56362::writeReg(uint8_t idx, uint32_t val) {
+NL3_COLD_ABI void Dsp56362::writeReg(uint8_t idx, uint32_t val) {
     val &= kMask24;
     switch (idx & 0x3Fu) {
         case REG_X0: x0 = val; break;
@@ -687,18 +687,6 @@ uint32_t Dsp56362::calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& 
     return addr;
 }
 
-void Dsp56362::pushStack(uint32_t hi, uint32_t lo) {
-    stackH[sp & 15] = hi & kMask24;
-    stackL[sp & 15] = lo & kMask24;
-    sp = static_cast<uint8_t>((sp + 1) & 15);
-}
-
-void Dsp56362::popStack(uint32_t& hi, uint32_t& lo) {
-    sp = static_cast<uint8_t>((sp - 1) & 15);
-    hi = stackH[sp & 15];
-    lo = stackL[sp & 15];
-}
-
 void Dsp56362::checkLoopEnd() {
     if ((sr & SR_LF) == 0) return;
     // Note: pc has already advanced past the instruction at `la` -> check if `(pc - 1) == la`
@@ -726,8 +714,8 @@ void Dsp56362::checkLoopEnd() {
 // -----------------------------------------------------------------------------
 // Parallel ALU Execution (bits 7..0 of parallel instructions)
 // -----------------------------------------------------------------------------
-void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
-                               bool& writeA, bool& writeB, bool updateCcr) {
+NL3_COLD_ABI void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
+                                           bool& writeA, bool& writeB, bool updateCcr) {
     writeA = false;
     writeB = false;
     aOut = a;
@@ -1038,7 +1026,7 @@ void Dsp56362::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
 // -----------------------------------------------------------------------------
 // Parallel Move + ALU Execution (Pm0, Pm1, Pm2/3, Pm4/5, Pm8)
 // -----------------------------------------------------------------------------
-void Dsp56362::execParallel(uint32_t op, uint8_t moveType) {
+NL3_COLD_ABI void Dsp56362::execParallel(uint32_t op, uint8_t moveType) {
     uint8_t aluByte = static_cast<uint8_t>(op & 0xFFu);
 
     // Special case: IFcc / IFcc.U inside Pm2 (0x202c..0x203f)
@@ -1141,13 +1129,12 @@ void Dsp56362::execParallel(uint32_t op, uint8_t moveType) {
             writeReg(dst, v);
             markDst(dst);
         } else {
-            // 8-bit immediate to register!
-            // NOTE: On DSP56300, for Data ALU registers (X0/X1/Y0/Y1/A0/B0/A1/B1/A2/B2/A/B),
-            // 8-bit short immediate is placed in the TOP 8 bits (bits 23..16, fractional)!
-            // For AGU registers (R0..R7, N0..N7), it is zero-extended into bits 7..0!
+            // DSP56300FM MOVE #xx, D: only X0..Y1 and A/B take the 8-bit immediate as a signed
+            // fraction in bits 23..16; A0..B2 and R0..N7 receive an unsigned integer in bits 7..0.
             uint8_t dst = static_cast<uint8_t>((op >> 16) & 0x1Fu);
             uint32_t imm8 = (op >> 8) & 0xFFu;
-            uint32_t val = (dst <= REG_B) ? (imm8 << 16) : imm8;
+            bool isFracDst = (dst >= REG_X0 && dst <= REG_Y1) || dst == REG_A || dst == REG_B;
+            uint32_t val = isFracDst ? (imm8 << 16) : imm8;
             writeReg(dst, val);
             markDst(dst);
         }
@@ -1240,7 +1227,7 @@ void Dsp56362::execParallel(uint32_t op, uint8_t moveType) {
 // -----------------------------------------------------------------------------
 // Non-Parallel Instructions (0x0xxxxx)
 // -----------------------------------------------------------------------------
-void Dsp56362::execNonParallel(uint32_t op) {
+NL3_COLD_ABI void Dsp56362::execNonParallel(uint32_t op) {
     if (op == 0x000000u) return; // NOP
     if (op == 0x00000Cu) { // RTS
         uint32_t retPc, dummy;
@@ -2224,7 +2211,7 @@ void Dsp56362::execNonParallel(uint32_t op) {
     lastUnknownOp = op;
 }
 
-void Dsp56362::decodeSlot(uint32_t addr) {
+NL3_COLD_ABI void Dsp56362::decodeSlot(uint32_t addr) {
     uint32_t idx = addr & (kMemSize - 1);
     uint32_t op = pMem[idx] & kMask24;
     DecodedOp dec{};
@@ -2594,7 +2581,7 @@ void Dsp56362::analyzeProgramCache() {
     pHandlersBound = false;
 }
 
-const Dsp56362::DecodedOp& Dsp56362::getDecoded(uint32_t addr) {
+NL3_COLD_ABI const Dsp56362::DecodedOp& Dsp56362::getDecoded(uint32_t addr) {
     uint32_t idx = addr & (kMemSize - 1);
     if (pCache[idx].kind == DecKind::Uncompiled) {
         decodeSlot(idx);
@@ -2635,7 +2622,8 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
             bool isSub = (meta & 2u) != 0;
             int64_t dst = (dIdx == 0) ? a : b;
             int64_t src = (dIdx == 0) ? b : a;
-            int64_t res56 = signExt56(isSub ? (dst - src) : (dst + src));
+            int64_t res = isSub ? (dst - src) : (dst + src);
+            int64_t res56 = signExt56(res);
             if (dIdx == 0) { aOut = res56; wA = true; }
             else           { bOut = res56; wB = true; }
             if (dec.needCcr) {
@@ -2643,12 +2631,12 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
                 uint64_t uS = static_cast<uint64_t>(src) & 0x00FFFFFFFFFFFFFFULL;
                 uint64_t uR = isSub ? (uD - uS) : (uD + uS);
                 bool carry = isSub ? (uD < uS) : ((uR >> 56) != 0);
-                bool ovf = isSub ? (((dst ^ src) & (dst ^ res56)) < 0)
-                                 : (((~(dst ^ src)) & (dst ^ res56)) < 0);
                 fastUpdateCcr(res56);
                 sr &= ~SR_C;
                 if (carry) sr |= SR_C;
-                if (ovf)   sr |= (SR_V | SR_L);
+                if (res != res56) sr |= (SR_V | SR_L);
+            } else if (res != res56) {
+                sr |= SR_L;
             }
             return;
         }
@@ -2659,7 +2647,8 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
             bool isCmp = (meta & 8u) != 0;
             int64_t dst = (dIdx == 0) ? a : b;
             int64_t src = int64_t(signExt24(xy[(meta >> 4) & 3u])) << 24;
-            int64_t res56 = signExt56(isSub ? (dst - src) : (dst + src));
+            int64_t res = isSub ? (dst - src) : (dst + src);
+            int64_t res56 = signExt56(res);
             if (!isCmp) {
                 if (dIdx == 0) { aOut = res56; wA = true; }
                 else           { bOut = res56; wB = true; }
@@ -2669,12 +2658,12 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
                 uint64_t uS = static_cast<uint64_t>(src) & 0x00FFFFFFFFFFFFFFULL;
                 uint64_t uR = isSub ? (uD - uS) : (uD + uS);
                 bool carry = isSub ? (uD < uS) : ((uR >> 56) != 0);
-                bool ovf = isSub ? (((dst ^ src) & (dst ^ res56)) < 0)
-                                 : (((~(dst ^ src)) & (dst ^ res56)) < 0);
                 fastUpdateCcr(res56);
                 sr &= ~SR_C;
                 if (carry) sr |= SR_C;
-                if (ovf)   sr |= (SR_V | SR_L);
+                if (res != res56) sr |= (SR_V | SR_L);
+            } else if (res != res56) {
+                sr |= SR_L;
             }
             return;
         }
@@ -2709,6 +2698,8 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
                 sr &= ~SR_C;
                 if (carry) sr |= SR_C;
                 if (ovf)   sr |= (SR_V | SR_L);
+            } else if (isAsl && ((((accD >> 55) ^ (accD >> 54)) & 1) != 0)) {
+                sr |= SR_L;
             }
             return;
         }
@@ -2962,7 +2953,8 @@ inline void Dsp56362::execDecoded(const DecodedOp& dec) {
             bool wA = false, wB = false;
             execAluFast(dec, aOut, bOut, wA, wB);
             uint8_t dst = dec.a;
-            uint32_t val = (dst <= REG_B) ? (uint32_t(dec.b) << 16) : uint32_t(dec.b);
+            bool isFracDst = (dst >= REG_X0 && dst <= REG_Y1) || dst == REG_A || dst == REG_B;
+            uint32_t val = isFracDst ? (uint32_t(dec.b) << 16) : uint32_t(dec.b);
             fastWriteReg(dst, val);
             if (wA && !(dst == REG_A || dst == REG_A0 || dst == REG_A1 || dst == REG_A2)) a = aOut;
             if (wB && !(dst == REG_B || dst == REG_B0 || dst == REG_B1 || dst == REG_B2)) b = bOut;
@@ -3482,18 +3474,20 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
                 bool isSub = (meta & 2u) != 0;
                 int64_t dst = (dIdx == 0) ? rA : rB;
                 int64_t src = (dIdx == 0) ? rB : rA;
-                int64_t res56 = signExt56(isSub ? (dst - src) : (dst + src));
+                int64_t res = isSub ? (dst - src) : (dst + src);
+                int64_t res56 = signExt56(res);
                 if (dIdx == 0) { aOut = res56; wA = true; } else { bOut = res56; wB = true; }
                 if (allowCcr && d->needCcr) {
                     uint64_t uD = static_cast<uint64_t>(dst) & 0x00FFFFFFFFFFFFFFULL;
                     uint64_t uS = static_cast<uint64_t>(src) & 0x00FFFFFFFFFFFFFFULL;
                     uint64_t uR = isSub ? (uD - uS) : (uD + uS);
                     bool carry = isSub ? (uD < uS) : ((uR >> 56) != 0);
-                    bool ovf = isSub ? (((dst ^ src) & (dst ^ res56)) < 0) : (((~(dst ^ src)) & (dst ^ res56)) < 0);
                     fastCcr(res56);
                     rSr &= ~SR_C;
                     if (carry) rSr |= SR_C;
-                    if (ovf)   rSr |= (SR_V | SR_L);
+                    if (res != res56) rSr |= (SR_V | SR_L);
+                } else if (allowCcr && __builtin_expect(res != res56, 0)) {
+                    rSr |= SR_L;
                 }
                 return;
             }
@@ -3504,18 +3498,20 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
                 bool isCmp = (meta & 8u) != 0;
                 int64_t dst = (dIdx == 0) ? rA : rB;
                 int64_t src = int64_t(signExt24(xyP[(meta >> 4) & 3u])) << 24;
-                int64_t res56 = signExt56(isSub ? (dst - src) : (dst + src));
+                int64_t res = isSub ? (dst - src) : (dst + src);
+                int64_t res56 = signExt56(res);
                 if (!isCmp) { if (dIdx == 0) { aOut = res56; wA = true; } else { bOut = res56; wB = true; } }
                 if (allowCcr && (d->needCcr || isCmp)) {
                     uint64_t uD = static_cast<uint64_t>(dst) & 0x00FFFFFFFFFFFFFFULL;
                     uint64_t uS = static_cast<uint64_t>(src) & 0x00FFFFFFFFFFFFFFULL;
                     uint64_t uR = isSub ? (uD - uS) : (uD + uS);
                     bool carry = isSub ? (uD < uS) : ((uR >> 56) != 0);
-                    bool ovf = isSub ? (((dst ^ src) & (dst ^ res56)) < 0) : (((~(dst ^ src)) & (dst ^ res56)) < 0);
                     fastCcr(res56);
                     rSr &= ~SR_C;
                     if (carry) rSr |= SR_C;
-                    if (ovf)   rSr |= (SR_V | SR_L);
+                    if (res != res56) rSr |= (SR_V | SR_L);
+                } else if (allowCcr && __builtin_expect(res != res56, 0)) {
+                    rSr |= SR_L;
                 }
                 return;
             }
@@ -3544,6 +3540,8 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
                     rSr &= ~SR_C;
                     if (carry) rSr |= SR_C;
                     if (ovf)   rSr |= (SR_V | SR_L);
+                } else if (allowCcr && isAsl && __builtin_expect((((accD >> 55) ^ (accD >> 54)) & 1) != 0, 0)) {
+                    rSr |= SR_L;
                 }
                 return;
             }
@@ -3888,6 +3886,9 @@ L_AslAsrImm: {
         rSr &= ~SR_C;
         if (carry) rSr |= SR_C;
         if (ovf)   rSr |= (SR_V | SR_L);
+    } else if (sh > 0 && !isRight) {
+        bool ovf = (sh >= 56) ? (val != 0) : ((val >> (55 - sh)) != 0 && (val >> (55 - sh)) != -1);
+        if (__builtin_expect(ovf, 0)) rSr |= SR_L;
     }
     DISPATCH_NEXT();
 }
@@ -3990,7 +3991,8 @@ L_ParPm2Imm: {
     int64_t aOut = rA, bOut = rB; bool wA = false, wB = false;
     evalAluLocal(dec, aOut, bOut, wA, wB, true);
     uint8_t dst = dec->a;
-    uint32_t val = (dst <= REG_B) ? (uint32_t(dec->b) << 16) : uint32_t(dec->b);
+    bool isFracDst = (dst >= REG_X0 && dst <= REG_Y1) || dst == REG_A || dst == REG_B;
+    uint32_t val = isFracDst ? (uint32_t(dec->b) << 16) : uint32_t(dec->b);
     fastWrReg(dst, val);
     if (wA && !(dst == REG_A || dst == REG_A0 || dst == REG_A1 || dst == REG_A2)) rA = aOut;
     if (wB && !(dst == REG_B || dst == REG_B0 || dst == REG_B1 || dst == REG_B2)) rB = bOut;
@@ -4097,6 +4099,8 @@ L_Normf: {
         rSr &= ~SR_C;
         if (carry) rSr |= SR_C;
         if (ovf)   rSr |= (SR_V | SR_L);
+    } else if (__builtin_expect(ovf, 0)) {
+        rSr |= SR_L;
     }
     DISPATCH_NEXT();
 }
