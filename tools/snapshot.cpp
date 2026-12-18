@@ -69,7 +69,17 @@ int runAutomatedChecks() {
         OpenNl3Processor p1;
         p1.prepareToPlay(48000.0, 256);
         check(p1.getNumPrograms() == 128, "getNumPrograms returns 128 real programs");
+        check(p1.getCurrentProgram() == 0, "Fresh startup current program is 0");
+        check(p1.getProgramName(0).contains("BA Andy Moor"), "Fresh startup program 0 is 'BA Andy Moor'");
+        const juce::String secondBundled = p1.patchManager().banks()[0].patches[1].name;
+        p1.setCurrentProgram(1);
+        check(p1.getCurrentProgram() == 1 && p1.getProgramName(1) == secondBundled,
+              "setCurrentProgram(1) stays in Alan M: NL3 rev3 bank");
+        juce::MemoryBlock bundledState;
+        p1.getStateInformation(bundledState);
+
         p1.selectBankAndProgram(3, 42);
+        check(p1.getProgramName(42) == "B4-043", "selectBankAndProgram(3, 42) switches to B4-043");
         p1.setMasterLevel(0.72f);
         p1.setArpRate(0.61f);
         p1.setGlideRate(0.33f);
@@ -99,6 +109,7 @@ int runAutomatedChecks() {
         const auto st = p2.getUiState();
         check(p2.getCurrentProgram() == 42, "Current program restored");
         check(st.currentBank == 3, "Current bank restored");
+        check(p2.getProgramName(42) == "B4-043", "Hardware bank program name B4-043 restored");
         check(std::abs(st.masterLevel - 0.72f) < 0.01f, "masterLevel restored under mutex");
         check(std::abs(st.arpRate - 0.61f) < 0.01f, "arpRate restored under mutex");
         check(std::abs(st.glideRate - 0.33f) < 0.01f, "glideRate restored under mutex");
@@ -161,11 +172,16 @@ int runAutomatedChecks() {
             if (!std::isfinite(monoBuf.getSample(0, i))) allFinite = false;
         }
         check(allFinite, "mono 1-ch 2048-sample buffer renders safely under stereo bus layout");
+
+        p2.setStateInformation(bundledState.getData(), static_cast<int>(bundledState.getSize()));
+        check(p2.getCurrentProgram() == 1 && p2.getProgramName(1) == secondBundled,
+              "Bundled bank round-trips through getStateInformation/setStateInformation");
     }
 
     // 2. Legacy state blob without userFlashGz still applies masterLevel/arpRate/glideRate/unisonAmt
     {
         juce::ValueTree legacy("OpenNL3State");
+        legacy.setProperty("version", 2, nullptr);
         legacy.setProperty("masterLevel", 0.55f, nullptr);
         legacy.setProperty("arpRate", 0.77f, nullptr);
         legacy.setProperty("glideRate", 0.44f, nullptr);
@@ -183,6 +199,8 @@ int runAutomatedChecks() {
         const auto st = p.getUiState();
         check(std::abs(st.masterLevel - 0.55f) < 0.01f, "Legacy blob without userFlashGz applies masterLevel");
         check(std::abs(st.arpRate - 0.77f) < 0.01f, "Legacy blob without userFlashGz applies arpRate");
+        check(p.getCurrentProgram() == 0 && p.getProgramName(0) == "B1-001",
+              "Legacy v2 state without activeBankId overrides back to hardware B1-001");
     }
 
     // 3. Zero-alloc MidiOutFramer preserves SysEx (previously 100% dropped on 0xF7)
