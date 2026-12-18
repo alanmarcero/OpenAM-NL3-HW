@@ -108,15 +108,6 @@ const uint8_t* bundledPatchFrame(const BundledBankDef& bank, size_t slot) noexce
     return frame;
 }
 
-const uint8_t* findBundledPatchFrame(const juce::String& bankId, int slotIndex) {
-    if (slotIndex < 0) return nullptr;
-    for (const auto& bank : bundledBanks()) {
-        if (bankId == bank.id)
-            return bundledPatchFrame(bank, static_cast<size_t>(slotIndex));
-    }
-    return nullptr;
-}
-
 juce::String readNl3PatchName(const uint8_t* frame) {
     char buf[kNl3SyxNameLength + 1]{};
     for (size_t i = 0; i < kNl3SyxNameLength; ++i) {
@@ -157,11 +148,25 @@ OpenNl3Processor::OpenNl3Processor()
         publishSnapshotLocked();
     }
 
-    lastSavedBlock_ = capturePatchStateBlock();
-    abSlots_.captureCurrentIntoActive(lastSavedBlock_);
-    undo_.reset(lastSavedBlock_);
     rebuildPatchManagerBanks();
     lastSession_.initialize();
+    if (!stateRestored_) {
+        auto suppress = lastSession_.suppressMarkingDirty();
+        activeBundledBank_.store(0, std::memory_order_relaxed);
+        currentProgram_.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(boardMutex_);
+            if (board_.rom.valid) {
+                queueBundledPatchLocked(0, 0, true);
+                publishSnapshotLocked();
+            }
+        }
+        lastSavedBlock_ = capturePatchStateBlock();
+        abSlots_.captureCurrentIntoActive(lastSavedBlock_);
+    } else if (!abSlots_.isSlotValid(abSlots_.activeSlot())) {
+        abSlots_.captureCurrentIntoActive(lastSavedBlock_);
+    }
+    undo_.reset(lastSavedBlock_);
     if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
         startTimerHz(5);
 }
@@ -248,7 +253,7 @@ void OpenNl3Processor::autoDiscoverAndLoadRom() {
         auto saved = cfg.loadFileAsString().trim();
         if (saved.isNotEmpty()) {
             juce::File f(saved);
-            if (f.existsAsFile() && loadRomFromFile(f, false))
+            if (f.existsAsFile() && loadRomFromFile(f, false, false))
                 return;
         }
     }
@@ -256,7 +261,7 @@ void OpenNl3Processor::autoDiscoverAndLoadRom() {
     std::string found = nl3::Nl3RomLoader::findDefaultRomPath();
     if (!found.empty()) {
         juce::File f(found);
-        if (f.existsAsFile() && loadRomFromFile(f, false))
+        if (f.existsAsFile() && loadRomFromFile(f, false, false))
             return;
     }
 
@@ -265,7 +270,7 @@ void OpenNl3Processor::autoDiscoverAndLoadRom() {
     publishSnapshotLocked();
 }
 
-bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath) {
+bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath, bool applyActivePatch) {
     nl3::Nl3RomImage img;
     if (!nl3::Nl3RomLoader::loadFromFile(file.getFullPathName().toStdString(), img)) {
         std::lock_guard<std::mutex> lk(boardMutex_);
@@ -298,8 +303,12 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath)
     for (auto& a : btnDownAtomic_) a.store(false, std::memory_order_relaxed);
 
     const bool ok = board_.boot(8000);
-    if (ok)
+    if (ok) {
         board_.triggerInitSound(false);
+        const int bundledIdx = activeBundledBank_.load(std::memory_order_relaxed);
+        if (applyActivePatch && bundledIdx >= 0)
+            queueBundledPatchLocked(bundledIdx, currentProgram_.load(std::memory_order_relaxed), true);
+    }
 
     loadedRomPath_ = file.getFullPathName();
     loadedRomName_ = file.getFileName();
@@ -312,6 +321,26 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath)
                       : "ROM loaded (boot incomplete)");
     publishSnapshotLocked();
     return ok;
+}
+
+bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain) {
+    const auto& banks = bundledBanks();
+    if (!board_.rom.valid || bankIdx < 0 || bankIdx >= static_cast<int>(banks.size()) || slot < 0)
+        return false;
+    const uint8_t* src = bundledPatchFrame(banks[static_cast<size_t>(bankIdx)], static_cast<size_t>(slot));
+    if (src == nullptr)
+        return false;
+    std::array<uint8_t, kNl3SyxFrameSize> frame{};
+    std::memcpy(frame.data(), src, frame.size());
+    // Retarget memory-location dump (0x21) to active-slot edit buffer (0x20, 0x04) so user Flash stays intact;
+    // NL3's checksum only covers the packed payload (bytes 41..259).
+    frame[4] = 0x20u;
+    frame[5] = 0x04u;
+    frame[6] = 0x00u;
+    board_.pushMidiMessage(frame.data(), frame.size());
+    if (drain)
+        board_.drainMidiIn(100, 160); // OS v1.20 commits SysEx at ~60 ms and finishes 2x16 LCD redraw by ~140 ms.
+    return true;
 }
 
 bool OpenNl3Processor::importSysexBytes(const uint8_t* data, size_t size, const juce::String& label) {
@@ -504,13 +533,37 @@ int OpenNl3Processor::getCurrentProgram() {
 }
 
 void OpenNl3Processor::setCurrentProgram(int index) {
+    const int bundledIdx = activeBundledBank_.load(std::memory_order_relaxed);
+    if (bundledIdx >= 0 && bundledIdx < static_cast<int>(bundledBanks().size())) {
+        const int prog = std::clamp(index, 0, 127);
+        currentProgram_.store(prog, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(boardMutex_);
+            if (board_.rom.valid)
+                queueBundledPatchLocked(bundledIdx, prog, false);
+            publishSnapshotLocked();
+        }
+        patchDirty_.store(false, std::memory_order_relaxed);
+        updateHostDisplay(ChangeDetails().withProgramChanged(true));
+        lastSession_.markDirty();
+        return;
+    }
     selectBankAndProgram(currentBank_.load(std::memory_order_relaxed), index);
 }
 
 const juce::String OpenNl3Processor::getProgramName(int index) {
+    const int progIdx = std::clamp(index, 0, 127);
+    const int bundledIdx = activeBundledBank_.load(std::memory_order_relaxed);
+    const auto& banks = bundledBanks();
+    if (bundledIdx >= 0 && bundledIdx < static_cast<int>(banks.size())) {
+        if (const uint8_t* frame = bundledPatchFrame(banks[static_cast<size_t>(bundledIdx)], static_cast<size_t>(progIdx))) {
+            const auto name = readNl3PatchName(frame);
+            if (name.isNotEmpty())
+                return name;
+        }
+    }
     const int bank = currentBank_.load(std::memory_order_relaxed) + 1;
-    const int prog = std::clamp(index, 0, 127) + 1;
-    return juce::String::formatted("B%d-%03d", bank, prog);
+    return juce::String::formatted("B%d-%03d", bank, progIdx + 1);
 }
 
 void OpenNl3Processor::changeProgramName(int, const juce::String&) {}
@@ -518,6 +571,7 @@ void OpenNl3Processor::changeProgramName(int, const juce::String&) {}
 void OpenNl3Processor::selectBankAndProgram(int bank0to7, int prog0to127) {
     const int bank = std::clamp(bank0to7, 0, 7);
     const int prog = std::clamp(prog0to127, 0, 127);
+    activeBundledBank_.store(-1, std::memory_order_relaxed);
     currentBank_.store(bank, std::memory_order_relaxed);
     currentProgram_.store(prog, std::memory_order_relaxed);
     PendingCmd c;
@@ -681,6 +735,7 @@ void OpenNl3Processor::uiEndParamGesture(const juce::String& id) {
 }
 
 void OpenNl3Processor::triggerInitSound(bool fmInit) {
+    activeBundledBank_.store(-1, std::memory_order_relaxed);
     PendingCmd c;
     c.type = PendingCmd::InitSound;
     c.iVal = fmInit ? 1 : 0;
@@ -1057,7 +1112,10 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
                 return;
             }
             if (cc == 0 || cc == 32) {
-                if (cc == 32) currentBank_.store(val & 0x07, std::memory_order_relaxed);
+                if (cc == 32) {
+                    activeBundledBank_.store(-1, std::memory_order_relaxed);
+                    currentBank_.store(val & 0x07, std::memory_order_relaxed);
+                }
                 board_.pushMidiMessage(raw, static_cast<size_t>(sz));
                 return;
             }
@@ -1073,7 +1131,11 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
             const int pc = std::clamp(msg.getProgramChangeNumber(), 0, 127);
             currentProgram_.store(pc, std::memory_order_relaxed);
             midiCc_.clearPerformance();
-            board_.pushMidiMessage(raw, static_cast<size_t>(sz));
+            const int bundledIdx = activeBundledBank_.load(std::memory_order_relaxed);
+            if (bundledIdx >= 0)
+                queueBundledPatchLocked(bundledIdx, pc, false);
+            else
+                board_.pushMidiMessage(raw, static_cast<size_t>(sz));
             return;
         }
 
@@ -1323,8 +1385,15 @@ void OpenNl3Processor::getStateInformation(juce::MemoryBlock& destData) {
         state.setProperty("arpRate", arpRate_, nullptr);
         state.setProperty("glideRate", glideRate_, nullptr);
         state.setProperty("unisonAmt", unisonAmt_, nullptr);
+        const int bank = currentBank_.load(std::memory_order_relaxed);
+        const int bundledIdx = activeBundledBank_.load(std::memory_order_relaxed);
+        const auto& banks = bundledBanks();
+        const juce::String activeBankId = (bundledIdx >= 0 && bundledIdx < static_cast<int>(banks.size()))
+            ? juce::String(banks[static_cast<size_t>(bundledIdx)].id)
+            : ("flash_bank_" + juce::String(bank + 1));
         state.setProperty("program", currentProgram_.load(std::memory_order_relaxed), nullptr);
-        state.setProperty("bank", currentBank_.load(std::memory_order_relaxed), nullptr);
+        state.setProperty("bank", bank, nullptr);
+        state.setProperty("activeBankId", activeBankId, nullptr);
         state.setProperty("activeSlot", activeSlot_.load(std::memory_order_relaxed), nullptr);
         state.setProperty("editorWidth", savedEditorW_.load(std::memory_order_relaxed), nullptr);
         state.setProperty("editorHeight", savedEditorH_.load(std::memory_order_relaxed), nullptr);
@@ -1359,6 +1428,7 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
         return;
     auto state = juce::ValueTree::readFromData(data, static_cast<size_t>(sizeInBytes));
     if (!state.isValid() || !state.hasType("OpenNL3State")) return;
+    stateRestored_ = true;
 
     bool extRestored = false;
     int restoredLat = 0;
@@ -1369,7 +1439,7 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
         if (savedPath.isNotEmpty() && savedPath != loadedRomPath_) {
             juce::File f(savedPath);
             if (f.existsAsFile())
-                loadRomFromFile(f, false);
+                loadRomFromFile(f, false, false);
         }
 
         auto decompressProp = [&](const char* prop) -> std::vector<uint8_t> {
@@ -1409,12 +1479,25 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
 
         const int prevProg = currentProgram_.load(std::memory_order_relaxed);
         const int prevBank = currentBank_.load(std::memory_order_relaxed);
+        const int prevBundled = activeBundledBank_.load(std::memory_order_relaxed);
         const int prog = std::clamp(int(state.getProperty("program", 0)), 0, 127);
         const int bank = std::clamp(int(state.getProperty("bank", 0)), 0, 7);
         const int slot = std::clamp(int(state.getProperty("activeSlot", 0)), 0, 3);
+        const auto activeBankId = state.getProperty("activeBankId").toString();
+        int nextBundled = -1;
+        if (activeBankId.startsWith("bundled_")) {
+            const auto& banks = bundledBanks();
+            for (size_t i = 0; i < banks.size(); ++i) {
+                if (activeBankId == banks[i].id) {
+                    nextBundled = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
         currentProgram_.store(prog, std::memory_order_relaxed);
         currentBank_.store(bank, std::memory_order_relaxed);
         activeSlot_.store(slot, std::memory_order_relaxed);
+        activeBundledBank_.store(nextBundled, std::memory_order_relaxed);
 
         // Overwriting all 256 KB of live MC68331 SRAM onto a freshly booted board (whose PC/SP,
         // heap, and 6 DSPs are in a different state) corrupts the OS and silences/crashes the DSPs.
@@ -1422,25 +1505,29 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
         (void)sramVec;
         const bool flashEmpty = flashVec.empty() || std::all_of(flashVec.begin(), flashVec.end(),
                                                                 [](uint8_t b) { return b == 0xFFu; });
+        bool rebooted = false;
+        bool bootOk = board_.booted;
         if (!flashVec.empty()) {
             const bool flashChanged = !board_.booted || (flashVec != board_.getUserFlash());
             if (flashChanged) {
                 releaseTrackedNotesLocked(-1);
                 board_.setUserFlash(flashVec);
+                rebooted = true;
                 if (board_.rom.valid) {
                     board_.reset(false);
-                    if (board_.boot(6000)) {
-                        if (flashEmpty)
-                            board_.triggerInitSound(false);
-                        else {
-                            const uint8_t bsel[3] = { 0xB0u, 32u, static_cast<uint8_t>(bank) };
-                            const uint8_t pchg[2] = { 0xC0u, static_cast<uint8_t>(prog) };
-                            board_.pushMidiMessage(bsel, 3);
-                            board_.pushMidiMessage(pchg, 2);
-                        }
-                    }
+                    bootOk = board_.boot(6000);
+                } else {
+                    bootOk = false;
                 }
-            } else if (!flashEmpty && (bank != prevBank || prog != prevProg)) {
+            }
+        }
+        if (board_.rom.valid && bootOk) {
+            if (nextBundled >= 0) {
+                queueBundledPatchLocked(nextBundled, prog, true);
+            } else if (flashEmpty) {
+                if (rebooted || prevBundled >= 0)
+                    board_.triggerInitSound(false);
+            } else if (rebooted || prevBundled >= 0 || bank != prevBank || prog != prevProg) {
                 const uint8_t bsel[3] = { 0xB0u, 32u, static_cast<uint8_t>(bank) };
                 const uint8_t pchg[2] = { 0xC0u, static_cast<uint8_t>(prog) };
                 board_.pushMidiMessage(bsel, 3);
@@ -1617,36 +1704,57 @@ void OpenNl3Processor::rebuildPatchManagerBanks() {
 
 bool OpenNl3Processor::loadPatchRecord(const suite::PatchRecord& rec) {
     if (rec.bankId.startsWith("bundled_")) {
-        const uint8_t* src = findBundledPatchFrame(rec.bankId, rec.slotIndex);
-        if (src == nullptr) return false;
-        std::array<uint8_t, kNl3SyxFrameSize> frame{};
-        std::memcpy(frame.data(), src, frame.size());
-        // Retarget memory-location dump (0x21) to active-slot edit buffer (0x20, 0x04) so user Flash stays intact;
-        // NL3's checksum only covers the packed payload (bytes 41..259).
-        frame[4] = 0x20u;
-        frame[5] = 0x04u;
-        frame[6] = 0x00u;
-        if (!importSysexBytes(frame.data(), frame.size(), rec.name)) return false;
+        int bankIdx = -1;
+        const auto& banks = bundledBanks();
+        for (size_t i = 0; i < banks.size(); ++i) {
+            if (rec.bankId == banks[i].id) {
+                bankIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (bankIdx < 0 || rec.slotIndex < 0
+            || bundledPatchFrame(banks[static_cast<size_t>(bankIdx)], static_cast<size_t>(rec.slotIndex)) == nullptr)
+            return false;
+        {
+            std::lock_guard<std::mutex> lk(boardMutex_);
+            if (!board_.rom.valid) {
+                setToastLocked("Load Nord Lead 3 ROM before importing .syx");
+                publishSnapshotLocked();
+                return false;
+            }
+            if (!queueBundledPatchLocked(bankIdx, rec.slotIndex, false))
+                return false;
+            activeBundledBank_.store(bankIdx, std::memory_order_relaxed);
+            currentProgram_.store(rec.slotIndex, std::memory_order_relaxed);
+            setToastLocked("Streaming SysEx: " + rec.name + " (" + juce::String(kNl3SyxFrameSize) + " bytes)");
+            publishSnapshotLocked();
+        }
         patchDirty_.store(false, std::memory_order_relaxed);
-        patchManager_.recordRecent(rec.uri);
+        updateHostDisplay(ChangeDetails().withProgramChanged(true).withNonParameterStateChanged(true));
+        lastSession_.markDirty();
+        if (wrapperType != wrapperType_Undefined)
+            patchManager_.recordRecent(rec.uri);
         return true;
     }
     if (rec.bankId.startsWith("flash_bank_")) {
         selectBankAndProgram(rec.bankIndex, rec.slotIndex);
-        patchManager_.recordRecent(rec.uri);
+        if (wrapperType != wrapperType_Undefined)
+            patchManager_.recordRecent(rec.uri);
         return true;
     }
     if (!rec.sourceFile.existsAsFile()) return false;
     if (rec.sourceFile.hasFileExtension(".syx") || rec.sourceFile.hasFileExtension(".mid")) {
         const bool ok = importSysexFromFile(rec.sourceFile);
-        if (ok) patchManager_.recordRecent(rec.uri);
+        if (ok && wrapperType != wrapperType_Undefined)
+            patchManager_.recordRecent(rec.uri);
         return ok;
     }
     juce::MemoryBlock mb;
     if (!rec.sourceFile.loadFileAsData(mb)) return false;
     applyPatchStateBlock(mb);
     patchDirty_.store(false, std::memory_order_relaxed);
-    patchManager_.recordRecent(rec.uri);
+    if (wrapperType != wrapperType_Undefined)
+        patchManager_.recordRecent(rec.uri);
     lastSession_.markDirty();
     return true;
 }

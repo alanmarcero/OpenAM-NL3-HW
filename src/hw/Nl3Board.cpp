@@ -874,6 +874,21 @@ void Nl3Board::pushMidiMessage(const uint8_t* data, size_t len) {
     for (size_t i = 0; i < len; ++i) pushMidiByte(data[i]);
 }
 
+bool Nl3Board::drainMidiIn(int maxVirtualMs, int settleMs) {
+    if (!rom.valid) return false;
+    const bool prevTurbo = turboMidi;
+    turboMidi = true;
+    for (int ms = 0; ms < maxVirtualMs && (!midiInFifo.empty() || qsm.rxFull); ++ms)
+        stepCpuForDuration(0.001);
+    const bool drained = midiInFifo.empty() && !qsm.rxFull;
+    for (int ms = 0; ms < settleMs; ++ms)
+        stepCpuForDuration(0.001);
+    for (int k = 0; k < 8; ++k)
+        stepNativeSamplePair();
+    turboMidi = prevTurbo;
+    return drained;
+}
+
 bool Nl3Board::popMidiOutByte(uint8_t& out) {
     return midiOutFifo.pop(out);
 }

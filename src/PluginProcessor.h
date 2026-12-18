@@ -100,7 +100,7 @@ public:
     void setStateInformation(const void* data, int sizeInBytes) override;
 
     // Lock-free UI -> Hardware actions
-    bool loadRomFromFile(const juce::File& file, bool persistPath = true);
+    bool loadRomFromFile(const juce::File& file, bool persistPath = true, bool applyActivePatch = true);
     bool importSysexFromFile(const juce::File& file);
     bool exportSysexDump(const juce::File& file);
     bool exportFlashBackup(const juce::File& file);
@@ -189,6 +189,7 @@ private:
     void timerCallback() override;
     void autoDiscoverAndLoadRom();
     bool importSysexBytes(const uint8_t* data, size_t size, const juce::String& label);
+    bool queueBundledPatchLocked(int bankIdx, int slot, bool drain);
     void saveRomPathConfig(const juce::String& path);
     juce::File getRomConfigFile() const;
     void enqueueCmd(const PendingCmd& cmd) noexcept;
@@ -261,12 +262,14 @@ private:
     int   lastApvtsSlot_   = 0;
     std::array<int, 20> lastSynthCcVal_{};
 
+    std::atomic<int> activeBundledBank_{ 0 }; // -1 = hardware Flash currentBank_, 0..1 = bundledBanks()
     std::atomic<int> currentBank_{ 0 };
     std::atomic<int> currentProgram_{ 0 };
     std::atomic<int> activeSlot_{ 0 };
     std::atomic<bool> patchDirty_{ false };
     std::atomic<int> savedEditorW_{ 0 };
     std::atomic<int> savedEditorH_{ 0 };
+    bool stateRestored_ = false;
 
     suite::LastSessionState lastSession_{ *this, "OpenAM-NL3-HW" };
 

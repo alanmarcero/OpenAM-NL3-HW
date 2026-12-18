@@ -380,6 +380,7 @@ public:
     // Hardware MIDI IN (streams directly into MC68331 QSM SCI UART + vector $42 RX IRQ!)
     void pushMidiByte(uint8_t byte);
     void pushMidiMessage(const uint8_t* data, size_t len);
+    bool drainMidiIn(int maxVirtualMs = 100, int settleMs = 30);
     bool popMidiOutByte(uint8_t& out);
 
     // Hardware Front Panel Controls
