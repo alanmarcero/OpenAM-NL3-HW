@@ -196,6 +196,7 @@ void drawFlutedCap(juce::Graphics& g, float cx, float cy, float radius,
                                  juce::Colours::black.withAlpha(0.48f), cx + innerR, cy + innerR, false);
     g.setGradientFill(rimGrad);
     g.drawEllipse(cx - innerR + 0.6f, cy - innerR + 0.6f, innerR * 2.0f - 1.2f, innerR * 2.0f - 1.2f, 1.1f);
+    paintCapCatchlight(g, cx, cy, innerR);
 
     if (!hasDimple) return;
 
@@ -249,6 +250,92 @@ std::array<uint8_t, 8> getHd44780Glyph(uint8_t ch, const std::array<uint8_t, 64>
     return out;
 }
 
+namespace {
+juce::Image makeBloomKernel(juce::Colour tint) {
+    constexpr int n = 65;
+    juce::Image src(juce::Image::ARGB, n, n, true);
+    juce::Graphics sg(src);
+    const float c = (n - 1) * 0.5f;
+    sg.setColour(tint);
+    sg.fillEllipse(c - 6.0f, c - 6.0f, 12.0f, 12.0f);
+    sg.setColour(juce::Colours::white);
+    sg.fillEllipse(c - 2.2f, c - 2.2f, 4.4f, 4.4f);
+
+    juce::Image dst(juce::Image::ARGB, n, n, true);
+    juce::ImageConvolutionKernel kernel(31);
+    kernel.createGaussianBlur(8.5f);
+    kernel.applyToImage(dst, src, dst.getBounds());
+    return dst;
+}
+
+const juce::Image& bloomKernel(BloomTint tint) {
+    static const std::array<juce::Image, 4> kernels {
+        makeBloomKernel(juce::Colour(0xFFFF2436u)),
+        makeBloomKernel(juce::Colour(0xFFB6EA34u)),
+        makeBloomKernel(juce::Colour(0xFFFFB62Eu)),
+        makeBloomKernel(juce::Colour(0xFFC6EE62u)),
+    };
+    return kernels[static_cast<size_t>(tint)];
+}
+}
+
+void paintLedBloom(juce::Graphics& g, float cx, float cy, float diameter, BloomTint tint, float alpha) {
+    if (alpha <= 0.01f || diameter <= 1.0f) return;
+    juce::Graphics::ScopedSaveState ss(g);
+    g.setOpacity(std::clamp(alpha, 0.0f, 1.0f));
+    const auto& img = bloomKernel(tint);
+    g.drawImage(img, cx - diameter * 0.5f, cy - diameter * 0.5f, diameter, diameter,
+                0.0f, 0.0f, float(img.getWidth()), float(img.getHeight()));
+}
+
+void shadeSurface(juce::Graphics& g, juce::Rectangle<float> bounds, bool powderBrush) {
+    if (bounds.isEmpty()) return;
+    juce::Graphics::ScopedSaveState ss(g);
+    g.reduceClipRegion(bounds.toNearestInt());
+
+    juce::ColourGradient satin(juce::Colours::white.withAlpha(0.15f), bounds.getX(), bounds.getY(),
+                               juce::Colours::transparentWhite, bounds.getX(),
+                               bounds.getY() + bounds.getHeight() * 0.30f, false);
+    g.setGradientFill(satin);
+    g.fillRect(bounds);
+
+    const float edge = juce::jmin(34.0f, bounds.getWidth() * 0.045f);
+    juce::ColourGradient left(juce::Colours::black.withAlpha(0.30f), bounds.getX(), bounds.getCentreY(),
+                              juce::Colours::transparentBlack, bounds.getX() + edge, bounds.getCentreY(), false);
+    g.setGradientFill(left);
+    g.fillRect(bounds.getX(), bounds.getY(), edge, bounds.getHeight());
+
+    juce::ColourGradient right(juce::Colours::black.withAlpha(0.34f), bounds.getRight(), bounds.getCentreY(),
+                               juce::Colours::transparentBlack, bounds.getRight() - edge, bounds.getCentreY(), false);
+    g.setGradientFill(right);
+    g.fillRect(bounds.getRight() - edge, bounds.getY(), edge, bounds.getHeight());
+
+    juce::ColourGradient bottom(juce::Colours::black.withAlpha(0.28f), bounds.getCentreX(), bounds.getBottom(),
+                                juce::Colours::transparentBlack, bounds.getCentreX(),
+                                bounds.getBottom() - edge * 1.4f, false);
+    g.setGradientFill(bottom);
+    g.fillRect(bounds.getX(), bounds.getBottom() - edge * 1.4f, bounds.getWidth(), edge * 1.4f);
+
+    if (!powderBrush) return;
+
+    juce::Random rng(0xB4054E4Cu);
+    for (int i = 0; i < 110; ++i) {
+        const float y = bounds.getY() + rng.nextFloat() * bounds.getHeight();
+        const float x = bounds.getX() + rng.nextFloat() * bounds.getWidth();
+        const float w = 18.0f + rng.nextFloat() * 70.0f;
+        g.setColour(rng.nextBool() ? juce::Colours::white.withAlpha(0.035f)
+                                   : juce::Colours::black.withAlpha(0.045f));
+        g.drawLine(x, y, x + w, y, 1.0f);
+    }
+}
+
+void paintCapCatchlight(juce::Graphics& g, float cx, float cy, float radius) {
+    g.setColour(juce::Colours::white.withAlpha(0.14f));
+    g.fillEllipse(cx - radius * 0.62f, cy - radius * 0.78f, radius * 1.05f, radius * 0.46f);
+    g.setColour(juce::Colours::white.withAlpha(0.48f));
+    g.fillEllipse(cx - radius * 0.46f, cy - radius * 0.62f, radius * 0.36f, radius * 0.16f);
+}
+
 void drawPowderCoatedRed(juce::Graphics& g, juce::Rectangle<float> bounds) {
     // Satin RAL 3020 powder-coated aluminum illuminated from top-left
     juce::ColourGradient base(juce::Colour(Palette::kNordRedHi), bounds.getX(), bounds.getY(),
@@ -274,6 +361,7 @@ void drawPowderCoatedRed(juce::Graphics& g, juce::Rectangle<float> bounds) {
     g.fillRect(bounds.getX(), bounds.getY(), bounds.getWidth(), 1.6f);
     g.setColour(juce::Colour(Palette::kNordRedEdge).withAlpha(0.75f));
     g.fillRect(bounds.getX(), bounds.getBottom() - 2.0f, bounds.getWidth(), 2.0f);
+    shadeSurface(g, bounds, true);
 }
 
 void drawWoodEndCheek(juce::Graphics& g, juce::Rectangle<float> bounds, bool isLeft) {
@@ -292,13 +380,19 @@ void drawWoodEndCheek(juce::Graphics& g, juce::Rectangle<float> bounds, bool isL
     g.saveState();
     g.reduceClipRegion(bounds.toNearestInt());
     juce::Random rng(isLeft ? 0x574F4F01 : 0x574F4F02);
-    for (int i = 0; i < 42; ++i) {
+    for (int i = 0; i < 48; ++i) {
         const float gx = bounds.getX() + rng.nextFloat() * bounds.getWidth();
-        const float sway = (rng.nextFloat() - 0.5f) * 3.5f;
+        const float sway = (rng.nextFloat() - 0.5f) * 4.0f;
         const bool darkStreak = (i % 3 != 0);
-        g.setColour(darkStreak ? juce::Colour(0xFF240905u).withAlpha(0.28f)
-                               : juce::Colour(0xFFA84D38u).withAlpha(0.14f));
-        g.drawLine(gx, bounds.getY(), gx + sway, bounds.getBottom(), darkStreak ? 1.4f : 1.0f);
+        g.setColour(darkStreak ? juce::Colour(0xFF1E0704u).withAlpha(0.34f)
+                               : juce::Colour(0xFFC56A48u).withAlpha(0.16f));
+        g.drawLine(gx, bounds.getY(), gx + sway, bounds.getBottom(), darkStreak ? 1.35f : 0.85f);
+    }
+    for (int i = 0; i < 36; ++i) {
+        const float px0 = bounds.getX() + rng.nextFloat() * bounds.getWidth();
+        const float py0 = bounds.getY() + rng.nextFloat() * bounds.getHeight();
+        g.setColour(juce::Colour(0xFF1A0604u).withAlpha(0.28f));
+        g.fillEllipse(px0, py0, 1.3f, 2.4f);
     }
     // Gentle top-to-bottom studio falloff
     juce::ColourGradient sheen(juce::Colours::white.withAlpha(0.08f), bounds.getX(), bounds.getY(),
@@ -334,11 +428,19 @@ void drawModuleFrame(juce::Graphics& g, juce::Rectangle<float> r,
     constexpr float kRad = 9.0f;
     constexpr float kStroke = 2.6f;
 
+    g.setColour(juce::Colours::black.withAlpha(0.34f));
+    g.fillRoundedRectangle(r.translated(0.0f, 3.2f), kRad);
+
     if (fillGrey) {
         juce::ColourGradient fill(juce::Colour(Palette::kModuleGreyHi), r.getX(), r.getY(),
                                   juce::Colour(Palette::kModuleGreyLo), r.getX(), r.getBottom(), false);
         g.setGradientFill(fill);
         g.fillRoundedRectangle(r, kRad);
+        shadeSurface(g, r, false);
+        g.setColour(juce::Colours::white.withAlpha(0.16f));
+        g.drawLine(r.getX() + kRad, r.getY() + 1.8f, r.getRight() - kRad, r.getY() + 1.8f, 1.2f);
+        g.setColour(juce::Colours::black.withAlpha(0.30f));
+        g.drawLine(r.getX() + kRad, r.getBottom() - 2.0f, r.getRight() - kRad, r.getBottom() - 2.0f, 1.6f);
     }
 
     g.setColour(juce::Colour(Palette::kAmber));
@@ -396,11 +498,10 @@ void drawLedDot(juce::Graphics& g, float cx, float cy, float radius, bool isOn, 
         return;
     }
 
-    const juce::Colour haloCol(pal.halo);
-    juce::ColourGradient bloom(haloCol.withAlpha(0.50f), cx, cy,
-                               haloCol.withAlpha(0.0f), cx + radius * 3.4f, cy, true);
-    g.setGradientFill(bloom);
-    g.fillEllipse(cx - radius * 3.4f, cy - radius * 3.4f, radius * 6.8f, radius * 6.8f);
+    BloomTint tint = BloomTint::Red;
+    if (color == LedColor::Green) tint = BloomTint::Green;
+    if (color == LedColor::Amber) tint = BloomTint::Amber;
+    paintLedBloom(g, cx, cy, radius * 5.4f, tint, 0.9f);
 
     juce::ColourGradient core(juce::Colour(pal.hot), cx - radius * 0.28f, cy - radius * 0.28f,
                               juce::Colour(pal.core), cx + radius, cy + radius, true);
@@ -481,10 +582,7 @@ void drawEncoderWithLedRing(juce::Graphics& g, float cx, float cy,
         const float lx = cx + ca * midR;
         const float ly = cy + sa * midR;
 
-        juce::ColourGradient bloom(juce::Colour(pal.halo).withAlpha(0.56f), lx, ly,
-                                   juce::Colour(pal.halo).withAlpha(0.0f), lx + 9.2f, ly, true);
-        g.setGradientFill(bloom);
-        g.fillEllipse(lx - 9.2f, ly - 9.2f, 18.4f, 18.4f);
+        paintLedBloom(g, lx, ly, 16.0f, isGreenSlot ? BloomTint::Green : BloomTint::Red, 0.9f);
 
         g.setColour(juce::Colour(pal.core));
         g.fillPath(bar);
@@ -495,7 +593,7 @@ void drawEncoderWithLedRing(juce::Graphics& g, float cx, float cy,
                    cx + ca * (rOut - 0.7f), cy + sa * (rOut - 0.7f), 1.45f);
     }
 
-    drawFlutedCap(g, cx, cy, capRadius, visualAngle, hovered, dragging, false);
+    drawFlutedCap(g, cx, cy, capRadius, visualAngle, hovered, dragging, false, false);
 }
 
 void drawTriLedWindow2x3(juce::Graphics& g, juce::Point<float> center, int activeIndex) {
@@ -531,10 +629,7 @@ void drawTriLedWindow2x3(juce::Graphics& g, juce::Point<float> center, int activ
             continue;
         }
 
-        juce::ColourGradient bloom(juce::Colour(Palette::kLedGrnHalo).withAlpha(0.55f), tx, ty,
-                                   juce::Colour(Palette::kLedGrnHalo).withAlpha(0.0f), tx + 10.0f, ty, true);
-        g.setGradientFill(bloom);
-        g.fillEllipse(tx - 10.0f, ty - 10.0f, 20.0f, 20.0f);
+        paintLedBloom(g, tx, ty, 16.0f, BloomTint::Green, 0.88f);
 
         g.setColour(juce::Colour(Palette::kLedGrnCore));
         g.fillPath(tri);
@@ -652,6 +747,16 @@ void drawTactButton(juce::Graphics& g, juce::Rectangle<float> b,
     juce::ColourGradient grad(topCol, cap.getX(), cap.getY(), botCol, cap.getX(), cap.getBottom(), false);
     g.setGradientFill(grad);
     g.fillRoundedRectangle(cap, rad);
+    {
+        juce::Graphics::ScopedSaveState capSheen(g);
+        juce::Path capClip;
+        capClip.addRoundedRectangle(cap, rad);
+        g.reduceClipRegion(capClip);
+        const float sheen = (style == ButtonStyle::ShiftGrey) ? 0.40f : 0.16f;
+        g.setColour(juce::Colours::white.withAlpha(sheen));
+        g.fillEllipse(cap.getX() + cap.getWidth() * 0.12f, cap.getY() - cap.getHeight() * 0.18f,
+                      cap.getWidth() * 0.76f, cap.getHeight() * 0.58f);
+    }
 
     // Subtle molded inner stadium crown highlight
     const auto crown = cap.reduced(2.2f, 2.0f);
@@ -1080,6 +1185,9 @@ void drawSevenSegDigit(juce::Graphics& g, juce::Rectangle<float> r, uint8_t rawA
     const auto slant = juce::AffineTransform::shear(-0.085f, 0.0f)
                            .translated(r.getCentreY() * 0.085f, 0.0f);
 
+    if ((on & 0x7Fu) != 0)
+        paintLedBloom(g, r.getCentreX(), r.getCentreY(), r.getHeight() * 1.15f, BloomTint::Red, 0.34f);
+
     for (int i = 0; i < 7; ++i) {
         juce::Path s = segs[i];
         s.applyTransform(slant);
@@ -1126,6 +1234,9 @@ void drawHd44780Lcd(juce::Graphics& g, juce::Rectangle<float> bezelBounds,
     g.fillRoundedRectangle(bezelBounds, 6.0f);
     g.setColour(juce::Colours::white.withAlpha(0.28f));
     g.drawRoundedRectangle(bezelBounds.reduced(0.6f), 6.0f, 1.1f);
+
+    paintLedBloom(g, bezelBounds.getCentreX(), bezelBounds.getCentreY(),
+                  bezelBounds.getWidth() * 0.9f, BloomTint::Lcd, 0.3f);
 
     const auto recess = bezelBounds.reduced(7.5f, 7.5f);
     g.setColour(juce::Colour(0xFF0A0D09u));
