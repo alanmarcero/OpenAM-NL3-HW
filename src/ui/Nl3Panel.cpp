@@ -889,6 +889,7 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
                                   juce::Colour(Palette::kModuleGreyLo), perfBand.getX(), perfBand.getBottom(), false);
         g.setGradientFill(grad);
         g.fillRoundedRectangle(perfBand, 7.5f);
+        shadeSurface(g, perfBand, false);
 
         // Dark vertical column dividers
         static constexpr float kDivX[6] = { 234.0f, 319.0f, 407.0f, 491.0f, 575.0f, 655.0f };
@@ -960,6 +961,7 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
                                   juce::Colour(Palette::kSlateDeep), progBox.getX(), progBox.getBottom(), false);
         g.setGradientFill(grad);
         g.fillRoundedRectangle(progBox, 7.5f);
+        shadeSurface(g, progBox, false);
 
         drawPanelCaption(g, "NAVIGATOR", { 1088.0f, 72.0f, 108.0f, 13.0f },
                          8.8f, Palette::kAmber, Face::ArchivoSemi, juce::Justification::centred, 0.05f);
@@ -983,10 +985,13 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
         g.setColour(juce::Colour(Palette::kInkWhite).withAlpha(0.55f));
         g.fillRect(1344.0f, 163.0f, 200.0f, 1.4f);
 
-        drawPanelCaption(g, "HARDWARE SYNTHESIZER  |  24 VOICES", { 1326.0f, 171.0f, 236.0f, 16.0f },
-                         9.6f, Palette::kInkWhite, Face::JostMed, juce::Justification::centred, 0.08f);
-        drawPanelCaption(g, "MC68331 + 6x DSP56362", { 1326.0f, 191.0f, 236.0f, 14.0f },
-                         9.2f, 0xFFFFD8C8u, Face::Mono, juce::Justification::centred, 0.04f);
+        const juce::Rectangle<float> emuBadge(1354.0f, 172.0f, 180.0f, 24.0f);
+        g.setColour(juce::Colour(0xFF140C0Eu).withAlpha(0.50f));
+        g.fillRoundedRectangle(emuBadge, 4.0f);
+        g.setColour(juce::Colour(0xFFF6F8FAu).withAlpha(0.78f));
+        g.drawRoundedRectangle(emuBadge.reduced(0.6f), 4.0f, 1.05f);
+        drawPanelCaption(g, "HARDWARE EMULATOR", emuBadge, 10.4f, Palette::kInkWhite, Face::JostMed,
+                         juce::Justification::centred, 0.12f);
     }
 
     // 7. Authentic Black Horizontal Fold Seam dividing Upper and Lower Tiers
@@ -1312,6 +1317,9 @@ void Nl3Panel::paintDynamicDisplaysAndBrandLeds(juce::Graphics& g) {
                    state_.hw.lcdCgram, state_.hw.romLoaded);
 
     // 2. 3-Digit Red 7-Segment Pitch LED Display inside OSC 2 (dark when unbooted)
+    if (state_.hw.romLoaded)
+        paintLedBloom(g, sevenSegRect_.getCentreX(), sevenSegRect_.getCentreY(),
+                      sevenSegRect_.getWidth() * 1.15f, BloomTint::Red, 0.32f);
     g.setColour(juce::Colour(0xFF0E0608u));
     g.fillRoundedRectangle(sevenSegRect_.expanded(1.5f), 4.5f);
     g.setColour(juce::Colour(0xFF1C0A0Eu));
