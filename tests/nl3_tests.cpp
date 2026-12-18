@@ -75,6 +75,47 @@ static void testDsp56362() {
     CHECK(a1 == 0x200000u, "DSP56362 MPY 0.5 * 0.5 == 0.25 (0x200000)");
     CHECK(dsp.unknownOpCount == 0, "DSP56362 zero unknown ops");
 
+    // Regression (NL3-001): wakeFromHost clears silentPairs and canIdleSkip respects HI08 + active voices
+    {
+        dsp.silentPairs = Dsp56362::kIdleThresholdPairs;
+        dsp.runningMainLoop = true;
+        dsp.wakeFromHost();
+        CHECK(dsp.silentPairs == 0u, "DSP56362 wakeFromHost resets silentPairs to 0");
+
+        // Unrecognized firmware signature refuses to idle-skip
+        dsp.silentPairs = Dsp56362::kIdleThresholdPairs;
+        CHECK(!dsp.canIdleSkip(), "DSP56362 refuses idle-skip on unrecognized firmware layout");
+
+        // Install OS v1.20 DSP1..4 signature with idle voice state
+        dsp.writeP(0x01A2, 0x61F400u);
+        dsp.writeP(0x01A3, 0x000200u);
+        dsp.writeP(0x01A4, 0x64F400u);
+        dsp.writeP(0x01A5, 0x000180u);
+        dsp.writeP(0x01A6, 0x0D0300u);
+        for (uint32_t v = 0; v < 4; ++v) {
+            dsp.yMem[0x0208u + v * 0x51u] = 0xFFFFFEu;
+            dsp.xMem[0x019Cu + v * 0x20u] = 0u;
+            dsp.xMem[0x019Du + v * 0x20u] = 0u;
+        }
+        CHECK(dsp.canIdleSkip(), "DSP56362 allows idle-skip when all 4 voices are idle");
+
+        dsp.hi08.hrxFull = true;
+        CHECK(!dsp.canIdleSkip(), "DSP56362 refuses idle-skip while HI08 hrxFull is set");
+        dsp.hi08.hrxFull = false;
+        dsp.hi08.htxFull = true;
+        CHECK(!dsp.canIdleSkip(), "DSP56362 refuses idle-skip while HI08 htxFull is set");
+        dsp.hi08.htxFull = false;
+
+        dsp.yMem[0x0208u + 2 * 0x51u] = 0x000006u;
+        CHECK(!dsp.canIdleSkip(), "DSP56362 refuses idle-skip when voice 2 gate is active");
+        dsp.yMem[0x0208u + 2 * 0x51u] = 0xFFFFFEu;
+        dsp.xMem[0x019Du + 3 * 0x20u] = 0x000100u;
+        CHECK(!dsp.canIdleSkip(), "DSP56362 refuses idle-skip during voice 3 amp release tail");
+        dsp.xMem[0x019Du + 3 * 0x20u] = 0u;
+        dsp.runningMainLoop = false;
+        CHECK(!dsp.canIdleSkip(), "DSP56362 refuses idle-skip before DO FOREVER main loop");
+    }
+
     // Regression: REG_A2 sign-extension on 24-bit bus read (MOVE A2, X0 = 0x214400)
     dsp.a = -1LL; // A2 = 0xFF
     dsp.x0 = 0u;
@@ -687,6 +728,99 @@ static void testRealRomBootAudioAndPanel(const std::string& romPath) {
         std::cout << "Multicore 6-note (8192 @44.1k): wall=" << mcMs << " ms ("
                   << (8192.0 / 44.1 / std::max(0.01, mcMs)) << "x RT) | maxDiff vs 1-core=" << maxDiff << "\n";
         CHECK(maxDiff == 0.0f, "Multicore DspWorkerPool matches single-core bit-exactly");
+    }
+
+    // 8. Regression (NL3-001): slow-attack / closed-filter / gated-silent voices and HI08 flags never freeze slave DSP1..5
+    {
+        auto makeSlowBoard = [&]() {
+            auto b = std::make_unique<Nl3Board>();
+            b->loadRom(img);
+            b->boot(8000);
+            b->setHostSampleRate(44100.0);
+            b->setMulticoreEnabled(false);
+            b->triggerInitSound(false);
+            b->turnEncoder(hw::ENC_FLT1_FREQ, -120);
+            b->turnEncoder(hw::ENC_FLT_ENV_AMT, +100);
+            b->turnEncoder(hw::ENC_FLT_ATK, +90);
+            b->turnEncoder(hw::ENC_AMP_ATK, +80);
+            std::vector<float> wl(4000), wr(4000);
+            b->processAudio(wl.data(), wr.data(), 4000);
+            return b;
+        };
+
+        auto bNormal = makeSlowBoard();
+        auto bNoSkip = makeSlowBoard();
+        for (int k = 0; k < 21; ++k) {
+            uint8_t m[3] = { 0x90, static_cast<uint8_t>(36 + k * 2), 10 };
+            bNormal->pushMidiMessage(m, 3);
+            bNoSkip->pushMidiMessage(m, 3);
+            std::vector<float> sl(80), sr(80);
+            bNormal->processAudio(sl.data(), sr.data(), 80);
+            for (int p = 0; p < 40; ++p) {
+                for (int i = 1; i < 6; ++i) bNoSkip->dsps[size_t(i)].silentPairs = 0;
+                bNoSkip->processAudio(sl.data() + p * 2, sr.data() + p * 2, 2);
+            }
+        }
+        constexpr int kRenderPairs = 3000;
+        std::vector<float> l1(kRenderPairs * 2), r1(kRenderPairs * 2);
+        std::vector<float> l2(kRenderPairs * 2), r2(kRenderPairs * 2);
+        bNormal->processAudio(l1.data(), r1.data(), kRenderPairs * 2);
+        for (int p = 0; p < kRenderPairs; ++p) {
+            for (int i = 1; i < 6; ++i) bNoSkip->dsps[size_t(i)].silentPairs = 0;
+            bNoSkip->processAudio(l2.data() + p * 2, r2.data() + p * 2, 2);
+        }
+        float maxDiff = 0.0f;
+        int awakeSlaves = 0;
+        for (size_t i = 0; i < l1.size(); ++i) {
+            maxDiff = std::max(maxDiff, std::fabs(l1[i] - l2[i]));
+            maxDiff = std::max(maxDiff, std::fabs(r1[i] - r2[i]));
+        }
+        for (int i = 1; i < 6; ++i) {
+            if (!bNormal->dsps[size_t(i)].canIdleSkip()) ++awakeSlaves;
+        }
+        CHECK(maxDiff == 0.0f && awakeSlaves == 5,
+              "Slow-attack closed-filter 21-note chord matches no-idle-skip bit-exactly with DSP1..5 awake");
+
+        // Verify silent gated voices (gain = 0) never enter idle-skip, then return to idle-skip after release
+        auto bZero = std::make_unique<Nl3Board>();
+        bZero->loadRom(img);
+        bZero->boot(8000);
+        bZero->setHostSampleRate(44100.0);
+        bZero->setMulticoreEnabled(false);
+        bZero->triggerInitSound(false);
+        bZero->turnEncoder(hw::ENC_GAIN, -120);
+        std::vector<float> zl(2000), zr(2000);
+        bZero->processAudio(zl.data(), zr.data(), 2000);
+        for (int k = 0; k < 6; ++k) {
+            uint8_t m[3] = { 0x90, static_cast<uint8_t>(48 + k * 2), 100 };
+            bZero->pushMidiMessage(m, 3);
+        }
+        bZero->processAudio(zl.data(), zr.data(), 2000);
+        bZero->processAudio(zl.data(), zr.data(), 2000); // >45 ms (>512 pairs) silent trough while gated
+        CHECK(bZero->dsps[1].hasActiveSynthVoice() && !bZero->dsps[1].canIdleSkip(),
+              "Slave DSP1 stays awake across >90 ms silent gated window");
+
+        for (int k = 0; k < 6; ++k) {
+            uint8_t m[3] = { 0x80, static_cast<uint8_t>(48 + k * 2), 0 };
+            bZero->pushMidiMessage(m, 3);
+        }
+        std::vector<float> rl(4000), rr(4000);
+        bZero->processAudio(rl.data(), rr.data(), 4000);
+        bZero->processAudio(rl.data(), rr.data(), 4000);
+        CHECK(!bZero->dsps[1].hasActiveSynthVoice() && bZero->dsps[5].canIdleSkip(),
+              "Slave DSP1 voice state clears after release while untouched DSP5 stays idle-skipped");
+
+        // Verify HI08 hrxFull/htxFull immediately wakes idle slave DSPs and clears silentPairs
+        CHECK(bZero->dsps[2].canIdleSkip() && bZero->dsps[3].canIdleSkip(),
+              "DSP2 and DSP3 are idle-skipped before HI08 flags assert");
+        bZero->dsps[2].hi08.hrxFull = true;
+        bZero->dsps[3].hi08.htxFull = true;
+        bZero->processAudio(rl.data(), rr.data(), 4);
+        CHECK(bZero->dsps[2].silentPairs < Dsp56362::kIdleThresholdPairs &&
+              bZero->dsps[3].silentPairs < Dsp56362::kIdleThresholdPairs,
+              "HI08 hrxFull/htxFull wakes idle slave DSPs and clears silentPairs");
+        bZero->dsps[2].hi08.hrxFull = false;
+        bZero->dsps[3].hi08.htxFull = false;
     }
 }
 

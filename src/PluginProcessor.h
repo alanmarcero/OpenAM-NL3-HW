@@ -20,6 +20,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -169,6 +170,40 @@ public:
         savedEditorH_.store(h, std::memory_order_relaxed);
     }
 
+    template <typename RenderFn, typename TickFn>
+    static void advanceMidiClockSpan(double& phase, double clocksPerSample,
+                                     int start, int end,
+                                     RenderFn&& render, TickFn&& emitTick) {
+        int pos = start;
+        if (clocksPerSample <= 0.0 || !std::isfinite(clocksPerSample)) {
+            if (end > pos) render(pos, end - pos);
+            return;
+        }
+        constexpr double kSampleEps = 1e-9;
+        while (pos < end) {
+            const int span = end - pos;
+            const double samplesToTick = (1.0 - phase) / clocksPerSample;
+            if (samplesToTick <= kSampleEps) {
+                emitTick();
+                phase -= 1.0;
+                continue;
+            }
+            const int offset = (samplesToTick >= static_cast<double>(span))
+                ? span
+                : std::max(1, static_cast<int>(std::ceil(samplesToTick - kSampleEps)));
+            if (offset >= span) {
+                render(pos, span);
+                phase += clocksPerSample * static_cast<double>(span);
+                break;
+            }
+            render(pos, offset);
+            pos += offset;
+            phase += clocksPerSample * static_cast<double>(offset);
+            emitTick();
+            phase -= 1.0;
+        }
+    }
+
     juce::MidiKeyboardState keyboardState;
 
 private:
@@ -196,7 +231,7 @@ private:
     void flushCommandsLocked();
     void syncApvtsToBoardLocked();
     void syncBoardToApvtsLocked();
-    void emitMidiClockIfNeededLocked(int numSamples, double bpm, bool playing);
+    double updateMidiClockTransportLocked(double bpm, bool playing);
     void advanceButtonDwellLocked(int numSamples);
     void publishSnapshotLocked();
     void setToastLocked(const juce::String& msg);

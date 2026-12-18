@@ -998,7 +998,7 @@ void OpenNl3Processor::syncBoardToApvtsLocked() {
     }
 }
 
-void OpenNl3Processor::emitMidiClockIfNeededLocked(int numSamples, double bpm, bool playing) {
+double OpenNl3Processor::updateMidiClockTransportLocked(double bpm, bool playing) {
     if (playing && !hostWasPlaying_) {
         board_.pushMidiByte(0xFA);
         midiClockPhase_ = 0.0;
@@ -1006,15 +1006,11 @@ void OpenNl3Processor::emitMidiClockIfNeededLocked(int numSamples, double bpm, b
         board_.pushMidiByte(0xFC);
     }
     hostWasPlaying_ = playing;
-    if (!playing) return;
+    if (!playing) return 0.0;
 
+    const double safeSr = (hostSampleRate_ > 0.0 && std::isfinite(hostSampleRate_)) ? hostSampleRate_ : 48000.0;
     const double safeBpm = std::clamp(std::isfinite(bpm) ? bpm : 120.0, 20.0, 300.0);
-    const double clocksPerSample = (safeBpm * 24.0) / (60.0 * hostSampleRate_);
-    midiClockPhase_ += clocksPerSample * static_cast<double>(numSamples);
-    while (midiClockPhase_ >= 1.0) {
-        board_.pushMidiByte(0xF8);
-        midiClockPhase_ -= 1.0;
-    }
+    return (safeBpm * 24.0) / (60.0 * safeSr);
 }
 
 void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
@@ -1070,7 +1066,7 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
             hostPlaying = pos->getIsPlaying();
         }
     }
-    emitMidiClockIfNeededLocked(numSamples, hostBpm, hostPlaying);
+    const double clocksPerSample = updateMidiClockTransportLocked(hostBpm, hostPlaying);
 
     auto handleIncomingMidi = [&](const juce::MidiMessage& msg) {
         const uint8_t* raw = msg.getRawData();
@@ -1194,18 +1190,23 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
         }
     };
 
-    // Sample-accurate MIDI sub-block rendering across metadata.samplePosition boundaries
+    auto renderClockSpan = [&](int start, int end) {
+        advanceMidiClockSpan(midiClockPhase_, clocksPerSample, start, end,
+                             renderSpan, [&]() { board_.pushMidiByte(0xF8); });
+    };
+
+    // Sample-accurate MIDI sub-block and 24-PPQN clock rendering across samplePosition boundaries
     int cursor = 0;
     for (const auto metadata : midiMessages) {
         const int evPos = std::clamp(metadata.samplePosition, cursor, numSamples);
         if (evPos > cursor) {
-            renderSpan(cursor, evPos - cursor);
+            renderClockSpan(cursor, evPos);
             cursor = evPos;
         }
         handleIncomingMidi(metadata.getMessage());
     }
     if (cursor < numSamples)
-        renderSpan(cursor, numSamples - cursor);
+        renderClockSpan(cursor, numSamples);
 
     advanceButtonDwellLocked(numSamples);
 
@@ -1237,7 +1238,7 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     safetyLimiter_.setMasterVolumeDb(rt.masterVolumeDb);
     safetyLimiter_.setMode(suite::SafetyLimiter::effectiveMode(rt.limiterMode, rt.zeroLatencyMode));
     safetyLimiter_.setCeilingDb(rt.limiterCeilingDb);
-    safetyLimiter_.process(outL, isStereoMain ? outR : nullptr, numSamples);
+    safetyLimiter_.process(outL, isStereoMain ? outR : nullptr, numSamples, auxL, auxR);
 
     // Standalone metronome & WAV quick-recorder tap
     auto& bridge = suite::StandaloneAudioBridge::instance();

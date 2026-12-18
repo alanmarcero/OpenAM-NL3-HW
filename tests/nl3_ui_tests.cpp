@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <memory>
+#include <vector>
 
 namespace {
 
@@ -446,11 +447,175 @@ void testBundledPresetBanks() {
           "triggerInitSound() clears active bundled bank back to hardware bank");
 }
 
+void testAuxLookaheadAlignmentAndMidiClock() {
+    std::cout << "\n=== Aux Lookahead PDC Alignment & Sample-Accurate MIDI Clock ===\n";
+
+    // NL3-002: SafetyLimiter Lookahead delays auxL/auxR by exact 64 samples, keeping Aux dry and clearing on reset/toggle/re-enable
+    {
+        suite::SafetyLimiter lim;
+        lim.prepare(44100.0);
+        lim.setMode(suite::SafetyLimiter::Mode::Lookahead);
+        lim.setMasterVolumeDb(-6.0f);
+        lim.setCeilingDb(-0.3f);
+        CHECK(lim.latencySamples() == 64, "SafetyLimiter Lookahead reports 64-sample latency");
+
+        std::vector<float> mainL(256, 0.0f), mainR(256, 0.0f), auxL(256, 0.0f), auxR(256, 0.0f);
+        mainL[0] = mainR[0] = 0.5f;
+        auxL[0] = auxR[0] = 0.5f;
+        lim.process(mainL.data(), mainR.data(), 256, auxL.data(), auxR.data());
+
+        int mainPeakIdx = 0, auxPeakIdx = 0;
+        for (int i = 1; i < 256; ++i) {
+            if (std::fabs(mainL[size_t(i)]) > std::fabs(mainL[size_t(mainPeakIdx)])) mainPeakIdx = i;
+            if (std::fabs(auxL[size_t(i)]) > std::fabs(auxL[size_t(auxPeakIdx)])) auxPeakIdx = i;
+        }
+        CHECK(mainPeakIdx == 64 && auxPeakIdx == 64,
+              "Lookahead aligns main and aux impulse peaks at exact sample index 64");
+        CHECK(std::fabs(auxL[64] - 0.5f) < 1e-6f && std::fabs(auxR[64] - 0.5f) < 1e-6f,
+              "Lookahead aux ring stays dry/pre-master-volume");
+
+        // Leave energy in aux ring, then reset() -> next block must be silent
+        std::fill(mainL.begin(), mainL.end(), 0.0f);
+        std::fill(mainR.begin(), mainR.end(), 0.0f);
+        std::fill(auxL.begin(), auxL.end(), 0.25f);
+        std::fill(auxR.begin(), auxR.end(), 0.25f);
+        lim.process(mainL.data(), mainR.data(), 64, auxL.data(), auxR.data());
+        lim.reset();
+        std::fill(auxL.begin(), auxL.end(), 0.0f);
+        std::fill(auxR.begin(), auxR.end(), 0.0f);
+        lim.process(mainL.data(), mainR.data(), 128, auxL.data(), auxR.data());
+        float postResetPeak = 0.0f;
+        for (int i = 0; i < 128; ++i)
+            postResetPeak = std::max(postResetPeak, std::max(std::fabs(auxL[size_t(i)]), std::fabs(auxR[size_t(i)])));
+        CHECK(postResetPeak == 0.0f, "SafetyLimiter::reset() clears aux Lookahead ring buffer");
+
+        // Mode toggle Lookahead -> SoftClip -> Lookahead clears stale aux samples
+        std::fill(auxL.begin(), auxL.end(), 0.4f);
+        std::fill(auxR.begin(), auxR.end(), 0.4f);
+        lim.process(mainL.data(), mainR.data(), 64, auxL.data(), auxR.data());
+        lim.setMode(suite::SafetyLimiter::Mode::SoftClip);
+        lim.process(mainL.data(), mainR.data(), 16, auxL.data(), auxR.data());
+        lim.setMode(suite::SafetyLimiter::Mode::Lookahead);
+        std::fill(auxL.begin(), auxL.end(), 0.0f);
+        std::fill(auxR.begin(), auxR.end(), 0.0f);
+        lim.process(mainL.data(), mainR.data(), 128, auxL.data(), auxR.data());
+        float postTogglePeak = 0.0f;
+        for (int i = 0; i < 128; ++i)
+            postTogglePeak = std::max(postTogglePeak, std::max(std::fabs(auxL[size_t(i)]), std::fabs(auxR[size_t(i)])));
+        CHECK(postTogglePeak == 0.0f, "Mode toggle into Lookahead clears stale aux ring samples");
+
+        // Disabling then re-enabling aux clears stale aux samples
+        std::fill(auxL.begin(), auxL.end(), 0.4f);
+        std::fill(auxR.begin(), auxR.end(), 0.4f);
+        lim.process(mainL.data(), mainR.data(), 64, auxL.data(), auxR.data());
+        lim.process(mainL.data(), mainR.data(), 16, nullptr, nullptr);
+        std::fill(auxL.begin(), auxL.end(), 0.0f);
+        std::fill(auxR.begin(), auxR.end(), 0.0f);
+        lim.process(mainL.data(), mainR.data(), 128, auxL.data(), auxR.data());
+        float postReenablePeak = 0.0f;
+        for (int i = 0; i < 128; ++i)
+            postReenablePeak = std::max(postReenablePeak, std::max(std::fabs(auxL[size_t(i)]), std::fabs(auxR[size_t(i)])));
+        CHECK(postReenablePeak == 0.0f, "Re-enabling aux in Lookahead clears stale aux ring samples");
+    }
+
+    // NL3-002 processor-level PDC & multi-bus check
+    {
+        OpenNl3Processor proc;
+        auto layout = proc.getBusesLayout();
+        if (layout.outputBuses.size() > 1)
+            layout.outputBuses.getReference(1) = juce::AudioChannelSet::stereo();
+        const bool layoutOk = proc.setBusesLayout(layout);
+        auto ext = proc.getExtendedSettings();
+        ext.rt.limiterMode = static_cast<int>(suite::SafetyLimiter::Mode::Lookahead);
+        ext.rt.zeroLatencyMode = false;
+        proc.applyExtendedSettings(ext);
+        proc.prepareToPlay(44100.0, 256);
+        CHECK(layoutOk && proc.getLatencySamples() == 64,
+              "OpenNl3Processor enables stereo aux bus and reports 64-sample PDC in Lookahead mode");
+    }
+
+    // NL3-003: Sample-accurate MIDI clock cursor matches identically across 64-, 512-, 919-, 1024-, and 2048-sample blocks
+    auto collectTicks = [](double bpm, double sr, int totalSamples, int blockSize) {
+        std::vector<int> ticks;
+        double phase = 0.0;
+        const double cps = (bpm * 24.0) / (60.0 * sr);
+        int cursor = 0;
+        while (cursor < totalSamples) {
+            const int end = std::min(cursor + blockSize, totalSamples);
+            int rendered = 0;
+            OpenNl3Processor::advanceMidiClockSpan(
+                phase, cps, cursor, end,
+                [&](int start, int count) {
+                    if (count > 0 && start == cursor + rendered) rendered += count;
+                },
+                [&]() { ticks.push_back(cursor + rendered); });
+            if (rendered != end - cursor) ticks.push_back(-1);
+            cursor = end;
+        }
+        return ticks;
+    };
+
+    const auto ref120 = collectTicks(120.0, 44100.0, 4096, 64);
+    const bool match120 = ref120.size() == 4 && ref120[0] == 919 && ref120[1] == 1838 &&
+                          ref120[2] == 2757 && ref120[3] == 3675 &&
+                          collectTicks(120.0, 44100.0, 4096, 512) == ref120 &&
+                          collectTicks(120.0, 44100.0, 4096, 919) == ref120 &&
+                          collectTicks(120.0, 44100.0, 4096, 1024) == ref120 &&
+                          collectTicks(120.0, 44100.0, 4096, 2048) == ref120;
+    CHECK(match120, "120 BPM @ 44.1k MIDI clock ticks match identically across 64/512/919/1024/2048 blocks");
+
+    const auto ref240 = collectTicks(240.0, 44100.0, 4096, 64);
+    const bool match240 = ref240.size() == 8 &&
+                          collectTicks(240.0, 44100.0, 4096, 512) == ref240 &&
+                          collectTicks(240.0, 44100.0, 4096, 1024) == ref240 &&
+                          collectTicks(240.0, 44100.0, 4096, 2048) == ref240;
+    CHECK(match240, "240 BPM @ 44.1k MIDI clock ticks match identically across 64/512/1024/2048 blocks");
+
+    // NL3-003 processor-level playhead transport test (0xFA + expected 0xF8 count + 0xFC)
+    struct FakePlayHead : juce::AudioPlayHead {
+        double bpm = 120.0;
+        bool playing = false;
+        juce::Optional<PositionInfo> getPosition() const override {
+            PositionInfo info;
+            info.setBpm(bpm);
+            info.setIsPlaying(playing);
+            return info;
+        }
+    } ph;
+
+    OpenNl3Processor proc;
+    proc.prepareToPlay(44100.0, 2048);
+    proc.setPlayHead(&ph);
+    const uint32_t rx0 = proc.getUiState().hw.midiRxCount;
+    ph.bpm = 240.0;
+    ph.playing = true;
+    {
+        juce::AudioBuffer<float> buf(2, 2048);
+        buf.clear();
+        juce::MidiBuffer midi;
+        proc.processBlock(buf, midi);
+    }
+    const uint32_t rxPlaying = proc.getUiState().hw.midiRxCount - rx0;
+    ph.playing = false;
+    {
+        juce::AudioBuffer<float> buf(2, 64);
+        buf.clear();
+        juce::MidiBuffer midi;
+        proc.processBlock(buf, midi);
+    }
+    const uint32_t rxStopped = proc.getUiState().hw.midiRxCount - rx0;
+    proc.setPlayHead(nullptr);
+    // 2048 samples @ 240 BPM / 44.1k = 4 ticks (at 460, 919, 1379, 1838) + 1x 0xFA; stop adds 1x 0xFC
+    CHECK(rxPlaying >= 5 && rxStopped == rxPlaying + 1,
+          "processBlock emits 0xFA, due 0xF8 ticks, and 0xFC from host PlayHead");
+}
+
 } // namespace
 
 int main() {
     juce::ScopedJuceInitialiser_GUI gui;
     testBundledPresetBanks();
+    testAuxLookaheadAlignmentAndMidiClock();
     testHoverRepaintGating();
     testMidDragDestructorAndSecondaryClickSafety();
     testEditorQwertyLifecycleAndAspect();
