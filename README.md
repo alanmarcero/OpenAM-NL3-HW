@@ -29,7 +29,7 @@ You can also click **Load ROM** in the top bar or drag and drop a `.zip`, `.exe`
 
 ## Bundled patch banks
 
-OpenAM-NL3-HW embeds two read-only native Nord Lead 3 SysEx banks authored by Alan Marcero (256 programs total) at the top of the Patch Browser — **Alan M: NL3 rev3** (128 programs) and **Alan M: NL2 for NL3** (128 programs). Once your Nord Lead 3 OS v1.20 ROM is loaded, selecting a patch streams that 261-byte dump into the active slot edit buffer without overwriting user Flash banks. See [presets/README.md](presets/README.md) for file sizes and SHA-256 checksums.
+OpenAM-NL3-HW embeds two read-only native Nord Lead 3 SysEx banks authored by Alan Marcero (256 programs total) at the top of the Patch Browser — **Alan M: NL3 rev3** (128 programs) and **Alan M: NL2 for NL3** (128 programs). **Alan M: NL3 rev3** is selected as the primary startup bank (slot 1, `BA Andy Moor`); once your Nord Lead 3 OS v1.20 ROM is loaded, startup and patch selection stream the 261-byte dump into the active slot edit buffer without overwriting user Flash banks. See [presets/README.md](presets/README.md) for file sizes and SHA-256 checksums.
 
 ## Emulated hardware architecture
 
@@ -53,7 +53,7 @@ Click **Silicon** in the top bar to open the collapsible Silicon Hardware Inspec
 
 - Drag vertically or scroll over any of the 26 infinite encoders (hold `Shift` for fine resolution) and the Master Program Dial; double-click analog pots or the Mod Wheel to reset.
 - Click on-panel **SHIFT** to latch (or use top-bar **Init Sound** / **Init FM** buttons) for hardware secondary functions (`Init`, `FM Init`, `Edit`, `Stack`, `Panic`, `Sync`, `KBT Off`, `Osc2Byp`, `Filt.Env`, `Clear`, `Paste`), and click any **MORPH ASSIGN** button (`VEL`, `KBD`, `A.T.`, `WHL`) to latch hardware morph mapping while dragging encoders.
-- Once booted, Slot A initializes automatically via hardware `Shift + Sound` (`Init sound`). Play via MIDI, the velocity-sensitive 49-key keybed (`C2-C6`), QWERTY (`Z-M` = C3-B3, `Q-I` = C4-C5), or the **Audition** chord toggle. Press `Esc` or **Panic** for All Notes Off.
+- On a fresh startup once booted, Slot A initializes and loads `BA Andy Moor` from **Alan M: NL3 rev3** into the active edit buffer (leaving hardware Flash banks untouched; press **Init Sound** or `Shift + Sound` anytime for a plain initialized sawtooth). Play via MIDI, the velocity-sensitive 49-key keybed (`C2-C6`), QWERTY (`Z-M` = C3-B3, `Q-I` = C4-C5), or the **Audition** chord toggle. Press `Esc` or **Panic** for All Notes Off.
 - Click **Import .syx** (or drag and drop a `.syx` patch/bank) to load Nord Lead 3 programs through the MC68331 MIDI UART.
 
 ## Building from source

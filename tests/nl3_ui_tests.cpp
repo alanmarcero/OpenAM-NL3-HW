@@ -304,6 +304,20 @@ void testEditorQwertyLifecycleAndAspect() {
         CHECK(editor.panel().triWindowCount() == 10, "Panel builds 10 2x3 LED windows");
         CHECK(editor.getWidth() == 1280 && editor.getHeight() == 768,
               "Editor opens at 0.80x (1280x768)");
+        juce::String toolbarPatchText;
+        for (int i = 0; i < editor.getNumChildComponents() && toolbarPatchText.isEmpty(); ++i) {
+            auto* child = editor.getChildComponent(i);
+            for (int j = 0; j < child->getNumChildComponents(); ++j) {
+                if (auto* btn = dynamic_cast<juce::TextButton*>(child->getChildComponent(j))) {
+                    if (btn->getTitle() == "Patch Browser") {
+                        toolbarPatchText = btn->getButtonText();
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(toolbarPatchText == "BA Andy Moor  v",
+              "Editor toolbar immediately displays 'BA Andy Moor  v' on startup");
 
         editor.panel().setInspectorVisible(true);
         CHECK(editor.getWidth() == 1280 && editor.getHeight() == 877,
@@ -366,14 +380,70 @@ void testBundledPresetBanks() {
     CHECK(!proc.renameUserPatchBank(id1, "Renamed") && !proc.deleteUserPatchBank(id1),
           "Bundled bank 1 cannot be renamed or deleted");
 
+    CHECK(proc.getNumPrograms() == 128 && proc.getCurrentProgram() == 0
+              && proc.getProgramName(0).contains("BA Andy Moor")
+              && !proc.isPatchDirty() && proc.patchManager().recents().isEmpty(),
+          "Fresh startup selects 'BA Andy Moor' (slot 0 of 128) cleanly without marking recents");
+
     proc.rebuildPatchManagerBanks();
     const auto& after = proc.patchManager().banks();
     CHECK(after.size() >= 2 && after[0].id == id0 && after[1].id == id1,
           "Bundled banks stay at top after rescan");
-    if (!proc.getUiState().hw.romLoaded) {
+    const bool hasRom = proc.getUiState().hw.romLoaded;
+    if (!hasRom) {
         CHECK(!proc.loadPatchRecord(firstPatch) && proc.getUiState().statusToast.isNotEmpty(),
               "Loading bundled patch without ROM fails gracefully with toast");
+    } else {
+        const auto st = proc.getUiState();
+        const juce::String row0(st.hw.lcdRow0);
+        const juce::String row1(st.hw.lcdRow1);
+        CHECK(row0.contains("Bass") && row1.contains("BA And") && row1.contains("Moor"),
+              "Fresh startup with ROM settles OS v1.20 LCD to 'BA Andy Moor'");
     }
+
+    const juce::String secondName = after[0].patches[1].name;
+    proc.setCurrentProgram(1);
+    CHECK(proc.getCurrentProgram() == 1 && proc.getProgramName(1) == secondName,
+          "setCurrentProgram(1) stays in Alan M: NL3 rev3 bank");
+    juce::MemoryBlock bundledState;
+    proc.getStateInformation(bundledState);
+
+    if (hasRom) {
+        CHECK(proc.loadPatchRecord(after[1].patches[0]) && proc.getCurrentProgram() == 0
+                  && proc.getProgramName(0) == "BA Bass 1" && proc.patchManager().recents().isEmpty(),
+              "loadPatchRecord switches to Alan M: NL2 for NL3 without writing recents in tests");
+    }
+
+    proc.selectBankAndProgram(3, 42);
+    CHECK(proc.getProgramName(42) == "B4-043",
+          "selectBankAndProgram(3, 42) switches to 'B4-043'");
+    juce::MemoryBlock flashState;
+    proc.getStateInformation(flashState);
+
+    OpenNl3Processor restored;
+    restored.setStateInformation(flashState.getData(), static_cast<int>(flashState.getSize()));
+    CHECK(restored.getCurrentProgram() == 42 && restored.getProgramName(42) == "B4-043",
+          "Hardware Flash bank 'B4-043' round-trips through state");
+
+    restored.setStateInformation(bundledState.getData(), static_cast<int>(bundledState.getSize()));
+    CHECK(restored.getCurrentProgram() == 1 && restored.getProgramName(1) == secondName,
+          "Bundled bank and slot round-trip through state");
+
+    juce::ValueTree legacy("OpenNL3State");
+    legacy.setProperty("version", 2, nullptr);
+    juce::MemoryBlock legacyState;
+    {
+        juce::MemoryOutputStream mos(legacyState, false);
+        legacy.writeToStream(mos);
+    }
+    restored.setStateInformation(legacyState.getData(), static_cast<int>(legacyState.getSize()));
+    CHECK(restored.getCurrentProgram() == 0 && restored.getProgramName(0) == "B1-001",
+          "Legacy v2 state without activeBankId restores hardware 'B1-001'");
+
+    restored.setStateInformation(bundledState.getData(), static_cast<int>(bundledState.getSize()));
+    restored.triggerInitSound(false);
+    CHECK(restored.getProgramName(0) == "B1-001",
+          "triggerInitSound() clears active bundled bank back to hardware bank");
 }
 
 } // namespace

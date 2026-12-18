@@ -461,6 +461,35 @@ static void testRealRomBootAudioAndPanel(const std::string& romPath) {
     CHECK(snap.allDspsRunning, "All 6 DSP56362s booted and running DO FOREVER");
     CHECK(snap.isLedOn(hw::LED_SLOT_A), "Slot A LED (0x299) illuminated on boot");
 
+    // 0. Verify edit-buffer SysEx (0x20 0x04 0x00) is accepted right after boot via drainMidiIn()
+    {
+        std::ifstream syxIn(std::string(OPENNL3_PRESETS_DIR) + "/Alan_M_NL3_rev3.syx", std::ios::binary);
+        uint8_t frame[261]{};
+        if (syxIn.read(reinterpret_cast<char*>(frame), sizeof(frame))) {
+            frame[4] = 0x20u;
+            frame[5] = 0x04u;
+            frame[6] = 0x00u;
+            board.setTurboMidi(false);
+            board.pushMidiMessage(frame, sizeof(frame));
+            auto d0 = std::chrono::steady_clock::now();
+            const bool drained = board.drainMidiIn(100, 160);
+            auto d1 = std::chrono::steady_clock::now();
+            const double drainWallMs = std::chrono::duration<double, std::milli>(d1 - d0).count();
+            const auto snapSyx = board.captureSnapshot();
+            const auto uf = board.getUserFlash();
+            const bool flashUntouched = std::all_of(uf.begin(), uf.end(), [](uint8_t b) { return b == 0xFFu; });
+            std::cout << "After boot edit-buffer SysEx drain (" << drainWallMs << " ms): drained=" << drained
+                      << " | LCD=[" << snapSyx.lcdRow0 << "] / [" << snapSyx.lcdRow1 << "] | flashEmpty="
+                      << flashUntouched << "\n";
+            CHECK(drained, "drainMidiIn() drained 261-byte edit-buffer SysEx right after boot");
+            CHECK(snapSyx.lcdRow1.find("BA Andy Moor") != std::string::npos ||
+                  snapSyx.lcdRow0.find("BA Andy Moor") != std::string::npos,
+                  "OS v1.20 LCD reflects 'BA Andy Moor' right after boot SysEx");
+            CHECK(flashUntouched, "Edit-buffer SysEx leaves user Flash erased (0xFF)");
+            board.setTurboMidi(true);
+        }
+    }
+
     // 1. Trigger genuine hardware Shift + Sound (BTN 36) -> Init Sound!
     board.triggerInitSound(false);
     auto snapInit = board.captureSnapshot();
