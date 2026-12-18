@@ -188,6 +188,7 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     void timerCallback() override;
     void autoDiscoverAndLoadRom();
+    bool importSysexBytes(const uint8_t* data, size_t size, const juce::String& label);
     void saveRomPathConfig(const juce::String& path);
     juce::File getRomConfigFile() const;
     void enqueueCmd(const PendingCmd& cmd) noexcept;

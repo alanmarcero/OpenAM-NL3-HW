@@ -44,6 +44,7 @@ option(OPENNL3_BUILD_TESTS "Build standalone hardware unit & ROM tests" ON)
 if(OPENNL3_BUILD_TESTS)
     add_executable(nl3_tests tests/nl3_tests.cpp)
     target_link_libraries(nl3_tests PRIVATE nl3_core)
+    target_compile_definitions(nl3_tests PRIVATE OPENNL3_PRESETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/presets")
     add_test(NAME nl3_tests COMMAND nl3_tests)
 endif()
 
@@ -98,6 +99,13 @@ if(OPENNL3_BUILD_PLUGIN)
             fonts/Jost-SemiBold.ttf
             fonts/Michroma-Regular.ttf)
 
+    juce_add_binary_data(OpenNL3Presets
+        NAMESPACE nl3presets
+        HEADER_NAME Nl3Presets.h
+        SOURCES
+            presets/Alan_M_NL3_rev3.syx
+            presets/Alan_M_NL2_for_NL3.syx)
+
     set(OPENNL3_PLUGIN_SOURCES
         src/PluginProcessor.cpp
         src/PluginEditor.cpp
@@ -117,6 +125,7 @@ if(OPENNL3_BUILD_PLUGIN)
         PRIVATE
             nl3_core
             OpenNL3Fonts
+            OpenNL3Presets
             juce::juce_audio_utils
             juce::juce_gui_extra
         PUBLIC
@@ -143,6 +152,7 @@ if(OPENNL3_BUILD_PLUGIN)
         target_link_libraries(OpenNL3Shot PRIVATE
             nl3_core
             OpenNL3Fonts
+            OpenNL3Presets
             juce::juce_audio_utils
             juce::juce_gui_extra
             juce::juce_recommended_config_flags)
@@ -163,6 +173,7 @@ if(OPENNL3_BUILD_PLUGIN)
         target_link_libraries(nl3_ui_tests PRIVATE
             nl3_core
             OpenNL3Fonts
+            OpenNL3Presets
             juce::juce_audio_utils
             juce::juce_gui_extra
             juce::juce_recommended_config_flags)

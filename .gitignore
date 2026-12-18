@@ -10,6 +10,7 @@ build-*/
 *.bin
 *.rom
 *.syx
+!presets/*.syx
 *.zip
 !docs/screenshots/*.png
 .DS_Store

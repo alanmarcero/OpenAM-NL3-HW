@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "Nl3Presets.h"
 
 #include <algorithm>
 #include <chrono>
@@ -73,6 +74,57 @@ void computeFileChecksums(const juce::File& file, std::string& shaHexOut, uint32
     const size_t n = mb.getSize();
     shaHexOut = suite::sha256Hex(bytes, n);
     crcOut = suite::crc32(bytes, n);
+}
+
+constexpr size_t kNl3SyxFrameSize = 261;
+constexpr size_t kNl3SyxProgramsPerBank = 128;
+constexpr size_t kNl3SyxNameOffset = 7;
+constexpr size_t kNl3SyxNameLength = 16;
+
+struct BundledBankDef {
+    const char* id;
+    const char* name;
+    const char* data;
+    int size;
+};
+
+const std::array<BundledBankDef, 2>& bundledBanks() noexcept {
+    static const std::array<BundledBankDef, 2> kBanks = {{
+        { "bundled_alan_nl3_rev3",    "Alan M: NL3 rev3",    nl3presets::Alan_M_NL3_rev3_syx,    nl3presets::Alan_M_NL3_rev3_syxSize },
+        { "bundled_alan_nl2_for_nl3", "Alan M: NL2 for NL3", nl3presets::Alan_M_NL2_for_NL3_syx, nl3presets::Alan_M_NL2_for_NL3_syxSize },
+    }};
+    return kBanks;
+}
+
+const uint8_t* bundledPatchFrame(const BundledBankDef& bank, size_t slot) noexcept {
+    if (bank.data == nullptr || bank.size <= 0 || slot >= kNl3SyxProgramsPerBank)
+        return nullptr;
+    const size_t offset = slot * kNl3SyxFrameSize;
+    if (offset + kNl3SyxFrameSize > static_cast<size_t>(bank.size))
+        return nullptr;
+    const auto* frame = reinterpret_cast<const uint8_t*>(bank.data) + offset;
+    if (frame[0] != 0xF0u || frame[kNl3SyxFrameSize - 1] != 0xF7u)
+        return nullptr;
+    return frame;
+}
+
+const uint8_t* findBundledPatchFrame(const juce::String& bankId, int slotIndex) {
+    if (slotIndex < 0) return nullptr;
+    for (const auto& bank : bundledBanks()) {
+        if (bankId == bank.id)
+            return bundledPatchFrame(bank, static_cast<size_t>(slotIndex));
+    }
+    return nullptr;
+}
+
+juce::String readNl3PatchName(const uint8_t* frame) {
+    char buf[kNl3SyxNameLength + 1]{};
+    for (size_t i = 0; i < kNl3SyxNameLength; ++i) {
+        const uint8_t ch = frame[kNl3SyxNameOffset + i];
+        if (ch == 0u) break;
+        buf[i] = (ch >= 0x20u && ch <= 0x7Eu) ? static_cast<char>(ch) : ' ';
+    }
+    return juce::String(buf).trim();
 }
 
 } // namespace
@@ -262,9 +314,8 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath)
     return ok;
 }
 
-bool OpenNl3Processor::importSysexFromFile(const juce::File& file) {
-    juce::MemoryBlock mb;
-    if (!file.loadFileAsData(mb) || mb.getSize() < 4) {
+bool OpenNl3Processor::importSysexBytes(const uint8_t* data, size_t size, const juce::String& label) {
+    if (data == nullptr || size < 4) {
         std::lock_guard<std::mutex> lk(boardMutex_);
         setToastLocked("Invalid SysEx file");
         publishSnapshotLocked();
@@ -278,12 +329,18 @@ bool OpenNl3Processor::importSysexFromFile(const juce::File& file) {
         return false;
     }
 
-    const auto* bytes = static_cast<const uint8_t*>(mb.getData());
-    board_.pushMidiMessage(bytes, mb.getSize());
-    setToastLocked("Streaming SysEx: " + file.getFileName() + " (" + juce::String(mb.getSize()) + " bytes)");
+    board_.pushMidiMessage(data, size);
+    setToastLocked("Streaming SysEx: " + label + " (" + juce::String(size) + " bytes)");
     publishSnapshotLocked();
     lastSession_.markDirty();
     return true;
+}
+
+bool OpenNl3Processor::importSysexFromFile(const juce::File& file) {
+    juce::MemoryBlock mb;
+    if (!file.loadFileAsData(mb))
+        return importSysexBytes(nullptr, 0, file.getFileName());
+    return importSysexBytes(static_cast<const uint8_t*>(mb.getData()), mb.getSize(), file.getFileName());
 }
 
 bool OpenNl3Processor::exportSysexDump(const juce::File& file) {
@@ -1456,6 +1513,35 @@ void OpenNl3Processor::applyExtendedSettings(const suite::ExtendedSettings& next
 
 void OpenNl3Processor::rebuildPatchManagerBanks() {
     std::vector<suite::BankRecord> banks;
+    int nextBankIdx = 0;
+
+    const auto& bundled = bundledBanks();
+    for (size_t bi = 0; bi < bundled.size(); ++bi) {
+        const auto& def = bundled[bi];
+        suite::BankRecord br;
+        br.id = def.id;
+        br.name = def.name;
+        br.kind = suite::BankKind::Factory;
+        br.readOnly = true;
+        br.originalIndex = nextBankIdx++;
+        br.patches.reserve(kNl3SyxProgramsPerBank);
+
+        for (size_t p = 0; p < kNl3SyxProgramsPerBank; ++p) {
+            const uint8_t* frame = bundledPatchFrame(def, p);
+            if (frame == nullptr) break;
+            suite::PatchRecord pr;
+            pr.uri = br.id + ":" + juce::String(static_cast<int>(p));
+            pr.bankId = br.id;
+            pr.bankIndex = static_cast<int>(bi);
+            pr.slotIndex = static_cast<int>(p);
+            pr.name = readNl3PatchName(frame);
+            pr.stdCategory = suite::mapNativeCategoryToStandard({}, pr.name);
+            pr.readOnly = true;
+            pr.contentHash = suite::fnv1a64(frame, kNl3SyxFrameSize);
+            br.patches.push_back(std::move(pr));
+        }
+        banks.push_back(std::move(br));
+    }
 
     // 8 Hardware Flash Banks (B1..B8 x 128 programs = 1024 hardware slots)
     for (int b = 0; b < 8; ++b) {
@@ -1464,7 +1550,7 @@ void OpenNl3Processor::rebuildPatchManagerBanks() {
         br.name = "Hardware Bank " + juce::String(b + 1);
         br.kind = suite::BankKind::HardwareRom;
         br.readOnly = true;
-        br.originalIndex = b;
+        br.originalIndex = nextBankIdx++;
 
         for (int p = 0; p < 128; ++p) {
             suite::PatchRecord pr;
@@ -1514,16 +1600,15 @@ void OpenNl3Processor::rebuildPatchManagerBanks() {
         banks.push_back(std::move(ub));
     };
 
-    scanFolder("user_default", "User Patches", 8, userBanksRoot_.getChildFile("User Patches"));
+    scanFolder("user_default", "User Patches", nextBankIdx++, userBanksRoot_.getChildFile("User Patches"));
 
     if (userBanksRoot_.isDirectory()) {
         juce::Array<juce::File> dirs;
         userBanksRoot_.findChildFiles(dirs, juce::File::findDirectories, false);
         dirs.sort();
-        int idx = 9;
         for (const auto& d : dirs) {
             if (d.getFileName() == "User Patches") continue;
-            scanFolder("user_" + d.getFileName(), d.getFileName(), idx++, d);
+            scanFolder("user_" + d.getFileName(), d.getFileName(), nextBankIdx++, d);
         }
     }
 
@@ -1531,6 +1616,21 @@ void OpenNl3Processor::rebuildPatchManagerBanks() {
 }
 
 bool OpenNl3Processor::loadPatchRecord(const suite::PatchRecord& rec) {
+    if (rec.bankId.startsWith("bundled_")) {
+        const uint8_t* src = findBundledPatchFrame(rec.bankId, rec.slotIndex);
+        if (src == nullptr) return false;
+        std::array<uint8_t, kNl3SyxFrameSize> frame{};
+        std::memcpy(frame.data(), src, frame.size());
+        // Retarget memory-location dump (0x21) to active-slot edit buffer (0x20, 0x04) so user Flash stays intact;
+        // NL3's checksum only covers the packed payload (bytes 41..259).
+        frame[4] = 0x20u;
+        frame[5] = 0x04u;
+        frame[6] = 0x00u;
+        if (!importSysexBytes(frame.data(), frame.size(), rec.name)) return false;
+        patchDirty_.store(false, std::memory_order_relaxed);
+        patchManager_.recordRecent(rec.uri);
+        return true;
+    }
     if (rec.bankId.startsWith("flash_bank_")) {
         selectBankAndProgram(rec.bankIndex, rec.slotIndex);
         patchManager_.recordRecent(rec.uri);

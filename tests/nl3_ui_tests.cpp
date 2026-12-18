@@ -342,10 +342,45 @@ void testEditorQwertyLifecycleAndAspect() {
     CHECK(!proc.getUiState().heldNotes[64], "~OpenNl3Editor releases held QWERTY E4");
 }
 
+void testBundledPresetBanks() {
+    std::cout << "\n=== Bundled Preset Banks ===\n";
+    OpenNl3Processor proc;
+    const auto& banks = proc.patchManager().banks();
+    CHECK(banks.size() >= 2, "At least 2 bundled banks registered");
+    if (banks.size() < 2) return;
+
+    CHECK(banks[0].name == "Alan M: NL3 rev3" && banks[0].readOnly && banks[0].patches.size() == 128,
+          "Bank 0 is read-only 'Alan M: NL3 rev3' (128 patches)");
+    CHECK(banks[1].name == "Alan M: NL2 for NL3" && banks[1].readOnly && banks[1].patches.size() == 128,
+          "Bank 1 is read-only 'Alan M: NL2 for NL3' (128 patches)");
+    if (banks[0].patches.empty() || banks[1].patches.empty()) return;
+
+    CHECK(banks[0].patches[0].name == "BA Andy Moor", "Bank 0 slot 0 name decoded and trimmed");
+    CHECK(banks[1].patches[0].name == "BA Bass 1", "Bank 1 slot 0 name decoded and trimmed");
+
+    const juce::String id0 = banks[0].id;
+    const juce::String id1 = banks[1].id;
+    const suite::PatchRecord firstPatch = banks[0].patches[0];
+    CHECK(!proc.renameUserPatchBank(id0, "Renamed") && !proc.deleteUserPatchBank(id0),
+          "Bundled bank 0 cannot be renamed or deleted");
+    CHECK(!proc.renameUserPatchBank(id1, "Renamed") && !proc.deleteUserPatchBank(id1),
+          "Bundled bank 1 cannot be renamed or deleted");
+
+    proc.rebuildPatchManagerBanks();
+    const auto& after = proc.patchManager().banks();
+    CHECK(after.size() >= 2 && after[0].id == id0 && after[1].id == id1,
+          "Bundled banks stay at top after rescan");
+    if (!proc.getUiState().hw.romLoaded) {
+        CHECK(!proc.loadPatchRecord(firstPatch) && proc.getUiState().statusToast.isNotEmpty(),
+              "Loading bundled patch without ROM fails gracefully with toast");
+    }
+}
+
 } // namespace
 
 int main() {
     juce::ScopedJuceInitialiser_GUI gui;
+    testBundledPresetBanks();
     testHoverRepaintGating();
     testMidDragDestructorAndSecondaryClickSafety();
     testEditorQwertyLifecycleAndAspect();
