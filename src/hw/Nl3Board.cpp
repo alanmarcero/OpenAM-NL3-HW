@@ -971,6 +971,7 @@ void Nl3Board::stepNativeSamplePair() {
     static constexpr std::array<std::array<int32_t, 4>, 2> kZeroFrames{};
 
     uint8_t activeMask = 0;
+    uint8_t hi08PendingMask = 0;
     // Load each DSP's upstream RX frames from the previous ESAI TDM shift stage
     dsps[5].audio.rxFrames = kZeroFrames;
     for (int i = 4; i >= 0; --i) {
@@ -979,7 +980,10 @@ void Nl3Board::stepNativeSamplePair() {
 
     for (int i = 1; i < 6; ++i) {
         Dsp56362& d = dsps[size_t(i)];
-        if (d.runningMainLoop && d.silentPairs >= kIdleThresholdPairs) {
+        if (d.hi08.hrxFull || d.hi08.htxFull) {
+            hi08PendingMask |= static_cast<uint8_t>(1u << i);
+        }
+        if (d.canIdleSkip()) {
             d.audio.txFrames = d.audio.rxFrames;
         } else {
             activeMask |= static_cast<uint8_t>(1u << i);
@@ -997,32 +1001,26 @@ void Nl3Board::stepNativeSamplePair() {
             }
         }
         dsps[0].runOneAudioPair();
-        for (int i = 1; i < 6; ++i) {
-            if (activeMask & (1u << i)) {
-                Dsp56362& d = dsps[size_t(i)];
-                uint32_t voiceOr = d.xMem[0x14] | d.xMem[0x15] | d.xMem[0x16] | d.xMem[0x17];
-                if (voiceOr == 0 && d.runningMainLoop) {
-                    if (d.silentPairs < kIdleThresholdPairs) ++d.silentPairs;
-                } else {
-                    d.silentPairs = 0;
-                }
-            }
-        }
     } else {
         if (!workerPool) {
             workerPool = std::make_unique<DspWorkerPool>(this);
             if (inAudioBlock) workerPool->beginAudioBlock();
         }
         workerPool->runSlavesAndDsp0(activeMask);
+    }
+
+    if (activeMask != 0) {
         for (int i = 1; i < 6; ++i) {
-            if (activeMask & (1u << i)) {
-                Dsp56362& d = dsps[size_t(i)];
-                uint32_t voiceOr = d.xMem[0x14] | d.xMem[0x15] | d.xMem[0x16] | d.xMem[0x17];
-                if (voiceOr == 0 && d.runningMainLoop) {
-                    if (d.silentPairs < kIdleThresholdPairs) ++d.silentPairs;
-                } else {
-                    d.silentPairs = 0;
-                }
+            if ((activeMask & (1u << i)) == 0) continue;
+            Dsp56362& d = dsps[size_t(i)];
+            const uint32_t voiceOr = d.xMem[0x14] | d.xMem[0x15] | d.xMem[0x16] | d.xMem[0x17];
+            const bool busy = !d.runningMainLoop || voiceOr != 0 ||
+                              (hi08PendingMask & (1u << i)) != 0 ||
+                              d.hi08.hrxFull || d.hi08.htxFull || d.hasActiveSynthVoice();
+            if (busy) {
+                d.silentPairs = 0;
+            } else if (d.silentPairs < kIdleThresholdPairs) {
+                ++d.silentPairs;
             }
         }
     }
@@ -1122,7 +1120,7 @@ void Nl3Board::processAudio4(float* outA, float* outB, float* outC, float* outD,
     bool wokePool = false;
     if (multicoreEnabled && workerPool) {
         for (int i = 1; i < 6; ++i) {
-            if (!dsps[size_t(i)].runningMainLoop || dsps[size_t(i)].silentPairs < Dsp56362::kIdleThresholdPairs) {
+            if (!dsps[size_t(i)].canIdleSkip()) {
                 workerPool->beginAudioBlock();
                 wokePool = true;
                 break;

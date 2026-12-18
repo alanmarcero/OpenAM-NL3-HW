@@ -235,9 +235,29 @@ public:
 
     static constexpr uint32_t kIdleThresholdPairs = 512u;
     void wakeFromHost() {
-        // If already idle, wake for 64 pairs (~3 ms) — enough for any voice start to produce non-zero voiceOr!
-        // Active DSPs (silentPairs < 448) stay fully awake.
-        if (silentPairs > kIdleThresholdPairs - 64u) silentPairs = kIdleThresholdPairs - 64u;
+        silentPairs = 0;
+    }
+    bool hasActiveSynthVoice() const {
+        if (pMem.size() < 0x01A7u || xMem.size() < 0x01FEu || yMem.size() < 0x02FCu) return true;
+        // OS v1.20 DSP1..4 (P:$01A2) and DSP5 (P:$01A1) invoke P:$0300 with R1=$0200 (stride $51),
+        // R4=$0180 (stride $20): Y:$0208+v*$51 is $FFFFFE when idle/released, while X:$019C/$019D
+        // hold the filter and amp envelope levels across sustain and release tails.
+        const auto matchLoopArgs = [&](uint32_t base) {
+            return pMem[base] == 0x61F400u && pMem[base + 1] == 0x000200u &&
+                   pMem[base + 2] == 0x64F400u && pMem[base + 3] == 0x000180u &&
+                   pMem[base + 4] == 0x0D0300u;
+        };
+        if (!matchLoopArgs(0x01A2u) && !matchLoopArgs(0x01A1u)) return true;
+        for (uint32_t v = 0; v < 4; ++v) {
+            if (yMem[0x0208u + v * 0x51u] != 0xFFFFFEu) return true;
+            if ((xMem[0x019Cu + v * 0x20u] | xMem[0x019Du + v * 0x20u]) != 0u) return true;
+        }
+        return false;
+    }
+    bool canIdleSkip() const {
+        if (!runningMainLoop || silentPairs < kIdleThresholdPairs) return false;
+        if (hi08.hrxFull || hi08.htxFull) return false;
+        return !hasActiveSynthVoice();
     }
 
     Dsp56362();

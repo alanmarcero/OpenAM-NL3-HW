@@ -41,10 +41,13 @@ public:
     {
         ringL_.fill(0.0f);
         ringR_.fill(0.0f);
+        auxRingL_.fill(0.0f);
+        auxRingR_.fill(0.0f);
         peakRing_.fill(0.0f);
         ringPos_ = 0;
         envGain_ = 1.0f;
         prevMode_ = Mode::Off;
+        prevHadAux_ = false;
         masterGainSmooth_ = targetMasterGain();
         grDb_.store(0.0f, std::memory_order_relaxed);
         peakL_.store(0.0f, std::memory_order_relaxed);
@@ -97,7 +100,9 @@ public:
     void clearClip() noexcept { clipHold_.store(false, std::memory_order_relaxed); }
 
     // Audio thread only: zero allocations, lock-free. right may equal left for mono buffers.
-    void process(float *left, float *right, int numSamples) noexcept
+    // Optional auxLeft/auxRight receive matching Lookahead delay only so Aux stems stay dry and PDC-aligned.
+    void process(float *left, float *right, int numSamples,
+                 float *auxLeft = nullptr, float *auxRight = nullptr) noexcept
     {
         if (left == nullptr || numSamples <= 0)
             return;
@@ -105,13 +110,24 @@ public:
             right = left;
 
         const bool stereo = (right != left);
+        const bool hasAux = (auxLeft != nullptr || auxRight != nullptr);
         const Mode activeMode = mode();
         if (activeMode == Mode::Lookahead && prevMode_ != Mode::Lookahead) {
             ringL_.fill(0.0f);
             ringR_.fill(0.0f);
+            auxRingL_.fill(0.0f);
+            auxRingR_.fill(0.0f);
             peakRing_.fill(0.0f);
             ringPos_ = 0;
             envGain_ = 1.0f;
+            prevHadAux_ = false;
+        }
+        if (activeMode == Mode::Lookahead) {
+            if (hasAux && !prevHadAux_) {
+                auxRingL_.fill(0.0f);
+                auxRingR_.fill(0.0f);
+            }
+            prevHadAux_ = hasAux;
         }
         prevMode_ = activeMode;
         const float targetGain = targetMasterGain();
@@ -166,6 +182,16 @@ public:
                 const int readPos = (ringPos_ - kLookaheadSamples) & kRingMask;
                 l = std::clamp(ringL_[static_cast<size_t>(readPos)] * g, -ceilingLin, ceilingLin);
                 r = stereo ? std::clamp(ringR_[static_cast<size_t>(readPos)] * g, -ceilingLin, ceilingLin) : l;
+                if (hasAux) {
+                    if (auxLeft != nullptr) {
+                        auxRingL_[static_cast<size_t>(ringPos_)] = sanitize(auxLeft[i]);
+                        auxLeft[i] = auxRingL_[static_cast<size_t>(readPos)];
+                    }
+                    if (auxRight != nullptr) {
+                        auxRingR_[static_cast<size_t>(ringPos_)] = sanitize(auxRight[i]);
+                        auxRight[i] = auxRingR_[static_cast<size_t>(readPos)];
+                    }
+                }
                 ringPos_ = (ringPos_ + 1) & kRingMask;
             }
 
@@ -211,9 +237,12 @@ private:
 
     std::array<float, kRingSize> ringL_{};
     std::array<float, kRingSize> ringR_{};
+    std::array<float, kRingSize> auxRingL_{};
+    std::array<float, kRingSize> auxRingR_{};
     std::array<float, kRingSize> peakRing_{};
     int ringPos_ = 0;
     Mode prevMode_ = Mode::Off;
+    bool prevHadAux_ = false;
 
     std::atomic<int> mode_{static_cast<int>(Mode::SoftClip)};
     std::atomic<float> masterDb_{0.0f};
