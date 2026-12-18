@@ -27,6 +27,10 @@ On startup, OpenAM-NL3-HW automatically searches:
 
 You can also click **Load ROM** in the top bar or drag and drop a `.zip`, `.exe`, or `.bin` onto the plugin window.
 
+## Bundled patch banks
+
+OpenAM-NL3-HW embeds two read-only native Nord Lead 3 SysEx banks authored by Alan Marcero (256 programs total) at the top of the Patch Browser — **Alan M: NL3 rev3** (128 programs) and **Alan M: NL2 for NL3** (128 programs). Once your Nord Lead 3 OS v1.20 ROM is loaded, selecting a patch streams that 261-byte dump into the active slot edit buffer without overwriting user Flash banks. See [presets/README.md](presets/README.md) for file sizes and SHA-256 checksums.
+
 ## Emulated hardware architecture
 
 | Silicon component | Emulation details |

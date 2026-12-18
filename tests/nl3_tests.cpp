@@ -7,11 +7,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
 
 using namespace nl3;
+
+#ifndef OPENNL3_PRESETS_DIR
+#define OPENNL3_PRESETS_DIR "presets"
+#endif
 
 static int gFailures = 0;
 
@@ -656,9 +661,45 @@ static void testRealRomBootAudioAndPanel(const std::string& romPath) {
     }
 }
 
+static void testBundledPresetBank(const char* filename) {
+    constexpr size_t kFrameSize = 261;
+    constexpr size_t kPrograms = 128;
+    constexpr size_t kExpectedSize = kPrograms * kFrameSize;
+    const std::string path = std::string(OPENNL3_PRESETS_DIR) + "/" + filename;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff rawSize = in ? static_cast<std::streamoff>(in.tellg()) : std::streamoff{ -1 };
+    std::vector<uint8_t> data(rawSize > 0 ? static_cast<size_t>(rawSize) : 0);
+    if (rawSize > 0) {
+        in.seekg(0);
+        in.read(reinterpret_cast<char*>(data.data()), rawSize);
+    }
+    const std::string label(filename);
+    const bool readOk = static_cast<bool>(in) && data.size() == kExpectedSize;
+    CHECK(readOk, label + " is 33,408 bytes (128 x 261)");
+    if (!readOk) return;
+
+    bool framingOk = true;
+    bool interiorOk = true;
+    for (size_t i = 0; i < kPrograms; ++i) {
+        const uint8_t* frame = data.data() + i * kFrameSize;
+        framingOk = framingOk && frame[0] == 0xF0u && frame[kFrameSize - 1] == 0xF7u;
+        interiorOk = interiorOk && std::none_of(frame + 1, frame + kFrameSize - 1,
+                                                [](uint8_t b) { return b >= 0x80u; });
+    }
+    CHECK(framingOk, label + " has valid F0..F7 framing on all 128 frames");
+    CHECK(interiorOk, label + " has zero interior bytes >= 0x80");
+}
+
+static void testBundledPresetBanks() {
+    std::cout << "\n=== Bundled Preset Bank SysEx Validation ===\n";
+    testBundledPresetBank("Alan_M_NL3_rev3.syx");
+    testBundledPresetBank("Alan_M_NL2_for_NL3.syx");
+}
+
 int main(int argc, char** argv) {
     testCpu68331();
     testDsp56362();
+    testBundledPresetBanks();
 
     std::string romPath = (argc > 1) ? argv[1] : Nl3RomLoader::findDefaultRomPath();
     if (!romPath.empty()) {
