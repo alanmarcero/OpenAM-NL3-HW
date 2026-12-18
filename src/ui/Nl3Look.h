@@ -88,6 +88,14 @@ juce::Font makeFont(Face face, float heightPx, float tracking = 0.0f);
 // Return 5x8 HD44780 dot-matrix glyph (8 rows, bits 4..0 = cols 0..4)
 std::array<uint8_t, 8> getHd44780Glyph(uint8_t ch, const std::array<uint8_t, 64>& cgram);
 
+enum class BloomTint { Red, Green, Amber, Lcd };
+
+// Convolved point-spread bloom, blitted over LEDs, the LCD, and the pitch window.
+void paintLedBloom(juce::Graphics& g, float cx, float cy, float diameter, BloomTint tint, float alpha = 1.0f);
+// Top-left satin, edge falloff, and an optional powder-coat brush.
+void shadeSurface(juce::Graphics& g, juce::Rectangle<float> bounds, bool powderBrush = false);
+void paintCapCatchlight(juce::Graphics& g, float cx, float cy, float radius);
+
 // Structural surfaces & hardware framing
 void drawPowderCoatedRed(juce::Graphics& g, juce::Rectangle<float> bounds);
 void drawWoodEndCheek(juce::Graphics& g, juce::Rectangle<float> bounds, bool isLeft);
