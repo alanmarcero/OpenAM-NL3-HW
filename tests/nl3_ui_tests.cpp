@@ -2,8 +2,10 @@
 #include "PluginProcessor.h"
 
 #include <cmath>
+#include <future>
 #include <iostream>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -610,12 +612,64 @@ void testAuxLookaheadAlignmentAndMidiClock() {
           "processBlock emits 0xFA, due 0xF8 ticks, and 0xFC from host PlayHead");
 }
 
+// Returns the output peak of numBlocks blocks. The first block gets first.
+float pumpPeak(OpenNl3Processor& proc, int numBlocks, const juce::MidiBuffer& first = {}) {
+    juce::AudioBuffer<float> buf(2, 256);
+    float peak = 0.0f;
+    for (int i = 0; i < numBlocks; ++i) {
+        buf.clear();
+        juce::MidiBuffer midi;
+        if (i == 0) midi = first;
+        proc.processBlock(buf, midi);
+        peak = std::max(peak, buf.getMagnitude(0, 256));
+    }
+    return peak;
+}
+
+void testStuckNotes() {
+    std::cout << "\n=== Stuck Notes ===\n";
+    OpenNl3Processor proc;
+    if (!proc.getUiState().hw.romLoaded) {
+        std::cout << "[SKIP] Stuck-note checks need the Nord Lead 3 OS ROM\n";
+        return;
+    }
+    proc.setPlayConfigDetails(0, 2, 44100.0, 256);
+    proc.prepareToPlay(44100.0, 256);
+    juce::MidiBuffer on;
+    on.addEvent(juce::MidiMessage::noteOn(1, 60, juce::uint8(100)), 7);
+    juce::MidiBuffer off;
+    off.addEvent(juce::MidiMessage::noteOff(1, 60), 7);
+
+    // A block that misses the board lock keeps its note-off.
+    const float lockPlayed = pumpPeak(proc, 40, on);
+    {
+        std::promise<void> locked;
+        std::promise<void> unlock;
+        std::thread holder([&]() {
+            auto lk = proc.acquireBoardLockForTest();
+            locked.set_value();
+            unlock.get_future().wait();
+        });
+        locked.get_future().wait();
+        juce::AudioBuffer<float> buf(2, 256);
+        juce::MidiBuffer midi(off);
+        proc.processBlock(buf, midi);
+        unlock.set_value();
+        holder.join();
+    }
+    pumpPeak(proc, 2 * 44100 / 256);
+    const float lockTail = pumpPeak(proc, 22050 / 256);
+    std::cout << "    note-off while the board lock is busy: played peak " << lockPlayed << ", tail peak " << lockTail << "\n";
+    CHECK(lockPlayed > 0.01f && lockTail < 1e-4f, "A note-off sent while the board lock is busy still releases the note");
+}
+
 } // namespace
 
 int main() {
     juce::ScopedJuceInitialiser_GUI gui;
     testBundledPresetBanks();
     testAuxLookaheadAlignmentAndMidiClock();
+    testStuckNotes();
     testHoverRepaintGating();
     testMidDragDestructorAndSecondaryClickSafety();
     testEditorQwertyLifecycleAndAspect();
