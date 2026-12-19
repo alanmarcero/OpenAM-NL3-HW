@@ -131,6 +131,7 @@ public:
 
     // Shared Suite API
     UiState getUiState() const;
+    std::unique_lock<std::mutex> acquireBoardLockForTest() { return std::unique_lock<std::mutex>(boardMutex_); }
     bool isPanelButtonDown(int hwBtnId) const;
     suite::HardwareRomInfo buildHardwareRomInfo() const;
     juce::AudioProcessorValueTreeState& apvts() { return apvts_; }
@@ -259,6 +260,7 @@ private:
     juce::MemoryBlock clipboardBlock_;
 
     suite::SpscRing<PendingCmd, 512> cmdFifo_;
+    juce::MidiBuffer deferredMidi_; // MIDI of a block that missed boardMutex_
     mutable suite::TripleBuffer<UiStatePod> snapPodBuf_;
     std::array<std::atomic<bool>, 80> btnDownAtomic_{};
 
