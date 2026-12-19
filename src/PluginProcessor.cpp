@@ -1014,8 +1014,20 @@ double OpenNl3Processor::updateMidiClockTransportLocked(double bpm, bool playing
     return (safeBpm * 24.0) / (60.0 * safeSr);
 }
 
+// A host bypass drops MIDI and its note-offs. The first bypassed block queues a release of every tracked note and the pedal.
+void OpenNl3Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+    std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
+    if (!bypassed_ && lk.owns_lock()) {
+        releaseTrackedNotesLocked(-1);
+        board_.setSustainPedal(false);
+        bypassed_ = true;
+    }
+    buffer.clear();
+}
+
 void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
     juce::ScopedNoDenormals noDenormals;
+    bypassed_ = false;
     const auto t0 = std::chrono::steady_clock::now();
 
     const int numSamples = buffer.getNumSamples();
