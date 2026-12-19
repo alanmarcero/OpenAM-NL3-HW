@@ -81,6 +81,7 @@ public:
     void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -271,6 +272,7 @@ private:
     char statusToastBuf_[128]{};
     int toastFramesRemaining_ = 0;
     bool auditionDown_ = false;
+    bool bypassed_ = false; // set when a bypassed block queued the release; processBlock clears it
     std::array<bool, 128> heldNotes_{};
     std::array<uint64_t, 16> activeNotesChLo_{};
     std::array<uint64_t, 16> activeNotesChHi_{};
