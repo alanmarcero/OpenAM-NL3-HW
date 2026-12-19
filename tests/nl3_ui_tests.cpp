@@ -673,6 +673,18 @@ void testStuckNotes() {
     const float emptyTail = pumpPeak(proc, 22050 / 256);
     std::cout << "    note-off in a zero-sample block: tail peak " << emptyTail << "\n";
     CHECK(emptyTail < 1e-4f, "A note-off in a zero-sample block still releases the note");
+
+    proc.reset();
+    pumpPeak(proc, 40, on);
+    {
+        juce::AudioBuffer<float> buf(2, 256);
+        juce::MidiBuffer midi(off);
+        proc.processBlockBypassed(buf, midi);
+    }
+    pumpPeak(proc, 2 * 44100 / 256);
+    const float bypassTail = pumpPeak(proc, 22050 / 256);
+    std::cout << "    note-off during a host bypass: tail peak " << bypassTail << "\n";
+    CHECK(bypassTail < 1e-4f, "A note-off sent during a host bypass still releases the note");
 }
 
 } // namespace
