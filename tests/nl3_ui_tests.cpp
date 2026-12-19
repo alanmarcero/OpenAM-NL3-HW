@@ -661,6 +661,18 @@ void testStuckNotes() {
     const float lockTail = pumpPeak(proc, 22050 / 256);
     std::cout << "    note-off while the board lock is busy: played peak " << lockPlayed << ", tail peak " << lockTail << "\n";
     CHECK(lockPlayed > 0.01f && lockTail < 1e-4f, "A note-off sent while the board lock is busy still releases the note");
+
+    proc.reset();
+    pumpPeak(proc, 40, on);
+    {
+        juce::AudioBuffer<float> empty(2, 0);
+        juce::MidiBuffer midi(off);
+        proc.processBlock(empty, midi);
+    }
+    pumpPeak(proc, 2 * 44100 / 256);
+    const float emptyTail = pumpPeak(proc, 22050 / 256);
+    std::cout << "    note-off in a zero-sample block: tail peak " << emptyTail << "\n";
+    CHECK(emptyTail < 1e-4f, "A note-off in a zero-sample block still releases the note");
 }
 
 } // namespace

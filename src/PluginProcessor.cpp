@@ -1021,6 +1021,7 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     const int numSamples = buffer.getNumSamples();
     const int totalBufCh = buffer.getNumChannels();
     if (totalBufCh <= 0 || numSamples <= 0) {
+        for (const auto metadata : midiMessages) deferredMidi_.addEvent(metadata.data, metadata.numBytes, 0);
         buffer.clear();
         return;
     }
