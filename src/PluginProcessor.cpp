@@ -458,6 +458,7 @@ void OpenNl3Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
         hostWasPlaying_ = false;
         publishSnapshotLocked();
     }
+    deferredMidi_.ensureSize(4096);
     setLatencySamples(latency);
 }
 
@@ -1047,6 +1048,8 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     // Lock-free audio path: try_to_lock avoids blocking if an offline ROM/state load holds boardMutex_
     std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
     if (!lk.owns_lock()) {
+        // A lost note-off leaves the note on, so the next block plays this MIDI.
+        for (const auto metadata : midiMessages) deferredMidi_.addEvent(metadata.data, metadata.numBytes, 0);
         buffer.clear();
         return;
     }
@@ -1194,6 +1197,9 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
         advanceMidiClockSpan(midiClockPhase_, clocksPerSample, start, end,
                              renderSpan, [&]() { board_.pushMidiByte(0xF8); });
     };
+
+    for (const auto metadata : deferredMidi_) handleIncomingMidi(metadata.getMessage());
+    deferredMidi_.clear();
 
     // Sample-accurate MIDI sub-block and 24-PPQN clock rendering across samplePosition boundaries
     int cursor = 0;
