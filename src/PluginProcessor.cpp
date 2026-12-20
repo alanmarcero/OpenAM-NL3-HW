@@ -118,6 +118,120 @@ juce::String readNl3PatchName(const uint8_t* frame) {
     return juce::String(buf).trim();
 }
 
+bool isValidNl3PatchFrame(const uint8_t* frame, size_t len) noexcept {
+    if (frame == nullptr || len != kNl3SyxFrameSize)
+        return false;
+    if (frame[0] != 0xF0u || frame[1] != 0x33u || frame[3] != 0x09u || frame[kNl3SyxFrameSize - 1] != 0xF7u)
+        return false;
+    if (frame[4] != 0x20u && frame[4] != 0x21u)
+        return false;
+    for (size_t i = 1; i + 1 < kNl3SyxFrameSize; ++i) {
+        if (frame[i] >= 0x80u)
+            return false;
+    }
+    return true;
+}
+
+bool readSmfVlq(const uint8_t* data, size_t end, size_t& pos, uint32_t& out) noexcept {
+    out = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (pos >= end) return false;
+        const uint8_t b = data[pos++];
+        out = (out << 7) | (b & 0x7Fu);
+        if ((b & 0x80u) == 0u) return true;
+    }
+    return false;
+}
+
+std::vector<std::array<uint8_t, kNl3SyxFrameSize>> extractNl3SyxFrames(const uint8_t* data, size_t size) {
+    std::vector<std::array<uint8_t, kNl3SyxFrameSize>> out;
+    if (data == nullptr || size < kNl3SyxFrameSize)
+        return out;
+
+    if (size >= 14 && std::memcmp(data, "MThd", 4) == 0) {
+        size_t pos = 0;
+        while (pos + 8 <= size) {
+            const bool isTrack = (std::memcmp(data + pos, "MTrk", 4) == 0);
+            const uint32_t chunkLen = (uint32_t(data[pos + 4]) << 24) | (uint32_t(data[pos + 5]) << 16)
+                                    | (uint32_t(data[pos + 6]) << 8) | uint32_t(data[pos + 7]);
+            pos += 8;
+            if (chunkLen > size - pos)
+                break;
+            const size_t trackEnd = pos + chunkLen;
+            if (!isTrack) {
+                pos = trackEnd;
+                continue;
+            }
+            uint8_t runningStatus = 0;
+            while (pos < trackEnd) {
+                uint32_t delta = 0;
+                if (!readSmfVlq(data, trackEnd, pos, delta) || pos >= trackEnd)
+                    break;
+                uint8_t status = data[pos];
+                if (status >= 0x80u) {
+                    ++pos;
+                    if (status < 0xF0u)
+                        runningStatus = status;
+                } else {
+                    status = runningStatus;
+                }
+                if (status == 0xF0u || status == 0xF7u) {
+                    uint32_t len = 0;
+                    if (!readSmfVlq(data, trackEnd, pos, len) || len > trackEnd - pos)
+                        break;
+                    if (status == 0xF0u && len == kNl3SyxFrameSize - 1) {
+                        std::array<uint8_t, kNl3SyxFrameSize> frame{};
+                        frame[0] = 0xF0u;
+                        std::memcpy(frame.data() + 1, data + pos, len);
+                        if (isValidNl3PatchFrame(frame.data(), frame.size()))
+                            out.push_back(frame);
+                    }
+                    pos += len;
+                } else if (status == 0xFFu) {
+                    if (pos >= trackEnd) break;
+                    ++pos; // meta type
+                    uint32_t len = 0;
+                    if (!readSmfVlq(data, trackEnd, pos, len) || len > trackEnd - pos)
+                        break;
+                    pos += len;
+                } else if (status >= 0x80u && status < 0xF0u) {
+                    const uint8_t hi = status & 0xF0u;
+                    const size_t nBytes = (hi == 0xC0u || hi == 0xD0u) ? 1u : 2u;
+                    if (nBytes > trackEnd - pos) break;
+                    pos += nBytes;
+                } else {
+                    break;
+                }
+            }
+            pos = trackEnd;
+        }
+        return out;
+    }
+
+    for (size_t i = 0; i + kNl3SyxFrameSize <= size; ++i) {
+        if (isValidNl3PatchFrame(data + i, kNl3SyxFrameSize)) {
+            std::array<uint8_t, kNl3SyxFrameSize> frame{};
+            std::memcpy(frame.data(), data + i, kNl3SyxFrameSize);
+            out.push_back(frame);
+            i += kNl3SyxFrameSize - 1;
+        }
+    }
+    return out;
+}
+
+void queueNl3FrameLocked(nl3::Nl3Board& board, const uint8_t* src, bool drain) {
+    std::array<uint8_t, kNl3SyxFrameSize> frame{};
+    std::memcpy(frame.data(), src, frame.size());
+    // Retarget memory-location dump (0x21) to active-slot edit buffer (0x20, 0x04) so user Flash stays intact;
+    // NL3's checksum only covers the packed payload (bytes 41..259).
+    frame[4] = 0x20u;
+    frame[5] = 0x04u;
+    frame[6] = 0x00u;
+    board.pushMidiMessage(frame.data(), frame.size());
+    if (drain)
+        board.drainMidiIn(100, 160); // OS v1.20 commits SysEx at ~60 ms and finishes 2x16 LCD redraw by ~140 ms.
+}
+
 } // namespace
 
 OpenNl3Processor::OpenNl3Processor()
@@ -330,16 +444,7 @@ bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain
     const uint8_t* src = bundledPatchFrame(banks[static_cast<size_t>(bankIdx)], static_cast<size_t>(slot));
     if (src == nullptr)
         return false;
-    std::array<uint8_t, kNl3SyxFrameSize> frame{};
-    std::memcpy(frame.data(), src, frame.size());
-    // Retarget memory-location dump (0x21) to active-slot edit buffer (0x20, 0x04) so user Flash stays intact;
-    // NL3's checksum only covers the packed payload (bytes 41..259).
-    frame[4] = 0x20u;
-    frame[5] = 0x04u;
-    frame[6] = 0x00u;
-    board_.pushMidiMessage(frame.data(), frame.size());
-    if (drain)
-        board_.drainMidiIn(100, 160); // OS v1.20 commits SysEx at ~60 ms and finishes 2x16 LCD redraw by ~140 ms.
+    queueNl3FrameLocked(board_, src, drain);
     return true;
 }
 
@@ -351,6 +456,9 @@ bool OpenNl3Processor::importSysexBytes(const uint8_t* data, size_t size, const 
         return false;
     }
 
+    const bool isSmf = (size >= 14 && std::memcmp(data, "MThd", 4) == 0);
+    const auto frames = extractNl3SyxFrames(data, size);
+
     std::lock_guard<std::mutex> lk(boardMutex_);
     if (!board_.rom.valid) {
         setToastLocked("Load Nord Lead 3 ROM before importing .syx");
@@ -358,8 +466,23 @@ bool OpenNl3Processor::importSysexBytes(const uint8_t* data, size_t size, const 
         return false;
     }
 
-    board_.pushMidiMessage(data, size);
-    setToastLocked("Streaming SysEx: " + label + " (" + juce::String(size) + " bytes)");
+    if (isSmf && frames.empty()) {
+        setToastLocked("No NL3 SysEx found in MIDI file");
+        publishSnapshotLocked();
+        return false;
+    }
+
+    if (frames.size() == 1) {
+        queueNl3FrameLocked(board_, frames[0].data(), false);
+        setToastLocked("Streaming SysEx: " + label + " (" + juce::String(kNl3SyxFrameSize) + " bytes)");
+    } else if (isSmf) {
+        for (const auto& f : frames)
+            board_.pushMidiMessage(f.data(), f.size());
+        setToastLocked("Streaming MIDI SysEx: " + label + " (" + juce::String(static_cast<int>(frames.size())) + " patches)");
+    } else {
+        board_.pushMidiMessage(data, size);
+        setToastLocked("Streaming SysEx: " + label + " (" + juce::String(size) + " bytes)");
+    }
     publishSnapshotLocked();
     lastSession_.markDirty();
     return true;
@@ -1676,48 +1799,82 @@ void OpenNl3Processor::rebuildPatchManagerBanks() {
     }
 
     auto scanFolder = [&](const juce::String& bankId, const juce::String& bankName,
-                          int bankIdx, const juce::File& folder) {
+                          const juce::File& folder, bool recursive = true, bool readOnly = false,
+                          bool skipIfEmpty = false) {
+        const auto files = suite::PatchBankManager::collectPatchFiles(
+            folder, ".nl3patch;.syx;.mid", patchManager_.zipCacheDirectory(), recursive);
+        if (skipIfEmpty && files.empty())
+            return;
+        const int bankIdx = static_cast<int>(banks.size());
         suite::BankRecord ub;
         ub.id = bankId;
         ub.name = bankName;
         ub.kind = suite::BankKind::User;
-        ub.readOnly = false;
+        ub.readOnly = readOnly;
         ub.originalIndex = bankIdx;
         ub.folderPath = folder;
-        if (folder.isDirectory()) {
-            juce::Array<juce::File> files;
-            folder.findChildFiles(files, juce::File::findFiles, false, "*.nl3patch;*.syx;*.mid");
-            files.sort();
-            int slot = 0;
-            for (const auto& f : files) {
-                juce::MemoryBlock mb;
-                f.loadFileAsData(mb);
-                suite::PatchRecord pr;
-                pr.uri = "file:" + f.getFullPathName();
-                pr.bankId = bankId;
-                pr.bankIndex = bankIdx;
-                pr.slotIndex = slot++;
-                pr.name = f.getFileNameWithoutExtension();
-                pr.stdCategory = "Init/Other";
-                pr.readOnly = false;
-                pr.sourceFile = f;
-                pr.contentHash = suite::fnv1a64(mb.getData(), mb.getSize());
-                ub.patches.push_back(std::move(pr));
+        int slot = 0;
+        for (const auto& f : files) {
+            if (f.getFileName().startsWith("._"))
+                continue;
+            juce::MemoryBlock mb;
+            if (!f.loadFileAsData(mb))
+                continue;
+            if (f.hasFileExtension(".syx") || f.hasFileExtension(".mid")) {
+                const auto frames = extractNl3SyxFrames(static_cast<const uint8_t*>(mb.getData()), mb.getSize());
+                if (!frames.empty()) {
+                    for (size_t fi = 0; fi < frames.size(); ++fi) {
+                        const auto& frame = frames[fi];
+                        suite::PatchRecord pr;
+                        pr.uri = "file:" + f.getFullPathName() + "#" + juce::String(static_cast<int>(fi));
+                        pr.bankId = bankId;
+                        pr.bankIndex = bankIdx;
+                        pr.slotIndex = slot++;
+                        const auto pName = readNl3PatchName(frame.data());
+                        pr.name = pName.isNotEmpty() ? pName : f.getFileNameWithoutExtension();
+                        pr.stdCategory = suite::mapNativeCategoryToStandard({}, pr.name);
+                        pr.readOnly = readOnly;
+                        pr.sourceFile = f;
+                        pr.contentHash = suite::fnv1a64(frame.data(), kNl3SyxFrameSize);
+                        ub.patches.push_back(std::move(pr));
+                    }
+                    continue;
+                }
             }
+            suite::PatchRecord pr;
+            pr.uri = "file:" + f.getFullPathName();
+            pr.bankId = bankId;
+            pr.bankIndex = bankIdx;
+            pr.slotIndex = slot++;
+            pr.name = f.getFileNameWithoutExtension();
+            pr.stdCategory = suite::mapNativeCategoryToStandard({}, pr.name);
+            pr.readOnly = readOnly;
+            pr.sourceFile = f;
+            pr.contentHash = suite::fnv1a64(mb.getData(), mb.getSize());
+            ub.patches.push_back(std::move(pr));
         }
         banks.push_back(std::move(ub));
     };
 
-    scanFolder("user_default", "User Patches", nextBankIdx++, userBanksRoot_.getChildFile("User Patches"));
+    scanFolder("user_default", "User Patches", userBanksRoot_.getChildFile("User Patches"));
 
     if (userBanksRoot_.isDirectory()) {
+        // Non-recursive root scan picks up loose files/.zips without double-counting subfolders.
+        scanFolder("user_root", "UserBanks Root", userBanksRoot_, false, false, true);
         juce::Array<juce::File> dirs;
         userBanksRoot_.findChildFiles(dirs, juce::File::findDirectories, false);
         dirs.sort();
         for (const auto& d : dirs) {
             if (d.getFileName() == "User Patches") continue;
-            scanFolder("user_" + d.getFileName(), d.getFileName(), nextBankIdx++, d);
+            scanFolder("user_" + d.getFileName(), d.getFileName(), d);
         }
+    }
+
+    for (const auto& src : patchManager_.externalSources()) {
+        if (!src.enabled) continue;
+        const juce::File target(src.path);
+        if (!target.exists()) continue;
+        scanFolder("ext_" + src.id, target.getFileNameWithoutExtension(), target, true, true);
     }
 
     patchManager_.setBanks(std::move(banks));
@@ -1765,7 +1922,33 @@ bool OpenNl3Processor::loadPatchRecord(const suite::PatchRecord& rec) {
     }
     if (!rec.sourceFile.existsAsFile()) return false;
     if (rec.sourceFile.hasFileExtension(".syx") || rec.sourceFile.hasFileExtension(".mid")) {
-        const bool ok = importSysexFromFile(rec.sourceFile);
+        bool ok = false;
+        if (rec.uri.contains("#")) {
+            juce::MemoryBlock mb;
+            if (rec.sourceFile.loadFileAsData(mb)) {
+                const auto frames = extractNl3SyxFrames(static_cast<const uint8_t*>(mb.getData()), mb.getSize());
+                const int frameIdx = rec.uri.fromLastOccurrenceOf("#", false, false).getIntValue();
+                if (frameIdx >= 0 && static_cast<size_t>(frameIdx) < frames.size()) {
+                    {
+                        std::lock_guard<std::mutex> lk(boardMutex_);
+                        if (!board_.rom.valid) {
+                            setToastLocked("Load Nord Lead 3 ROM before importing .syx");
+                            publishSnapshotLocked();
+                            return false;
+                        }
+                        queueNl3FrameLocked(board_, frames[static_cast<size_t>(frameIdx)].data(), false);
+                        setToastLocked("Streaming SysEx: " + rec.name + " (" + juce::String(kNl3SyxFrameSize) + " bytes)");
+                        publishSnapshotLocked();
+                    }
+                    patchDirty_.store(false, std::memory_order_relaxed);
+                    updateHostDisplay(ChangeDetails().withProgramChanged(true).withNonParameterStateChanged(true));
+                    lastSession_.markDirty();
+                    ok = true;
+                }
+            }
+        } else {
+            ok = importSysexFromFile(rec.sourceFile);
+        }
         if (ok && wrapperType != wrapperType_Undefined)
             patchManager_.recordRecent(rec.uri);
         return ok;
