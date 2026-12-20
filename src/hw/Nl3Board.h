@@ -512,7 +512,7 @@ private:
             return true;
         }
     };
-    ByteRing<16384> midiInFifo;
+    ByteRing<65536> midiInFifo;
     ByteRing<16384> midiOutFifo;
     bool multicoreEnabled = false;
     bool turboMidi = true;
