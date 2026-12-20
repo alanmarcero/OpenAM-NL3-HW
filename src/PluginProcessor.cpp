@@ -1018,6 +1018,7 @@ double OpenNl3Processor::updateMidiClockTransportLocked(double bpm, bool playing
 void OpenNl3Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
     std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
     if (!bypassed_ && lk.owns_lock()) {
+        deferredMidi_.clear();
         releaseTrackedNotesLocked(-1);
         board_.setSustainPedal(false);
         bypassed_ = true;
