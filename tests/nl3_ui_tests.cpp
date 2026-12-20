@@ -685,6 +685,34 @@ void testStuckNotes() {
     const float bypassTail = pumpPeak(proc, 22050 / 256);
     std::cout << "    note-off during a host bypass: tail peak " << bypassTail << "\n";
     CHECK(bypassTail < 1e-4f, "A note-off sent during a host bypass still releases the note");
+
+    for (const int blockSize : { 64, 512, 4096, 8192 }) {
+        proc.reset();
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer chord;
+        for (int i = 0; i < 10; ++i) chord.addEvent(juce::MidiMessage::noteOn(1, 48 + 2 * i, juce::uint8(100)), 0);
+        proc.processBlock(buf, chord);
+        pumpPeak(proc, 20);
+        juce::MidiBuffer dense;
+        for (int t = 0; t < blockSize; t += 44) {
+            const int v = (t / 44) % 100;
+            dense.addEvent(juce::MidiMessage::channelPressureChange(1, v), t);
+            dense.addEvent(juce::MidiMessage::aftertouchChange(1, 48, v), t);
+            dense.addEvent(juce::MidiMessage::controllerEvent(1, 1, v), t);
+            dense.addEvent(juce::MidiMessage::controllerEvent(1, 11, 100 - v), t);
+            dense.addEvent(juce::MidiMessage::controllerEvent(1, 74, v), t);
+            dense.addEvent(juce::MidiMessage::pitchWheel(1, 8192 + 40 * v), t);
+            dense.addEvent(juce::MidiMessage::midiClock(), t);
+            dense.addEvent(juce::MidiMessage(0xFE), t);
+        }
+        for (int i = 0; i < 10; ++i) dense.addEvent(juce::MidiMessage::noteOff(1, 48 + 2 * i), blockSize - 1);
+        buf.clear();
+        proc.processBlock(buf, dense);
+        pumpPeak(proc, 3 * 44100 / 256);
+        const float denseTail = pumpPeak(proc, 22050 / 256);
+        std::cout << "    10-note chord off after a dense controller block of " << blockSize << ": tail peak " << denseTail << "\n";
+        CHECK(denseTail < 1e-4f, "A chord off after a dense controller block releases every note");
+    }
 }
 
 } // namespace
