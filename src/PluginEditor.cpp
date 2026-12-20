@@ -98,6 +98,10 @@ OpenNl3Editor::OpenNl3Editor(OpenNl3Processor& processor)
 }
 
 OpenNl3Editor::~OpenNl3Editor() {
+    if (auditionActive_) {
+        auditionActive_ = false;
+        processor_.triggerAuditionChord(false);
+    }
     stopTimer();
     releaseAllQwertyNotes();
 }
@@ -200,9 +204,16 @@ void OpenNl3Editor::togglePatchBrowserOverlay() {
         suite::PatchBrowserComponent::Callbacks cb;
         cb.onLoadPatch = [this](const suite::PatchRecord& r) { processor_.loadPatchRecord(r); };
         cb.onAutoAudition = [this]() {
+            const uint64_t gen = ++auditionGen_;
+            if (auditionActive_)
+                processor_.triggerAuditionChord(false);
             processor_.triggerAuditionChord(true);
-            juce::Timer::callAfterDelay(280, [safe = juce::Component::SafePointer<OpenNl3Editor>(this)]() {
-                if (safe != nullptr) safe->processor_.triggerAuditionChord(false);
+            auditionActive_ = true;
+            juce::Timer::callAfterDelay(280, [safe = juce::Component::SafePointer<OpenNl3Editor>(this), gen]() {
+                if (safe == nullptr || safe->auditionGen_ != gen)
+                    return;
+                safe->auditionActive_ = false;
+                safe->processor_.triggerAuditionChord(false);
             });
         };
         cb.onSavePatch = [this](const juce::String& name, const juce::String& bankId) {

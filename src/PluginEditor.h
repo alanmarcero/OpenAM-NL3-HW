@@ -58,6 +58,8 @@ private:
     suite::UiTheme uiTheme_ = suite::UiTheme::Original;
     bool qwertyEnabled_ = false;
     bool showHoverBar_ = true;
+    bool auditionActive_ = false;
+    uint64_t auditionGen_ = 0;
     std::array<bool, 128> qwertyHeld_{};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenNl3Editor)
