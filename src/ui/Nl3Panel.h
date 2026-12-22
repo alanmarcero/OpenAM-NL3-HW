@@ -65,6 +65,7 @@ private:
         RingColorMode colorMode = RingColorMode::AllRed;
         juce::Point<float> center;
         float visualAngle = 0.0f;
+        int lastDir = 0;
     };
 
     struct PotCtrl {
@@ -127,6 +128,8 @@ private:
     juce::Rectangle<float> sevenSegRect_;
     juce::Point<float>     dialCenter_;
     float                  dialAngle_ = -0.8f;
+    int                    dialLastDir_ = 0;
+    bool                   hasPaintedInitialState_ = false;
     juce::Rectangle<float> modWheelRect_;
     juce::Rectangle<float> pitchStickRect_;
     juce::Rectangle<float> keybedRect_;

@@ -229,27 +229,33 @@ void OpenNl3Editor::togglePatchBrowserOverlay() {
         cb.onImportFiles = [this]() {
             fileChooser_ = std::make_unique<juce::FileChooser>(
                 "Import Nord Lead 3 SysEx / Patch / Pack", juce::File(), "*.syx;*.mid;*.nl3patch;*.zip");
+            juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
                                       | juce::FileBrowserComponent::canSelectMultipleItems,
-                [this](const juce::FileChooser& fc) {
-                    for (const auto& f : fc.getResults()) processor_.importPatchFile(f);
-                    if (patchBrowser_) patchBrowser_->reload();
+                [safe](const juce::FileChooser& fc) {
+                    if (safe == nullptr) return;
+                    for (const auto& f : fc.getResults()) safe->processor_.importPatchFile(f);
+                    if (safe->patchBrowser_) safe->patchBrowser_->reload();
                 });
         };
         cb.onExportSyx = [this]() {
             fileChooser_ = std::make_unique<juce::FileChooser>("Export Nord Lead 3 Patch (.syx)", juce::File(), "*.syx");
+            juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                [this](const juce::FileChooser& fc) {
+                [safe](const juce::FileChooser& fc) {
+                    if (safe == nullptr) return;
                     const auto dest = fc.getResult();
-                    if (dest != juce::File()) processor_.exportSysexDump(dest);
+                    if (dest != juce::File()) safe->processor_.exportSysexDump(dest);
                 });
         };
         cb.onExportZip = [this]() {
             fileChooser_ = std::make_unique<juce::FileChooser>("Export Nord Lead 3 Patch Pack (.zip)", juce::File(), "*.zip");
+            juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                [this](const juce::FileChooser& fc) {
+                [safe](const juce::FileChooser& fc) {
+                    if (safe == nullptr) return;
                     const auto dest = fc.getResult();
-                    if (dest != juce::File()) processor_.exportPatchPackZip(dest);
+                    if (dest != juce::File()) safe->processor_.exportPatchPackZip(dest);
                 });
         };
         cb.onCreateUserBank = [this](const juce::String& n) { processor_.createUserPatchBank(n); if (patchBrowser_) patchBrowser_->reload(); };
@@ -290,26 +296,32 @@ void OpenNl3Editor::toggleExtendedSettingsOverlay() {
         hwInfo.onBrowseRom = [this]() {
             fileChooser_ = std::make_unique<juce::FileChooser>(
                 "Select Nord Lead 3 OS ROM (.zip / .exe / .bin)", juce::File(), "*.zip;*.exe;*.bin");
+            juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                [this](const juce::FileChooser& fc) {
+                [safe](const juce::FileChooser& fc) {
+                    if (safe == nullptr) return;
                     const auto f = fc.getResult();
-                    if (f.existsAsFile()) processor_.loadRomFromFile(f, true);
+                    if (f.existsAsFile()) safe->processor_.loadRomFromFile(f, true);
                 });
         };
         hwInfo.onBackupNvram = [this]() {
             fileChooser_ = std::make_unique<juce::FileChooser>("Backup Nord Lead 3 User Flash (.bin)", juce::File(), "*.bin");
+            juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                [this](const juce::FileChooser& fc) {
+                [safe](const juce::FileChooser& fc) {
+                    if (safe == nullptr) return;
                     const auto f = fc.getResult();
-                    if (f != juce::File()) processor_.exportFlashBackup(f);
+                    if (f != juce::File()) safe->processor_.exportFlashBackup(f);
                 });
         };
         hwInfo.onRestoreNvram = [this]() {
             fileChooser_ = std::make_unique<juce::FileChooser>("Restore Nord Lead 3 User Flash (.bin)", juce::File(), "*.bin");
+            juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                [this](const juce::FileChooser& fc) {
+                [safe](const juce::FileChooser& fc) {
+                    if (safe == nullptr) return;
                     const auto f = fc.getResult();
-                    if (f.existsAsFile()) processor_.importFlashBackup(f);
+                    if (f.existsAsFile()) safe->processor_.importFlashBackup(f);
                 });
         };
 
@@ -341,11 +353,20 @@ void OpenNl3Editor::filesDropped(const juce::StringArray& files, int, int) {
 }
 
 bool OpenNl3Editor::keyPressed(const juce::KeyPress& key) {
+    const bool overlayOpen = (patchBrowser_ && patchBrowser_->isVisible())
+                          || (settingsDialog_ && settingsDialog_->isVisible());
     if (key == juce::KeyPress::escapeKey) {
+        if (overlayOpen) {
+            if (patchBrowser_) patchBrowser_->setVisible(false);
+            if (settingsDialog_) settingsDialog_->setVisible(false);
+            resized();
+            return true;
+        }
         qwertyHeld_.fill(false);
         processor_.sendAllNotesOff();
         return true;
     }
+    if (overlayOpen) return false;
     if (key.getModifiers().isCommandDown() && (key.getKeyCode() == 'Z' || key.getKeyCode() == 'z')) {
         if (key.getModifiers().isShiftDown()) return processor_.performRedo();
         return processor_.performUndo();
@@ -355,6 +376,13 @@ bool OpenNl3Editor::keyPressed(const juce::KeyPress& key) {
 
 bool OpenNl3Editor::keyStateChanged(bool /*isKeyDown*/) {
     if (!qwertyEnabled_) return false;
+    if ((patchBrowser_ && patchBrowser_->isVisible()) || (settingsDialog_ && settingsDialog_->isVisible()))
+        return false;
+    const auto mods = juce::ModifierKeys::getCurrentModifiers();
+    if (mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown()) {
+        releaseAllQwertyNotes();
+        return false;
+    }
     return syncQwertyKeys([](int keyCode) { return juce::KeyPress::isKeyCurrentlyDown(keyCode); });
 }
 
