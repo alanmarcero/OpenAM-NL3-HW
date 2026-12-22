@@ -23,13 +23,13 @@ static constexpr std::array<SynthCcParamDef, 20> kSynthCcParams = {{
     { "fltRes",    "Filter Resonance",   42,   0 },
     { "fltEnvAmt", "Filter Env Amount",  43,  64 },
     { "oscMix",    "Osc 1/2 Mix",         8,  64 },
-    { "oscMod",    "Osc Mod Amount",     30,   0 },
-    { "osc1Shape", "Osc 1 Shape",        20,  64 },
-    { "osc2Shape", "Osc 2 Shape",        24,  64 },
+    { "oscMod",    "Osc Mod Amount",     70,   0 },
+    { "osc1Shape", "Osc 1 Shape",        79,  64 },
+    { "osc2Shape", "Osc 2 Shape",       102,  64 },
     { "lfo1Rate",  "LFO 1 Rate",         19,  48 },
     { "lfo1Amt",   "LFO 1 Amount",       22,   0 },
     { "lfo2Rate",  "LFO 2 Rate",         23,  48 },
-    { "lfo2Amt",   "LFO 2 Amount",       26,   0 },
+    { "lfo2Amt",   "LFO 2 Amount",       25,   0 },
     { "ampAtk",    "Amp Attack",         73,   0 },
     { "ampDcy",    "Amp Decay",          36,  64 },
     { "ampSus",    "Amp Sustain",        37, 127 },
@@ -241,8 +241,25 @@ OpenNl3Processor::OpenNl3Processor()
       apvts_(*this, nullptr, "PARAMS", createParameterLayout()) {
     (void)suite::StandaloneAudioBridge::instance();
     for (auto& a : btnDownAtomic_) a.store(false, std::memory_order_relaxed);
-    for (size_t i = 0; i < kSynthCcParams.size(); ++i)
+    for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
         lastSynthCcVal_[i] = kSynthCcParams[i].defVal;
+        synthCcEntries_[i] = midiCc_.findEntry(apvts_.getRawParameterValue(kSynthCcParams[i].id));
+    }
+    ccMaster_ = midiCc_.findEntry(apvts_.getRawParameterValue("masterLevel"));
+    ccArp_    = midiCc_.findEntry(apvts_.getRawParameterValue("arpRate"));
+    ccGlide_  = midiCc_.findEntry(apvts_.getRawParameterValue("glideRate"));
+    ccUnison_ = midiCc_.findEntry(apvts_.getRawParameterValue("unisonAmt"));
+    ccPitch_  = midiCc_.findEntry(apvts_.getRawParameterValue("pitchStick"));
+    ccMod_    = midiCc_.findEntry(apvts_.getRawParameterValue("modWheel"));
+    ccAt_     = midiCc_.findEntry(apvts_.getRawParameterValue("aftertouch"));
+    ccSlot_   = midiCc_.findEntry(apvts_.getRawParameterValue("activeSlot"));
+    allParamRaws_.reserve(32);
+    for (auto* p : getParameters()) {
+        if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(p)) {
+            if (auto* raw = apvts_.getRawParameterValue(ranged->paramID))
+                allParamRaws_.push_back(raw);
+        }
+    }
 
     userBanksRoot_ = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
                          .getChildFile("Alan Marcero")
@@ -281,6 +298,8 @@ OpenNl3Processor::OpenNl3Processor()
         abSlots_.captureCurrentIntoActive(lastSavedBlock_);
     }
     undo_.reset(lastSavedBlock_);
+    lastUndoStateHash_ = computeUndoStateHash();
+    hasUndoStateHash_ = true;
     if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
         startTimerHz(5);
 }
@@ -290,7 +309,36 @@ OpenNl3Processor::~OpenNl3Processor() {
     lastSession_.shutdown();
 }
 
+uint64_t OpenNl3Processor::computeUndoStateHash() const noexcept {
+    auto mix = [](uint64_t h, uint64_t v) noexcept {
+        h ^= v;
+        return h * 1099511628211ULL;
+    };
+    auto mixFloat = [&](uint64_t h, float f) noexcept {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        return mix(h, bits);
+    };
+    const auto uiSnap = snapPodBuf_.read();
+    uint64_t h = 14695981039346656037ULL;
+    h = mixFloat(h, uiSnap.masterLevel);
+    h = mixFloat(h, uiSnap.arpRate);
+    h = mixFloat(h, uiSnap.glideRate);
+    h = mixFloat(h, uiSnap.unisonAmt);
+    h = mix(h, static_cast<uint64_t>(currentBank_.load(std::memory_order_relaxed)));
+    h = mix(h, static_cast<uint64_t>(currentProgram_.load(std::memory_order_relaxed)));
+    h = mix(h, static_cast<uint64_t>(activeSlot_.load(std::memory_order_relaxed)));
+    for (const auto* raw : allParamRaws_)
+        h = mixFloat(h, raw->load(std::memory_order_relaxed));
+    return h;
+}
+
 void OpenNl3Processor::timerCallback() {
+    const uint64_t h = computeUndoStateHash();
+    if (hasUndoStateHash_ && h == lastUndoStateHash_)
+        return;
+    lastUndoStateHash_ = h;
+    hasUndoStateHash_ = true;
     undo_.pushSnapshot(capturePatchStateBlock(), "panel");
 }
 
@@ -1050,14 +1098,14 @@ void OpenNl3Processor::flushCommandsLocked() {
 }
 
 void OpenNl3Processor::syncApvtsToBoardLocked() {
-    const float ml = midiCc_.valueFor("masterLevel");
-    const float ar = midiCc_.valueFor("arpRate");
-    const float gl = midiCc_.valueFor("glideRate");
-    const float un = midiCc_.valueFor("unisonAmt");
-    const float ps = midiCc_.valueFor("pitchStick");
-    const float mw = midiCc_.valueFor("modWheel");
-    const float at = midiCc_.valueFor("aftertouch");
-    const int sl = std::clamp(static_cast<int>(std::lround(midiCc_.valueFor("activeSlot"))), 0, 3);
+    const float ml = MidiCcMapping::valueForEntry(ccMaster_);
+    const float ar = MidiCcMapping::valueForEntry(ccArp_);
+    const float gl = MidiCcMapping::valueForEntry(ccGlide_);
+    const float un = MidiCcMapping::valueForEntry(ccUnison_);
+    const float ps = MidiCcMapping::valueForEntry(ccPitch_);
+    const float mw = MidiCcMapping::valueForEntry(ccMod_);
+    const float at = MidiCcMapping::valueForEntry(ccAt_);
+    const int sl = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(ccSlot_))), 0, 3);
 
     if (std::abs(ml - lastApvtsMaster_) > 1e-4f) {
         masterLevel_ = ml; lastApvtsMaster_ = ml; board_.setMasterLevel(ml);
@@ -1087,7 +1135,7 @@ void OpenNl3Processor::syncApvtsToBoardLocked() {
 
     const uint8_t ch = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
     for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
-        const int v = std::clamp(static_cast<int>(std::lround(midiCc_.valueFor(kSynthCcParams[i].id))), 0, 127);
+        const int v = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
         if (v != lastSynthCcVal_[i]) {
             lastSynthCcVal_[i] = v;
             const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch),
@@ -1118,7 +1166,7 @@ void OpenNl3Processor::syncBoardToApvtsLocked() {
 
     for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
         lastSynthCcVal_[i] = std::clamp(
-            static_cast<int>(std::lround(midiCc_.valueFor(kSynthCcParams[i].id))), 0, 127);
+            static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
     }
 }
 
