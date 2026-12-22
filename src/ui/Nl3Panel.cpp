@@ -70,7 +70,61 @@ void Nl3Panel::setInspectorVisible(bool show) {
 
 void Nl3Panel::refreshState() {
     if (injectedState_) return;
-    state_ = processor_.getUiState();
+    auto next = processor_.getUiState();
+    auto changed = [&]() -> bool {
+        if (!hasPaintedInitialState_) return true;
+        const auto& a = state_;
+        const auto& b = next;
+        if (a.hw.romLoaded != b.hw.romLoaded || a.hw.booted != b.hw.booted
+            || a.hw.allDspsRunning != b.hw.allDspsRunning
+            || a.auditionOn != b.auditionOn
+            || a.statusToast != b.statusToast
+            || a.hw.lcdRaw0 != b.hw.lcdRaw0 || a.hw.lcdRaw1 != b.hw.lcdRaw1
+            || a.hw.sevenSegRaw != b.hw.sevenSegRaw
+            || a.hw.ledBytes != b.hw.ledBytes || a.hw.ledBlink != b.hw.ledBlink
+            || a.heldNotes != b.heldNotes)
+            return true;
+        if (std::abs(a.masterLevel - b.masterLevel) > 1e-4f
+            || std::abs(a.arpRate - b.arpRate) > 1e-4f
+            || std::abs(a.glideRate - b.glideRate) > 1e-4f
+            || std::abs(a.unisonAmt - b.unisonAmt) > 1e-4f
+            || std::abs(a.pitchStick - b.pitchStick) > 1e-4f
+            || std::abs(a.modWheel - b.modWheel) > 1e-4f)
+            return true;
+        if (std::abs(a.hw.outputPeakL - b.hw.outputPeakL) > 0.002f
+            || std::abs(a.hw.outputPeakR - b.hw.outputPeakR) > 0.002f
+            || (a.hw.outputPeakL > 0.0005f) != (b.hw.outputPeakL > 0.0005f)
+            || (a.hw.outputPeakR > 0.0005f) != (b.hw.outputPeakR > 0.0005f))
+            return true;
+        for (size_t i = 0; i < 6; ++i) {
+            if ((a.hw.dspActivity[i] > 0.002f) != (b.hw.dspActivity[i] > 0.002f))
+                return true;
+            if (showInspector_ && std::abs(a.hw.dspActivity[i] - b.hw.dspActivity[i]) > 0.004f)
+                return true;
+        }
+        // Only repaint for waveform scope when audio is actually present
+        if (b.hw.outputPeakL > 0.0005f || b.hw.outputPeakR > 0.0005f) {
+            for (size_t i = 0; i < b.hw.scopeL.size(); i += 8) {
+                if (std::abs(a.hw.scopeL[i] - b.hw.scopeL[i]) > 0.003f
+                    || std::abs(a.hw.scopeR[i] - b.hw.scopeR[i]) > 0.003f)
+                    return true;
+            }
+        }
+        if (showInspector_) {
+            if (a.hw.cpuPc != b.hw.cpuPc || a.hw.midiRxCount != b.hw.midiRxCount
+                || a.hw.midiTxCount != b.hw.midiTxCount
+                || a.hw.cpuIllegal != b.hw.cpuIllegal || a.hw.dspUnknown != b.hw.dspUnknown)
+                return true;
+            for (size_t i = 0; i < 4; ++i) {
+                if (std::abs(a.hw.dacMeters[i] - b.hw.dacMeters[i]) > 0.004f)
+                    return true;
+            }
+        }
+        return false;
+    };
+    if (!changed()) return;
+    state_ = std::move(next);
+    hasPaintedInitialState_ = true;
     repaint();
 }
 
@@ -91,6 +145,9 @@ bool Nl3Panel::releaseActiveDrag(bool deferShiftRelease) {
     if (dragKind_ == DragKind::Button && dragIndex_ >= 0 && dragIndex_ < int(buttons_.size())) {
         processor_.setPanelButton(buttons_[size_t(dragIndex_)].hwBtnId, false);
         if (deferShiftRelease && shiftLatched_) releaseLatchedShift(true);
+    }
+    if (dragKind_ == DragKind::Encoder && deferShiftRelease && shiftLatched_) {
+        releaseLatchedShift(true);
     }
     if (activeNote_ >= 0) {
         processor_.sendVirtualNote(activeNote_, false, 0);
@@ -532,7 +589,9 @@ void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
             const auto& pot = pots_[size_t(hover_.pot)];
             const int pid = std::clamp(pot.potId, 0, 3);
             const juce::String id(kPotParamIds[pid]);
-            const auto valStr = juce::String(juce::roundToInt(getPotValue(pid) * 100.0f)) + "%";
+            const auto valStr = (pid == 1)
+                ? (juce::String(juce::roundToInt(40.0f + getPotValue(pid) * 260.0f)) + " BPM")
+                : (juce::String(juce::roundToInt(getPotValue(pid) * 100.0f)) + "%");
             onHoverInfo(pot.label, valStr, processor_.midiCc().assignment(id),
                         processor_.midiCc().isLocked(id), processor_.midiCc().isLearning(id),
                         "Drag to adjust, Shift fine, double-click reset, right-click for Lock/CC");
@@ -562,16 +621,23 @@ void Nl3Panel::mouseExit(const juce::MouseEvent&) {
 
 void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
     if (e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown()) return;
+    releaseActiveDrag(false);
     const auto p = e.position;
     static constexpr float kPotDefaults[4] = { 0.90f, 0.38f, 0.16f, 0.25f };
+    static constexpr const char* kPotParamIds[4] = { "masterLevel", "arpRate", "glideRate", "unisonAmt" };
     for (const auto& pot : pots_) {
         if (p.getDistanceFrom(pot.center) > pot.radius + 7.0f) continue;
-        setPotValue(pot.potId, kPotDefaults[std::clamp(pot.potId, 0, 3)]);
+        const int pid = std::clamp(pot.potId, 0, 3);
+        processor_.uiBeginParamGesture(kPotParamIds[pid]);
+        setPotValue(pid, kPotDefaults[pid]);
+        processor_.uiEndParamGesture(kPotParamIds[pid]);
         repaint();
         return;
     }
     if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
+        processor_.uiBeginParamGesture("modWheel");
         processor_.setModWheel(0.0f);
+        processor_.uiEndParamGesture("modWheel");
         state_.modWheel = 0.0f;
         repaint();
     }
@@ -703,28 +769,36 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
     const float dx = p.x - dragLastX_;
     dragLastX_ = p.x;
     dragLastY_ = p.y;
-    const bool fine = e.mods.isShiftDown();
+    const bool fine = e.mods.isShiftDown() || e.mods.isCommandDown();
 
     if (dragKind_ == DragKind::Encoder && dragIndex_ >= 0 && dragIndex_ < int(encoders_.size())) {
-        const float pxPerStep = fine ? 6.0f : 2.2f;
+        const float pxPerStep = fine ? 5.5f : 1.8f;
         dragAccum_ += dy;
         const int steps = static_cast<int>(std::trunc(dragAccum_ / pxPerStep));
         if (steps == 0) return;
         dragAccum_ -= float(steps) * pxPerStep;
-        encoders_[size_t(dragIndex_)].visualAngle += float(steps) * 0.14f;
-        processor_.turnEncoder(encoders_[size_t(dragIndex_)].hwEncId, steps * 2);
+        auto& enc = encoders_[size_t(dragIndex_)];
+        const int stepDir = (steps > 0) ? 1 : -1;
+        // OS v1.20 quadrature decoder ($1220A0): 1 step per transition, 1 extra transition on reversal
+        const int transitions = steps + ((enc.lastDir != 0 && stepDir != enc.lastDir) ? stepDir : 0);
+        enc.lastDir = stepDir;
+        enc.visualAngle += float(steps) * 0.14f;
+        processor_.turnEncoder(enc.hwEncId, transitions);
         repaint();
         return;
     }
 
     if (dragKind_ == DragKind::Dial) {
-        const float pxPerStep = fine ? 8.0f : 3.5f;
+        const float pxPerStep = fine ? 7.0f : 3.2f;
         dragAccum_ += (dy + dx * 0.5f);
         const int steps = static_cast<int>(std::trunc(dragAccum_ / pxPerStep));
         if (steps == 0) return;
         dragAccum_ -= float(steps) * pxPerStep;
+        const int stepDir = (steps > 0) ? 1 : -1;
+        const int transitions = steps + ((dialLastDir_ != 0 && stepDir != dialLastDir_) ? stepDir : 0);
+        dialLastDir_ = stepDir;
         dialAngle_ += float(steps) * 0.22f;
-        processor_.turnDial(steps * 2);
+        processor_.turnDial(transitions);
         repaint();
         return;
     }
@@ -769,7 +843,7 @@ void Nl3Panel::mouseUp(const juce::MouseEvent&) {
 }
 
 void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
-    if (!scrollWheelEnabled_) return;
+    if (!scrollWheelEnabled_ || dragKind_ != DragKind::None) return;
     const auto p = e.position;
     int dir = 0;
     if (wheel.deltaY > 0.0f) dir = 1;
@@ -778,14 +852,19 @@ void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelD
 
     for (size_t i = 0; i < encoders_.size(); ++i) {
         if (p.getDistanceFrom(encoders_[i].center) > kEncRingR + 6.0f) continue;
-        encoders_[i].visualAngle += float(dir) * 0.25f;
-        processor_.turnEncoder(encoders_[i].hwEncId, dir * 4);
+        auto& enc = encoders_[i];
+        const int transitions = dir + ((enc.lastDir != 0 && dir != enc.lastDir) ? dir : 0);
+        enc.lastDir = dir;
+        enc.visualAngle += float(dir) * 0.20f;
+        processor_.turnEncoder(enc.hwEncId, transitions);
         repaint();
         return;
     }
     if (p.getDistanceFrom(dialCenter_) <= kDialR + 6.0f) {
+        const int transitions = dir + ((dialLastDir_ != 0 && dir != dialLastDir_) ? dir : 0);
+        dialLastDir_ = dir;
         dialAngle_ += float(dir) * 0.30f;
-        processor_.turnDial(dir * 2);
+        processor_.turnDial(transitions);
         repaint();
         return;
     }
@@ -1130,22 +1209,23 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
     drawNoiseFilterIcons(g, { 818.0f, 530.0f }, kEncRingR + 3.5f);
     drawPanelCaption(g, "NoiseSel", { 792.0f, 570.0f, 52.0f, 11.0f }, 8.0f, Palette::kInkShiftGrey, Face::ArchivoCond);
 
-    // Authentic radial calibration scale numbers around calibrated encoders
+    // Authentic radial calibration scale numbers around calibrated encoders (270-deg sweep -135..+135)
     constexpr float kScaleR = kEncRingR + 12.5f;
     const std::initializer_list<std::pair<float, const char*>> kLfoRateScale = {
-        { -128.0f, "34s" }, { -92.0f, "6s" }, { -56.0f, "2s" }, { -18.0f, "2Hz" },
-        { 18.0f, "8Hz" }, { 56.0f, "30Hz" }, { 92.0f, "100" }, { 128.0f, "540" }
+        { -135.0f, "34s" }, { -96.0f, "6s" }, { -58.0f, "2s" }, { -19.0f, "2Hz" },
+        { 19.0f, "8Hz" }, { 58.0f, "30Hz" }, { 96.0f, "100" }, { 135.0f, "540" }
     };
     const std::initializer_list<std::pair<float, const char*>> kEnvTimeScale = {
-        { -126.0f, "0" }, { -90.0f, "5m" }, { -54.0f, "50m" }, { -18.0f, ".3s" },
-        { 18.0f, "1.5" }, { 54.0f, "5s" }, { 90.0f, "15s" }, { 126.0f, "45s" }
+        { -135.0f, "0" }, { -96.0f, "5m" }, { -58.0f, "50m" }, { -19.0f, ".3s" },
+        { 19.0f, "1.5" }, { 58.0f, "5s" }, { 96.0f, "15s" }, { 135.0f, "45s" }
     };
     const std::initializer_list<std::pair<float, const char*>> kZeroToTenScale = {
-        { -126.0f, "0" }, { -72.0f, "3" }, { 0.0f, "6" }, { 72.0f, "9" }, { 126.0f, "10" }
+        { -135.0f, "0" }, { -96.0f, "2" }, { -58.0f, "4" }, { 0.0f, "5" },
+        { 58.0f, "6" }, { 96.0f, "8" }, { 135.0f, "10" }
     };
     const std::initializer_list<std::pair<float, const char*>> kFreqScale = {
-        { -126.0f, "12" }, { -90.0f, "45" }, { -54.0f, "120" }, { -18.0f, "300" },
-        { 18.0f, "800" }, { 54.0f, "2k" }, { 90.0f, "6k" }, { 126.0f, "20k" }
+        { -135.0f, "12" }, { -96.0f, "45" }, { -58.0f, "120" }, { -19.0f, "300" },
+        { 19.0f, "800" }, { 58.0f, "2k" }, { 96.0f, "6k" }, { 135.0f, "20k" }
     };
 
     drawEncoderScale(g, { 234.0f, 354.0f }, kScaleR, kLfoRateScale);

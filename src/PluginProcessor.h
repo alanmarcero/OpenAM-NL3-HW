@@ -239,6 +239,7 @@ private:
     void setToastLocked(const juce::String& msg);
     void trackMidiMessage(const uint8_t* data, int len);
     void releaseTrackedNotesLocked(int channelOrNegAll);
+    uint64_t computeUndoStateHash() const noexcept;
     juce::MemoryBlock capturePatchStateBlock();
     void applyPatchStateBlock(const juce::MemoryBlock& mb, bool preserveLocked = false);
 
@@ -300,6 +301,18 @@ private:
     float lastApvtsAt_     = 0.0f;
     int   lastApvtsSlot_   = 0;
     std::array<int, 20> lastSynthCcVal_{};
+    const MidiCcMapping::Entry* ccMaster_ = nullptr;
+    const MidiCcMapping::Entry* ccArp_    = nullptr;
+    const MidiCcMapping::Entry* ccGlide_  = nullptr;
+    const MidiCcMapping::Entry* ccUnison_ = nullptr;
+    const MidiCcMapping::Entry* ccPitch_  = nullptr;
+    const MidiCcMapping::Entry* ccMod_    = nullptr;
+    const MidiCcMapping::Entry* ccAt_     = nullptr;
+    const MidiCcMapping::Entry* ccSlot_   = nullptr;
+    std::array<const MidiCcMapping::Entry*, 20> synthCcEntries_{};
+    std::vector<std::atomic<float>*> allParamRaws_;
+    uint64_t lastUndoStateHash_ = 0;
+    bool hasUndoStateHash_ = false;
 
     std::atomic<int> activeBundledBank_{ 0 }; // -1 = hardware Flash currentBank_, 0..1 = bundledBanks()
     std::atomic<int> currentBank_{ 0 };

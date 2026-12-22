@@ -268,24 +268,38 @@ juce::Image makeBloomKernel(juce::Colour tint) {
     return dst;
 }
 
-const juce::Image& bloomKernel(BloomTint tint) {
-    static const std::array<juce::Image, 4> kernels {
+struct BloomKernelCache final : private juce::DeletedAtShutdown {
+    std::array<juce::Image, 4> kernels {
         makeBloomKernel(juce::Colour(0xFFFF2436u)),
         makeBloomKernel(juce::Colour(0xFFB6EA34u)),
         makeBloomKernel(juce::Colour(0xFFFFB62Eu)),
         makeBloomKernel(juce::Colour(0xFFC6EE62u)),
     };
-    return kernels[static_cast<size_t>(tint)];
+
+    ~BloomKernelCache() override { instance_ = nullptr; }
+
+    static const std::array<juce::Image, 4>& get() {
+        if (instance_ == nullptr)
+            instance_ = new BloomKernelCache();
+        return instance_->kernels;
+    }
+
+private:
+    static inline BloomKernelCache* instance_ = nullptr;
+};
+
+const juce::Image& bloomKernel(BloomTint tint) {
+    return BloomKernelCache::get()[static_cast<size_t>(tint)];
 }
 }
 
 void paintLedBloom(juce::Graphics& g, float cx, float cy, float diameter, BloomTint tint, float alpha) {
     if (alpha <= 0.01f || diameter <= 1.0f) return;
     juce::Graphics::ScopedSaveState ss(g);
-    g.setOpacity(std::clamp(alpha, 0.0f, 1.0f));
+    g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
+    g.setColour(juce::Colours::white.withAlpha(std::clamp(alpha, 0.0f, 1.0f)));
     const auto& img = bloomKernel(tint);
-    g.drawImage(img, cx - diameter * 0.5f, cy - diameter * 0.5f, diameter, diameter,
-                0.0f, 0.0f, float(img.getWidth()), float(img.getHeight()));
+    g.drawImage(img, juce::Rectangle<float>(cx - diameter * 0.5f, cy - diameter * 0.5f, diameter, diameter));
 }
 
 void shadeSurface(juce::Graphics& g, juce::Rectangle<float> bounds, bool powderBrush) {
@@ -546,14 +560,14 @@ void drawEncoderWithLedRing(juce::Graphics& g, float cx, float cy,
     g.setColour(juce::Colours::white.withAlpha(0.16f));
     g.drawLine(cx - halfChord, chordY, cx + halfChord, chordY, 1.0f);
 
-    // 15 discrete radial rectangular LED diffuser bars at exact 18-deg steps (-126 deg to +126 deg)
+    // 15 discrete radial rectangular LED diffuser bars across hardware-accurate 270 deg (-135 deg to +135 deg)
     constexpr float kDegToRad = 0.0174532925f;
     const float rIn = ringRadius - 2.9f;
     const float rOut = ringRadius + 2.7f;
     const float barHalfW = 1.75f;
 
     for (int i = 0; i < 15; ++i) {
-        const float deg = -126.0f + float(i) * 18.0f;
+        const float deg = -135.0f + float(i) * (270.0f / 14.0f);
         const float rad = (deg - 90.0f) * kDegToRad;
         const float ca = std::cos(rad);
         const float sa = std::sin(rad);

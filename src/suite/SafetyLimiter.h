@@ -43,7 +43,11 @@ public:
         ringR_.fill(0.0f);
         auxRingL_.fill(0.0f);
         auxRingR_.fill(0.0f);
-        peakRing_.fill(0.0f);
+        peakDequeIdx_.fill(0);
+        peakDequeVal_.fill(0.0f);
+        dequeHead_ = 0;
+        dequeTail_ = 0;
+        sampleCounter_ = 0;
         ringPos_ = 0;
         envGain_ = 1.0f;
         prevMode_ = Mode::Off;
@@ -117,7 +121,11 @@ public:
             ringR_.fill(0.0f);
             auxRingL_.fill(0.0f);
             auxRingR_.fill(0.0f);
-            peakRing_.fill(0.0f);
+            peakDequeIdx_.fill(0);
+            peakDequeVal_.fill(0.0f);
+            dequeHead_ = 0;
+            dequeTail_ = 0;
+            sampleCounter_ = 0;
             ringPos_ = 0;
             envGain_ = 1.0f;
             prevHadAux_ = false;
@@ -167,13 +175,21 @@ public:
             } else if (activeMode == Mode::Lookahead) {
                 ringL_[static_cast<size_t>(ringPos_)] = l;
                 ringR_[static_cast<size_t>(ringPos_)] = r;
-                peakRing_[static_cast<size_t>(ringPos_)] = std::max(std::abs(l), std::abs(r));
+                const float curPeak = std::max(std::abs(l), std::abs(r));
 
-                float winPeak = 0.0f;
-                for (int k = 0; k <= kLookaheadSamples; ++k) {
-                    const int idx = (ringPos_ - k) & kRingMask;
-                    winPeak = std::max(winPeak, peakRing_[static_cast<size_t>(idx)]);
+                const uint64_t curIdx = ++sampleCounter_;
+                while (dequeHead_ != dequeTail_
+                       && peakDequeVal_[static_cast<size_t>((dequeTail_ - 1) & kRingMask)] <= curPeak) {
+                    dequeTail_ = (dequeTail_ - 1) & kRingMask;
                 }
+                peakDequeIdx_[static_cast<size_t>(dequeTail_)] = curIdx;
+                peakDequeVal_[static_cast<size_t>(dequeTail_)] = curPeak;
+                dequeTail_ = (dequeTail_ + 1) & kRingMask;
+                while (dequeHead_ != dequeTail_
+                       && curIdx - peakDequeIdx_[static_cast<size_t>(dequeHead_)] > static_cast<uint64_t>(kLookaheadSamples)) {
+                    dequeHead_ = (dequeHead_ + 1) & kRingMask;
+                }
+                const float winPeak = (dequeHead_ != dequeTail_) ? peakDequeVal_[static_cast<size_t>(dequeHead_)] : curPeak;
                 const float desired = (winPeak > ceilingLin && winPeak > 1e-6f) ? (ceilingLin / winPeak) : 1.0f;
                 const float coeff = (desired < envGain_) ? attackCoeff_ : releaseCoeff_;
                 envGain_ = desired + coeff * (envGain_ - desired);
@@ -239,7 +255,11 @@ private:
     std::array<float, kRingSize> ringR_{};
     std::array<float, kRingSize> auxRingL_{};
     std::array<float, kRingSize> auxRingR_{};
-    std::array<float, kRingSize> peakRing_{};
+    std::array<uint64_t, kRingSize> peakDequeIdx_{};
+    std::array<float, kRingSize> peakDequeVal_{};
+    int dequeHead_ = 0;
+    int dequeTail_ = 0;
+    uint64_t sampleCounter_ = 0;
     int ringPos_ = 0;
     Mode prevMode_ = Mode::Off;
     bool prevHadAux_ = false;
