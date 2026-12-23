@@ -18,6 +18,8 @@ public:
     static constexpr int kLogicalW      = 1600;
     static constexpr int kLogicalHBase  = 960;
     static constexpr int kLogicalHInsp  = 1096;
+    static constexpr int kBtnUnisonEnsOn    = -10;
+    static constexpr int kBtnUnisonEnsModel = -11;
 
     explicit Nl3Panel(OpenNl3Processor& processor);
     ~Nl3Panel() override;
@@ -166,6 +168,7 @@ private:
     int   latchedMorphBtnId_ = -1;
     bool  scrollWheelEnabled_ = true;
     bool  injectedState_ = false;
+    uint64_t lastUnisonUiHash_ = 0;
     juce::String activeGestureParamId_;
 
     void buildLayout();
@@ -181,6 +184,7 @@ private:
     int  velocityForKeyPos(int midiNote, juce::Point<float> pos) const;
     float getPotValue(int potId) const;
     void setPotValue(int potId, float v);
+    void showUnisonModelMenu();
 
     void paintStaticFaceplate(juce::Graphics& g);
     void paintTopBar(juce::Graphics& g);

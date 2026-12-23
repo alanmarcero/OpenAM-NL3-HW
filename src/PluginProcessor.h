@@ -6,6 +6,7 @@
 #include "hw/Nl3Board.h"
 #include "hw/Nl3RomLoader.h"
 #include "suite/AbSlots.h"
+#include "suite/AnalogUnisonEnsemble.h"
 #include "suite/ExtendedSettings.h"
 #include "suite/ExtendedSettingsDialog.h"
 #include "suite/LastSessionState.h"
@@ -77,7 +78,7 @@ public:
 
     // AudioProcessor overrides
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
-    void releaseResources() override {}
+    void releaseResources() override;
     void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
@@ -253,6 +254,7 @@ private:
     suite::ExtendedSettings extSettings_;
     mutable suite::TripleBuffer<suite::RtSettings> rtSettings_;
     suite::MtsEspClient mtsEsp_;
+    suite::AnalogUnisonEnsemble analogUnison_;
     suite::SafetyLimiter safetyLimiter_;
     suite::PostFxRack postFx_;
     suite::MidiOutFramer<> midiOutFramer_;
@@ -309,6 +311,16 @@ private:
     const MidiCcMapping::Entry* ccMod_    = nullptr;
     const MidiCcMapping::Entry* ccAt_     = nullptr;
     const MidiCcMapping::Entry* ccSlot_   = nullptr;
+    const std::atomic<float>* unisonEnsOnRaw_      = nullptr;
+    const std::atomic<float>* unisonEnsModelRaw_   = nullptr;
+    const std::atomic<float>* unisonEnsVoicesRaw_  = nullptr;
+    const std::atomic<float>* unisonEnsDetuneRaw_  = nullptr;
+    const std::atomic<float>* unisonEnsSpreadRaw_  = nullptr;
+    const std::atomic<float>* unisonEnsBodyRaw_    = nullptr;
+    const std::atomic<float>* unisonEnsVintageRaw_ = nullptr;
+    const MidiCcMapping::Entry* ccUniVoices_ = nullptr;
+    const MidiCcMapping::Entry* ccUniDetune_ = nullptr;
+    const MidiCcMapping::Entry* ccUniSpread_ = nullptr;
     std::array<const MidiCcMapping::Entry*, 20> synthCcEntries_{};
     std::vector<std::atomic<float>*> allParamRaws_;
     uint64_t lastUndoStateHash_ = 0;

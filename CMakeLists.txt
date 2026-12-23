@@ -1,4 +1,4 @@
-# OpenAM-NL3-HW: Hardware-Level Clavia Nord Lead 3 Synthesizer Emulator (VST3 / AU / LV2 / Standalone)
+# OpenAM-NL3-HW: Hardware-Level Lead 3 Synthesizer Emulator (VST3 / AU / LV2 / Standalone)
 cmake_minimum_required(VERSION 3.22)
 
 if(APPLE)

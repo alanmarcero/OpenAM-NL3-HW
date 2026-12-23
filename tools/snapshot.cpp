@@ -221,6 +221,13 @@ int runAutomatedChecks() {
     // 4. Multi-output bus support & editor overlay + QWERTY default OFF
     {
         OpenNl3Processor p;
+        check(p.apvts().getRawParameterValue("openam_unison_on") != nullptr
+                  && p.apvts().getRawParameterValue("openam_unison_on")->load() < 0.5f
+                  && std::lround(p.apvts().getRawParameterValue("openam_unison_model")->load()) == 1
+                  && std::lround(p.apvts().getRawParameterValue("openam_unison_voices")->load()) == 4
+                  && std::fabs(p.apvts().getRawParameterValue("openam_unison_detune")->load() - 14.0f) < 0.05f
+                  && std::fabs(p.apvts().getRawParameterValue("openam_unison_spread")->load() - 75.0f) < 0.05f,
+              "Analog Unison APVTS parameters default to off, model=1, voices=4, detune=14ct, spread=75%");
         check(p.getBusCount(false) == 2, "Main Out A/B + Aux Out C/D buses exposed");
         std::unique_ptr<OpenNl3Editor> ed(static_cast<OpenNl3Editor*>(p.createEditor()));
         check(ed != nullptr, "Editor instantiated");

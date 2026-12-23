@@ -24,9 +24,9 @@ struct Nl3RomImage {
 class Nl3RomLoader {
 public:
     // Load from any supported container:
-    //   - Nord Lead 3 OS v1.20 (via MIDI).zip
-    //   - Nord Lead 3 OS v1.20 Update.exe
-    //   - Extracted Clavia OS update payload ("Clavia OS update file V1.0\0Lead3\0...")
+    //   - Lead 3 OS v1.20 (via MIDI).zip
+    //   - Lead 3 OS v1.20 Update.exe
+    //   - Extracted OS update payload ("... OS update file V1.0\0Lead3\0...")
     //   - Already-decompressed inner OS image (containing DSP + CODE sections)
     static bool loadFromFile(const std::string& path, Nl3RomImage& out);
     static bool loadFromMemory(const uint8_t* data, size_t size,

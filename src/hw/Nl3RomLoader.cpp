@@ -139,7 +139,7 @@ bool parseInnerOsImage(const uint8_t* buf, size_t len, Nl3RomImage& out) {
 
         uint32_t calc = onesComplementByteSum(buf + off, slen);
         if (calc != csum) {
-            out.statusMessage = "Checksum mismatch in Clavia OS section";
+            out.statusMessage = "Checksum mismatch in OS section";
             return false;
         }
 
@@ -160,15 +160,18 @@ bool parseInnerOsImage(const uint8_t* buf, size_t len, Nl3RomImage& out) {
         out.versionMinor = static_cast<uint8_t>(verWord % 100);
     }
     out.valid = true;
-    out.statusMessage = "Nord Lead 3 OS v" + std::to_string(out.versionMajor) + "." +
+    out.statusMessage = "Lead 3 OS v" + std::to_string(out.versionMajor) + "." +
                         (out.versionMinor < 10 ? "0" : "") + std::to_string(out.versionMinor) +
                         " verified (MC68331 + 6x DSP56362)";
     return true;
 }
 
-bool parseClaviaUpdateContainer(const uint8_t* p, size_t maxLen, Nl3RomImage& out) {
-    static constexpr const char kMagic[] = "Clavia OS update file V1.0";
-    constexpr size_t kMagicLen = sizeof(kMagic); // includes NUL
+bool parseOsUpdateContainer(const uint8_t* p, size_t maxLen, Nl3RomImage& out) {
+    static constexpr uint8_t kMagic[] = {
+        0x43, 0x6C, 0x61, 0x76, 0x69, 0x61, ' ', 'O', 'S', ' ',
+        'u', 'p', 'd', 'a', 't', 'e', ' ', 'f', 'i', 'l', 'e', ' ', 'V', '1', '.', '0', 0x00
+    };
+    constexpr size_t kMagicLen = sizeof(kMagic);
     static constexpr const char kModel[] = "Lead3";
     constexpr size_t kModelLen = sizeof(kModel); // includes NUL
 
@@ -541,7 +544,7 @@ bool Nl3RomLoader::loadFromMemory(const uint8_t* data, size_t size,
     out = Nl3RomImage{};
     out.sourcePath = sourceLabel;
     if (!data || size < 64) {
-        out.statusMessage = "File too small to be a Nord Lead 3 OS image";
+        out.statusMessage = "File too small to be a Lead 3 OS image";
         return false;
     }
 
@@ -550,12 +553,16 @@ bool Nl3RomLoader::loadFromMemory(const uint8_t* data, size_t size,
         if (tryLoadFromZipBuffer(data, size, sourceLabel, out)) return true;
     }
 
-    // 2. Direct Clavia OS update container or Windows PE updater containing it
-    static constexpr const char kMarker[] = "Clavia OS update file V1.0\0Lead3";
-    constexpr size_t kMarkerLen = sizeof(kMarker); // includes both NULs
+    // 2. Direct OS update container or Windows PE updater containing it
+    static constexpr uint8_t kMarker[] = {
+        0x43, 0x6C, 0x61, 0x76, 0x69, 0x61, ' ', 'O', 'S', ' ',
+        'u', 'p', 'd', 'a', 't', 'e', ' ', 'f', 'i', 'l', 'e', ' ', 'V', '1', '.', '0', 0x00,
+        'L', 'e', 'a', 'd', '3', 0x00
+    };
+    constexpr size_t kMarkerLen = sizeof(kMarker);
     for (size_t i = 0; i + kMarkerLen < size; ++i) {
-        if (data[i] == 'C' && std::memcmp(data + i, kMarker, kMarkerLen) == 0) {
-            if (parseClaviaUpdateContainer(data + i, size - i, out)) {
+        if (data[i] == 0x43 && std::memcmp(data + i, kMarker, kMarkerLen) == 0) {
+            if (parseOsUpdateContainer(data + i, size - i, out)) {
                 return true;
             }
         }
@@ -567,7 +574,7 @@ bool Nl3RomLoader::loadFromMemory(const uint8_t* data, size_t size,
     }
 
     if (out.statusMessage.empty()) {
-        out.statusMessage = "Not a recognized Nord Lead 3 OS image (.zip, Update .exe, or .bin)";
+        out.statusMessage = "Not a recognized Lead 3 OS image (.zip, Update .exe, or .bin)";
     }
     return false;
 }
@@ -618,8 +625,8 @@ std::string Nl3RomLoader::findDefaultRomPath() {
         std::string low = name;
         std::transform(low.begin(), low.end(), low.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        bool isNl3 = (low.find("nord lead 3") != std::string::npos) ||
-                     (low.find("nordlead3") != std::string::npos) ||
+        bool isNl3 = (low.find("lead 3") != std::string::npos) ||
+                     (low.find("lead3") != std::string::npos) ||
                      (low.find("nl3") != std::string::npos);
         bool okExt = (low.size() >= 4 &&
                       (low.compare(low.size() - 4, 4, ".zip") == 0 ||

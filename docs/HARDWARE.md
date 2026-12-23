@@ -1,6 +1,6 @@
-# Clavia Nord Lead 3 Hardware Architecture & Reverse-Engineered Memory Map
+# Lead 3 Hardware Architecture & Reverse-Engineered Memory Map
 
-This document records the hardware architecture verified by executing the unmodified **Clavia Nord Lead 3 OS v1.20** firmware inside OpenNL3.
+This document records the hardware architecture verified by executing the unmodified **Lead 3 OS v1.20** firmware inside OpenNL3.
 
 ## 1. System Overview
 
@@ -46,9 +46,9 @@ Logical ADC channels are rotated by 1 slot inside QSPI RX RAM (`$1222DA`):
 | `qspiRx[6]` (`$FFFD0C`) | Ch 5 | Control Pedal (gated by SIM Port E `$FFFA11` bit 3 plug-detect) |
 | `qspiRx[7]` (`$FFFD0E`) | Ch 6 | Channel Aftertouch |
 
-## 4. ROM Packaging Format (`Nord Lead 3 OS v1.20`)
+## 4. ROM Packaging Format (`Lead 3 OS v1.20`)
 
-The official Clavia updater executable embeds a compressed firmware payload containing two LZO1X-compressed blocks verified by a 1's-complement checksum:
+The OS v1.20 updater executable embeds a compressed firmware payload containing two LZO1X-compressed blocks verified by a 1's-complement checksum:
 - **MC68331 OS Code:** `0x317A8` bytes loaded to SRAM `$100000`
 - **DSP56362 Firmware & Wavetables:** `0x7F94` bytes loaded to Flash `$300164`
 

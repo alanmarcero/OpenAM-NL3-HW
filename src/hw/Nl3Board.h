@@ -13,7 +13,7 @@
 
 namespace nl3 {
 
-// Verified Clavia Nord Lead 3 OS v1.20 hardware front-panel IDs (extracted directly from ROM tables)
+// Verified Lead 3 OS v1.20 hardware front-panel IDs (extracted directly from ROM tables)
 namespace hw {
 
 // 26 Infinite Rotary Encoders -> hardware encoder IDs ($128326) & 15-LED ring bases ($11980e / $100a0a)
@@ -201,7 +201,7 @@ enum LedId : uint16_t {
 
 } // namespace hw
 
-// Complete Clavia Nord Lead 3 hardware motherboard:
+// Complete Lead 3 hardware motherboard:
 //   - Motorola MC68331 (25.166 MHz CPU32) + SIM/PIT + QSM(SCI MIDI, QSPI ADC) + GPT
 //   - 256 KB SRAM ($100000-$13FFFF) + 1 MB Flash ($300000-$3FFFFF, Intel 28F008 / AMD 29F080)
 //   - 6 x Motorola DSP56362 connected via HI08 ($0FF9F0..$0FF8F8) + ESAI/DMA TDM chain
@@ -351,10 +351,10 @@ public:
     std::vector<uint8_t> flash;
     Nl3RomImage rom;
 
-    // Hardware model ID read from $0FF00B: 1 = Nord Lead 3 Keyboard, 3 = Nord Rack 3
+    // Hardware model ID read from $0FF00B: 1 = Lead 3 Keyboard, 3 = Rack 3
     uint8_t hardwareModelId = 1;
 
-    // Native Nord Lead 3 internal DAC sample rate (44.1 kHz external DAC, 2x oversampled 88.2 kHz voice DSP)
+    // Native Lead 3 internal DAC sample rate (44.1 kHz external DAC, 2x oversampled 88.2 kHz voice DSP)
     // Verified against OS v1.20 oscillator pitch table: MIDI A4 (note 69) = 440.00 Hz!
     double nativeSampleRate = 44100.0;
     double hostSampleRate   = 48000.0;
