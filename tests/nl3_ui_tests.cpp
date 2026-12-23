@@ -631,7 +631,7 @@ void testStuckNotes() {
     std::cout << "\n=== Stuck Notes ===\n";
     OpenNl3Processor proc;
     if (!proc.getUiState().hw.romLoaded) {
-        std::cout << "[SKIP] Stuck-note checks need the Nord Lead 3 OS ROM\n";
+        std::cout << "[SKIP] Stuck-note checks need the Lead 3 OS ROM\n";
         return;
     }
     proc.setPlayConfigDetails(0, 2, 44100.0, 256);

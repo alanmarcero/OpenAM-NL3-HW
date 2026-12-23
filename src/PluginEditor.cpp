@@ -17,7 +17,7 @@ static constexpr KeyMapEntry kQwertyMap[] = {
 OpenNl3Editor::OpenNl3Editor(OpenNl3Processor& processor)
     : AudioProcessorEditor(&processor), processor_(processor), panel_(processor) {
     setTitle("OpenAM-NL3-HW");
-    setDescription("Hardware-Level Clavia Nord Lead 3 Synthesizer Emulator");
+    setDescription("Hardware-Level Lead 3 Synthesizer Emulator");
 
     addAndMakeVisible(panel_);
     addAndMakeVisible(hoverBar_);
@@ -228,7 +228,7 @@ void OpenNl3Editor::togglePatchBrowserOverlay() {
         cb.onPastePatch = [this]() { processor_.pastePatchFromClipboard(); };
         cb.onImportFiles = [this]() {
             fileChooser_ = std::make_unique<juce::FileChooser>(
-                "Import Nord Lead 3 SysEx / Patch / Pack", juce::File(), "*.syx;*.mid;*.nl3patch;*.zip");
+                "Import Lead 3 SysEx / Patch / Pack", juce::File(), "*.syx;*.mid;*.nl3patch;*.zip");
             juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
                                       | juce::FileBrowserComponent::canSelectMultipleItems,
@@ -239,7 +239,7 @@ void OpenNl3Editor::togglePatchBrowserOverlay() {
                 });
         };
         cb.onExportSyx = [this]() {
-            fileChooser_ = std::make_unique<juce::FileChooser>("Export Nord Lead 3 Patch (.syx)", juce::File(), "*.syx");
+            fileChooser_ = std::make_unique<juce::FileChooser>("Export Lead 3 Patch (.syx)", juce::File(), "*.syx");
             juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
                 [safe](const juce::FileChooser& fc) {
@@ -249,7 +249,7 @@ void OpenNl3Editor::togglePatchBrowserOverlay() {
                 });
         };
         cb.onExportZip = [this]() {
-            fileChooser_ = std::make_unique<juce::FileChooser>("Export Nord Lead 3 Patch Pack (.zip)", juce::File(), "*.zip");
+            fileChooser_ = std::make_unique<juce::FileChooser>("Export Lead 3 Patch Pack (.zip)", juce::File(), "*.zip");
             juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
                 [safe](const juce::FileChooser& fc) {
@@ -295,7 +295,7 @@ void OpenNl3Editor::toggleExtendedSettingsOverlay() {
         auto hwInfo = processor_.buildHardwareRomInfo();
         hwInfo.onBrowseRom = [this]() {
             fileChooser_ = std::make_unique<juce::FileChooser>(
-                "Select Nord Lead 3 OS ROM (.zip / .exe / .bin)", juce::File(), "*.zip;*.exe;*.bin");
+                "Select Lead 3 OS ROM (.zip / .exe / .bin)", juce::File(), "*.zip;*.exe;*.bin");
             juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                 [safe](const juce::FileChooser& fc) {
@@ -305,7 +305,7 @@ void OpenNl3Editor::toggleExtendedSettingsOverlay() {
                 });
         };
         hwInfo.onBackupNvram = [this]() {
-            fileChooser_ = std::make_unique<juce::FileChooser>("Backup Nord Lead 3 User Flash (.bin)", juce::File(), "*.bin");
+            fileChooser_ = std::make_unique<juce::FileChooser>("Backup Lead 3 User Flash (.bin)", juce::File(), "*.bin");
             juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
                 [safe](const juce::FileChooser& fc) {
@@ -315,7 +315,7 @@ void OpenNl3Editor::toggleExtendedSettingsOverlay() {
                 });
         };
         hwInfo.onRestoreNvram = [this]() {
-            fileChooser_ = std::make_unique<juce::FileChooser>("Restore Nord Lead 3 User Flash (.bin)", juce::File(), "*.bin");
+            fileChooser_ = std::make_unique<juce::FileChooser>("Restore Lead 3 User Flash (.bin)", juce::File(), "*.bin");
             juce::Component::SafePointer<OpenNl3Editor> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                 [safe](const juce::FileChooser& fc) {

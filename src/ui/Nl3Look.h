@@ -35,11 +35,11 @@ enum class ButtonStyle {
 };
 
 struct Palette {
-    // Measured Clavia Nord Lead 3 physical surface palette (RAL 3020 red, slate Lexan, steel grey, ochre gold)
-    static constexpr uint32_t kNordRedHi     = 0xFFD62A36u;
-    static constexpr uint32_t kNordRedMid    = 0xFFC61E2Bu;
-    static constexpr uint32_t kNordRedLo     = 0xFF9C141Fu;
-    static constexpr uint32_t kNordRedEdge   = 0xFF6B0B13u;
+    // Measured Lead 3 physical surface palette (RAL 3020 red, slate Lexan, steel grey, ochre gold)
+    static constexpr uint32_t kPanelRedHi    = 0xFFD62A36u;
+    static constexpr uint32_t kPanelRedMid   = 0xFFC61E2Bu;
+    static constexpr uint32_t kPanelRedLo    = 0xFF9C141Fu;
+    static constexpr uint32_t kPanelRedEdge  = 0xFF6B0B13u;
 
     static constexpr uint32_t kSlateHi       = 0xFF333D4Cu;
     static constexpr uint32_t kSlateMid      = 0xFF2C3542u;

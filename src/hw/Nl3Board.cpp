@@ -19,7 +19,7 @@ namespace nl3 {
 
 namespace {
 
-// Decode Nord Lead 3 7-segment bitmask to ASCII character (standard active-low or active-high)
+// Decode Lead 3 7-segment bitmask to ASCII character (standard active-low or active-high)
 char decodeSevenSegChar(uint8_t segs) {
     // Active-LOW 7-segment display (0xFF = all off, 0xC0 = '0')
     uint8_t s = static_cast<uint8_t>(~segs) & 0x7Fu;
@@ -120,9 +120,9 @@ std::string Nl3Board::LcdState::rowText(int row) const {
         if (c >= 0x20 && c < 0x7F) {
             out[size_t(i)] = static_cast<char>(c);
         } else if (c < 16) {
-            // Clavia Nord Lead 3 custom HD44780 CGRAM descender glyphs (0x08..0x0F alias slots 0..7)
-            static constexpr char kClaviaCgram[8] = { 'g', 'p', 'q', 'y', 'j', ' ', ' ', ' ' };
-            out[size_t(i)] = kClaviaCgram[c & 7u];
+            // Custom HD44780 CGRAM descender glyphs (0x08..0x0F alias slots 0..7)
+            static constexpr char kCustomCgram[8] = { 'g', 'p', 'q', 'y', 'j', ' ', ' ', ' ' };
+            out[size_t(i)] = kCustomCgram[c & 7u];
         } else {
             out[size_t(i)] = ' ';
         }
@@ -275,7 +275,7 @@ bool Nl3Board::loadRom(const Nl3RomImage& img) {
 }
 
 void Nl3Board::formatMinimalFlashFs() {
-    // Keep user Flash erased (0xFF) unless formatted; we also check what Clavia's FS mount
+    // Keep user Flash erased (0xFF) unless formatted; we also check what the OS FS mount
     // expects on boot and populate a valid filesystem header if needed.
 }
 
@@ -364,7 +364,7 @@ void Nl3Board::reset(bool formatEmptyFlash) {
     midiTxCount = 0;
     booted      = false;
 
-    // Reset MC68331 to Nord Lead 3 OS entry point 0x00100000
+    // Reset MC68331 to Lead 3 OS entry point 0x00100000
     cpu.reset(rom.valid ? rom.codeLoadAddr : kSramBase, kSramBase + kSramSize);
 }
 
@@ -1069,7 +1069,7 @@ void Nl3Board::stepNativeSamplePair() {
 bool Nl3Board::boot(int maxVirtualMs) {
     if (!rom.valid) return false;
     // Step MC68331 in 1 ms increments until all 6 DSPs have HF0 asserted AND OS leaves splash screen
-    // (Splash screen displays "Nord Lead 3 / Version 1.20" while Flash FS mounts and LEDs self-test)
+    // (Splash screen displays "Lead 3 / Version 1.20" while Flash FS mounts and LEDs self-test)
     int settledMs = 0;
     for (int ms = 0; ms < maxVirtualMs; ++ms) {
         stepCpuForDuration(0.001);
@@ -1082,7 +1082,7 @@ bool Nl3Board::boot(int maxVirtualMs) {
         }
         if (allGo && pitTicks >= 80) {
             std::string r0 = lcd.rowText(0);
-            if (r0.find("Nord Lead 3") == std::string::npos && r0.find("Nord Rack 3") == std::string::npos) {
+            if (r0.find("Lead 3") == std::string::npos && r0.find("Rack 3") == std::string::npos) {
                 if (++settledMs >= 250) {
                     for (int k = 0; k < 8; ++k) stepNativeSamplePair();
                     booted = true;
