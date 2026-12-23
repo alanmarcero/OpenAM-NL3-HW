@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
 
@@ -718,6 +719,9 @@ void testStuckNotes() {
 } // namespace
 
 int main() {
+#if JUCE_LINUX
+    juce::JUCEApplicationBase::createInstance = []() -> juce::JUCEApplicationBase* { return nullptr; };
+#endif
     juce::ScopedJuceInitialiser_GUI gui;
     testBundledPresetBanks();
     testAuxLookaheadAlignmentAndMidiClock();

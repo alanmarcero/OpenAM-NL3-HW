@@ -237,6 +237,9 @@ int runAutomatedChecks() {
 } // namespace
 
 int main(int argc, char** argv) {
+#if JUCE_LINUX
+    juce::JUCEApplicationBase::createInstance = []() -> juce::JUCEApplicationBase* { return nullptr; };
+#endif
     juce::ScopedJuceInitialiser_GUI gui;
     if (argc > 1 && std::strcmp(argv[1], "--verify-ui") == 0)
         return runAutomatedChecks();
