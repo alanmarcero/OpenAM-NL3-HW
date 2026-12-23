@@ -71,8 +71,23 @@ void Nl3Panel::setInspectorVisible(bool show) {
 void Nl3Panel::refreshState() {
     if (injectedState_) return;
     auto next = processor_.getUiState();
+    auto computeUniHash = [&]() -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        const char* ids[] = {
+            "openam_unison_on", "openam_unison_model", "openam_unison_voices",
+            "openam_unison_detune", "openam_unison_spread", "openam_unison_body", "openam_unison_vintage"
+        };
+        for (const char* id : ids) {
+            if (const auto* raw = processor_.apvts().getRawParameterValue(id)) {
+                h ^= static_cast<uint64_t>(std::lround(raw->load() * 100.0f));
+                h *= 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    const uint64_t nextUniHash = computeUniHash();
     auto changed = [&]() -> bool {
-        if (!hasPaintedInitialState_) return true;
+        if (!hasPaintedInitialState_ || nextUniHash != lastUnisonUiHash_) return true;
         const auto& a = state_;
         const auto& b = next;
         if (a.hw.romLoaded != b.hw.romLoaded || a.hw.booted != b.hw.booted
@@ -124,6 +139,7 @@ void Nl3Panel::refreshState() {
     };
     if (!changed()) return;
     state_ = std::move(next);
+    lastUnisonUiHash_ = nextUniHash;
     hasPaintedInitialState_ = true;
     repaint();
 }
@@ -447,9 +463,15 @@ void Nl3Panel::buildLayout() {
     addLed(nl3::hw::LED_FLT2_ENV, 1484.0f, 709.0f, 2.5f, LedColor::Red);
 
     // =========================================================================
-    // BOTTOM KEYBOARD & AUTHENTIC CLAVIA LEFT-HAND PERFORMANCE CHEEK
+    // BOTTOM KEYBOARD & LEFT-HAND PERFORMANCE CHEEK
     // Staggered horizontal beechwood U-saddle Pitch Stick + Slim Stone Mod Wheel
     // =========================================================================
+    addBtn("UNISON", "", kBtnUnisonEnsOn,    0xFFFFu, 1344.0f, 166.0f, 70.0f, 21.0f, LedColor::Red,   ButtonStyle::Standard, false, true, false);
+    addBtn("ANALOG", "", kBtnUnisonEnsModel, 0xFFFFu, 1454.0f, 166.0f, 94.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, false, true, false);
+    pots_.push_back({ "Voices", 4, 13.5f, false, { 1372.0f, 224.0f } });
+    pots_.push_back({ "Detune", 5, 13.5f, false, { 1445.0f, 224.0f } });
+    pots_.push_back({ "Spread", 6, 13.5f, false, { 1518.0f, 224.0f } });
+
     pitchStickRect_ = {  56.0f, 774.0f,  96.0f,  36.0f };
     modWheelRect_   = { 190.0f, 795.0f,  24.0f, 126.0f };
     keybedRect_     = { 250.0f, 755.0f, 1320.0f, 191.0f };
@@ -465,6 +487,13 @@ float Nl3Panel::getPotValue(int potId) const {
     if (potId == 1) return state_.arpRate;
     if (potId == 2) return state_.glideRate;
     if (potId == 3) return state_.unisonAmt;
+    static constexpr const char* kUniIds[3] = {
+        "openam_unison_voices", "openam_unison_detune", "openam_unison_spread"
+    };
+    if (potId >= 4 && potId <= 6) {
+        if (auto* p = processor_.apvts().getParameter(kUniIds[potId - 4]))
+            return std::clamp(p->getValue(), 0.0f, 1.0f);
+    }
     return 0.5f;
 }
 
@@ -474,11 +503,59 @@ void Nl3Panel::setPotValue(int potId, float v) {
     if (potId == 1) { processor_.setArpRate(clamped);     state_.arpRate = clamped;     return; }
     if (potId == 2) { processor_.setGlideRate(clamped);   state_.glideRate = clamped;   return; }
     if (potId == 3) { processor_.setUnisonAmt(clamped);   state_.unisonAmt = clamped;   return; }
+    static constexpr const char* kUniIds[3] = {
+        "openam_unison_voices", "openam_unison_detune", "openam_unison_spread"
+    };
+    if (potId >= 4 && potId <= 6) {
+        if (auto* p = processor_.apvts().getParameter(kUniIds[potId - 4]))
+            p->setValueNotifyingHost(clamped);
+    }
+}
+
+void Nl3Panel::showUnisonModelMenu() {
+    auto* modelP = dynamic_cast<juce::RangedAudioParameter*>(processor_.apvts().getParameter("openam_unison_model"));
+    auto* bodyP  = dynamic_cast<juce::RangedAudioParameter*>(processor_.apvts().getParameter("openam_unison_body"));
+    auto* vintP  = dynamic_cast<juce::RangedAudioParameter*>(processor_.apvts().getParameter("openam_unison_vintage"));
+    if (modelP == nullptr) return;
+
+    const int curModel = std::clamp(int(std::lround(processor_.apvts().getRawParameterValue("openam_unison_model")->load())), 0, 2);
+    const bool bodyOn = bodyP == nullptr || processor_.apvts().getRawParameterValue("openam_unison_body")->load() >= 0.5f;
+    const bool vintOn = vintP == nullptr || processor_.apvts().getRawParameterValue("openam_unison_vintage")->load() >= 0.5f;
+
+    juce::PopupMenu menu;
+    menu.addSectionHeader("Unison Circuit Model");
+    menu.addItem(1, "Classic Digital", true, curModel == 0);
+    menu.addItem(2, "Analog Ensemble (60% Detune)", true, curModel == 1);
+    menu.addItem(3, "Analog Ensemble (Full Detune)", true, curModel == 2);
+    menu.addSeparator();
+    menu.addSectionHeader("Analog Character");
+    menu.addItem(4, "Center Body Anchor (ZDF Low Split)", curModel > 0 && bodyP != nullptr, bodyOn);
+    menu.addItem(5, "Vintage Card Drift & Trim", curModel > 0 && vintP != nullptr, vintOn);
+
+    juce::Component::SafePointer<Nl3Panel> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withParentComponent(getTopLevelComponent()),
+        [safeThis, modelP, bodyP, vintP, bodyOn, vintOn](int choice) {
+            if (safeThis == nullptr || choice <= 0) return;
+            if (choice >= 1 && choice <= 3) {
+                modelP->beginChangeGesture();
+                modelP->setValueNotifyingHost(modelP->convertTo0to1(float(choice - 1)));
+                modelP->endChangeGesture();
+            } else if (choice == 4 && bodyP != nullptr) {
+                bodyP->beginChangeGesture();
+                bodyP->setValueNotifyingHost(bodyOn ? 0.0f : 1.0f);
+                bodyP->endChangeGesture();
+            } else if (choice == 5 && vintP != nullptr) {
+                vintP->beginChangeGesture();
+                vintP->setValueNotifyingHost(vintOn ? 0.0f : 1.0f);
+                vintP->endChangeGesture();
+            }
+            safeThis->repaint();
+        });
 }
 
 void Nl3Panel::openRomPicker() {
     fileChooser_ = std::make_unique<juce::FileChooser>(
-        "Select Clavia Nord Lead 3 OS ROM (.zip / .exe / .bin)",
+        "Select Lead 3 OS ROM (.zip / .exe / .bin)",
         juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile("Downloads"),
         "*.zip;*.exe;*.bin");
     juce::Component::SafePointer<Nl3Panel> safeThis(this);
@@ -494,7 +571,7 @@ void Nl3Panel::openRomPicker() {
 
 void Nl3Panel::openSysexPicker() {
     fileChooser_ = std::make_unique<juce::FileChooser>(
-        "Import Nord Lead 3 Patch / Bank SysEx (.syx)",
+        "Import Lead 3 Patch / Bank SysEx (.syx)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
         "*.syx;*.mid");
     juce::Component::SafePointer<Nl3Panel> safeThis(this);
@@ -584,24 +661,31 @@ void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
     if (next == hover_) return;
     hover_ = next;
     if (onHoverInfo) {
-        static constexpr const char* kPotParamIds[4] = { "masterLevel", "arpRate", "glideRate", "unisonAmt" };
+        static constexpr const char* kPotParamIds[7] = {
+            "masterLevel", "arpRate", "glideRate", "unisonAmt",
+            "openam_unison_voices", "openam_unison_detune", "openam_unison_spread"
+        };
         if (hover_.pot >= 0 && hover_.pot < int(pots_.size())) {
             const auto& pot = pots_[size_t(hover_.pot)];
-            const int pid = std::clamp(pot.potId, 0, 3);
+            const int pid = std::clamp(pot.potId, 0, 6);
             const juce::String id(kPotParamIds[pid]);
-            const auto valStr = (pid == 1)
-                ? (juce::String(juce::roundToInt(40.0f + getPotValue(pid) * 260.0f)) + " BPM")
-                : (juce::String(juce::roundToInt(getPotValue(pid) * 100.0f)) + "%");
+            const float norm = getPotValue(pid);
+            juce::String valStr = juce::String(juce::roundToInt(norm * 100.0f)) + "%";
+            if (pid == 1) valStr = juce::String(juce::roundToInt(40.0f + norm * 260.0f)) + " BPM";
+            if (pid == 4) valStr = juce::String(juce::roundToInt(2.0f + norm * 10.0f)) + " voices";
+            if (pid == 5) valStr = juce::String(norm * 50.0f, 1) + " ct";
             onHoverInfo(pot.label, valStr, processor_.midiCc().assignment(id),
                         processor_.midiCc().isLocked(id), processor_.midiCc().isLearning(id),
                         "Drag to adjust, Shift fine, double-click reset, right-click for Lock/CC");
         } else if (hover_.enc >= 0 && hover_.enc < int(encoders_.size())) {
             onHoverInfo(encoders_[size_t(hover_.enc)].label, "LED Ring Encoder", -1, false, false,
-                        "Drag or scroll to adjust Nord Lead 3 infinite encoder (Shift fine)");
+                        "Drag or scroll to adjust Lead 3 infinite encoder (Shift fine)");
         } else if (hover_.btn >= 0 && hover_.btn < int(buttons_.size())) {
             const auto& b = buttons_[size_t(hover_.btn)];
-            onHoverInfo(b.label, b.shiftSub.isNotEmpty() ? ("Shift: " + b.shiftSub) : "", -1, false, false,
-                        "Nord Lead 3 front-panel hardware switch");
+            const char* desc = "Lead 3 front-panel hardware switch";
+            if (b.hwBtnId == kBtnUnisonEnsOn) desc = "Toggle multi-voice Analog Unison Ensemble stage";
+            if (b.hwBtnId == kBtnUnisonEnsModel) desc = "Click to cycle Classic / Analog 60% / Analog Full; right-click for Body & Vintage menu";
+            onHoverInfo(b.label, b.shiftSub.isNotEmpty() ? ("Shift: " + b.shiftSub) : "", -1, false, false, desc);
         } else if (hover_.dial) {
             onHoverInfo("Program / Data Dial", "Rotary", -1, false, false, "Drag or scroll to step programs / menu values");
         } else {
@@ -623,11 +707,14 @@ void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
     if (e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown()) return;
     releaseActiveDrag(false);
     const auto p = e.position;
-    static constexpr float kPotDefaults[4] = { 0.90f, 0.38f, 0.16f, 0.25f };
-    static constexpr const char* kPotParamIds[4] = { "masterLevel", "arpRate", "glideRate", "unisonAmt" };
+    static constexpr float kPotDefaults[7] = { 0.90f, 0.38f, 0.16f, 0.25f, 0.20f, 0.28f, 0.75f };
+    static constexpr const char* kPotParamIds[7] = {
+        "masterLevel", "arpRate", "glideRate", "unisonAmt",
+        "openam_unison_voices", "openam_unison_detune", "openam_unison_spread"
+    };
     for (const auto& pot : pots_) {
         if (p.getDistanceFrom(pot.center) > pot.radius + 7.0f) continue;
-        const int pid = std::clamp(pot.potId, 0, 3);
+        const int pid = std::clamp(pot.potId, 0, 6);
         processor_.uiBeginParamGesture(kPotParamIds[pid]);
         setPotValue(pid, kPotDefaults[pid]);
         processor_.uiEndParamGesture(kPotParamIds[pid]);
@@ -645,11 +732,25 @@ void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
 
 void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
     const auto p = e.position;
-    static constexpr const char* kPotParamIds[4] = { "masterLevel", "arpRate", "glideRate", "unisonAmt" };
+    static constexpr const char* kPotParamIds[7] = {
+        "masterLevel", "arpRate", "glideRate", "unisonAmt",
+        "openam_unison_voices", "openam_unison_detune", "openam_unison_spread"
+    };
     if (e.mods.isPopupMenu() || e.mods.isAltDown()) {
         for (const auto& pot : pots_) {
             if (p.getDistanceFrom(pot.center) <= pot.radius + 7.0f) {
-                processor_.midiCc().showMenu(kPotParamIds[std::clamp(pot.potId, 0, 3)], *this);
+                processor_.midiCc().showMenu(kPotParamIds[std::clamp(pot.potId, 0, 6)], *this);
+                return;
+            }
+        }
+        for (const auto& btn : buttons_) {
+            if (!btn.bounds.contains(p)) continue;
+            if (btn.hwBtnId == kBtnUnisonEnsModel) {
+                showUnisonModelMenu();
+                return;
+            }
+            if (btn.hwBtnId == kBtnUnisonEnsOn) {
+                processor_.midiCc().showMenu("openam_unison_on", *this);
                 return;
             }
         }
@@ -694,7 +795,7 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
         if (p.getDistanceFrom(pots_[i].center) <= pots_[i].radius + 7.0f) {
             dragKind_ = DragKind::Pot;
             dragIndex_ = int(i);
-            activeGestureParamId_ = kPotParamIds[std::clamp(pots_[i].potId, 0, 3)];
+            activeGestureParamId_ = kPotParamIds[std::clamp(pots_[i].potId, 0, 6)];
             processor_.uiBeginParamGesture(activeGestureParamId_);
             return;
         }
@@ -721,6 +822,27 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
     for (size_t i = 0; i < buttons_.size(); ++i) {
         const auto& btn = buttons_[i];
         if (!btn.bounds.contains(p)) continue;
+
+        if (btn.hwBtnId == kBtnUnisonEnsOn) {
+            if (auto* param = processor_.apvts().getParameter("openam_unison_on")) {
+                const bool on = processor_.apvts().getRawParameterValue("openam_unison_on")->load() >= 0.5f;
+                param->beginChangeGesture();
+                param->setValueNotifyingHost(on ? 0.0f : 1.0f);
+                param->endChangeGesture();
+            }
+            repaint();
+            return;
+        }
+        if (btn.hwBtnId == kBtnUnisonEnsModel) {
+            if (auto* param = dynamic_cast<juce::RangedAudioParameter*>(processor_.apvts().getParameter("openam_unison_model"))) {
+                const int cur = std::clamp(int(std::lround(processor_.apvts().getRawParameterValue("openam_unison_model")->load())), 0, 2);
+                param->beginChangeGesture();
+                param->setValueNotifyingHost(param->convertTo0to1(float((cur + 1) % 3)));
+                param->endChangeGesture();
+            }
+            repaint();
+            return;
+        }
 
         if (btn.hwBtnId == nl3::hw::BTN_SHIFT) {
             shiftLatched_ = !shiftLatched_;
@@ -870,7 +992,8 @@ void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelD
     }
     for (size_t i = 0; i < pots_.size(); ++i) {
         if (p.getDistanceFrom(pots_[i].center) > pots_[i].radius + 7.0f) continue;
-        setPotValue(pots_[i].potId, getPotValue(pots_[i].potId) + float(dir) * 0.05f);
+        const float step = (pots_[i].potId == 4) ? 0.10f : 0.05f;
+        setPotValue(pots_[i].potId, getPotValue(pots_[i].potId) + float(dir) * step);
         repaint();
         return;
     }
@@ -1052,25 +1175,27 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
                          8.8f, Palette::kInkShiftSlate, Face::Michroma, juce::Justification::centred, 0.08f);
     }
 
-    // 6. Upper-Right Pure Signal Red Brand Expanse (x: 1326..1564)
+    // 6. Upper-Right Signal Red Brand Expanse + ANALOG UNISON Module (x: 1330..1560)
     {
-        const juce::Rectangle<float> titleRect(1328.0f, 114.0f, 232.0f, 44.0f);
-        g.setFont(makeFont(Face::JostSemi, 31.0f, -0.01f));
+        drawPanelCaption(g, "OPENAM", { 1330.0f, 66.0f, 230.0f, 13.0f }, 9.4f,
+                         Palette::kInkWhite, Face::Michroma, juce::Justification::centred, 0.28f);
+
+        const juce::Rectangle<float> titleRect(1330.0f, 79.0f, 230.0f, 32.0f);
+        g.setFont(makeFont(Face::JostSemi, 27.5f, 0.04f));
         g.setColour(juce::Colours::black.withAlpha(0.34f));
-        g.drawText("OpenAM-NL3-HW", titleRect.translated(1.4f, 1.8f), juce::Justification::centred, false);
+        g.drawText("LEAD 3", titleRect.translated(1.4f, 1.8f), juce::Justification::centred, false);
         g.setColour(juce::Colour(0xFFF6F8FAu));
-        g.drawText("OpenAM-NL3-HW", titleRect, juce::Justification::centred, false);
+        g.drawText("LEAD 3", titleRect, juce::Justification::centred, false);
 
-        g.setColour(juce::Colour(Palette::kInkWhite).withAlpha(0.55f));
-        g.fillRect(1344.0f, 163.0f, 200.0f, 1.4f);
-
-        const juce::Rectangle<float> emuBadge(1354.0f, 172.0f, 180.0f, 24.0f);
+        const juce::Rectangle<float> emuBadge(1338.0f, 114.0f, 214.0f, 20.0f);
         g.setColour(juce::Colour(0xFF140C0Eu).withAlpha(0.50f));
         g.fillRoundedRectangle(emuBadge, 4.0f);
-        g.setColour(juce::Colour(0xFFF6F8FAu).withAlpha(0.78f));
-        g.drawRoundedRectangle(emuBadge.reduced(0.6f), 4.0f, 1.05f);
-        drawPanelCaption(g, "HARDWARE EMULATOR", emuBadge, 10.4f, Palette::kInkWhite, Face::JostMed,
-                         juce::Justification::centred, 0.12f);
+        g.setColour(juce::Colour(0xFFF6F8FAu).withAlpha(0.74f));
+        g.drawRoundedRectangle(emuBadge.reduced(0.6f), 4.0f, 1.0f);
+        drawPanelCaption(g, "OpenAM-NL3-HW  |  HARDWARE", emuBadge, 9.2f, Palette::kInkWhite, Face::JostMed,
+                         juce::Justification::centred, 0.07f);
+
+        drawModuleFrame(g, { 1330.0f, 142.0f, 230.0f, 126.0f }, "ANALOG UNISON", 142.0f);
     }
 
     // 7. Authentic Black Horizontal Fold Seam dividing Upper and Lower Tiers
@@ -1193,7 +1318,7 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
     drawPanelCaption(g, "Repeat",  { 431.0f, 704.0f, 42.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
     drawPanelCaption(g, "Invert",  { 547.0f, 704.0f, 38.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
 
-    // OSC 1 & 2 authentic Clavia pills, labels, and Noise Filter icons
+    // OSC 1 & 2 pills, labels, and Noise Filter icons
     drawPanelCaption(g, "Sync", { 655.0f, 411.0f, 26.0f, 12.0f }, 8.2f, Palette::kInkShiftGrey, Face::ArchivoCond, juce::Justification::centredLeft);
     drawDarkPill(g, { 684.0f, 410.0f, 26.0f, 13.0f }, "FM");
     drawDarkPill(g, { 653.0f, 567.0f, 46.0f, 13.0f }, "FM Amt");
@@ -1285,7 +1410,7 @@ void Nl3Panel::paintStaticFaceplate(juce::Graphics& g) {
     drawPanelCaption(g, "ADVANCED SUBTRACTIVE SYNTHESIZER", { 1190.0f, 728.5f, 364.0f, 13.0f },
                      8.6f, Palette::kInkWhite, Face::Michroma, juce::Justification::centredRight, 0.14f);
 
-    // 12. Authentic Nord Lead 3 Left-Hand Cheek Overlay: Dark Slate Lexan + Iconic Diagonal Red Corner Slash
+    // 12. Left-Hand Cheek Overlay: Dark Slate Lexan + Iconic Diagonal Red Corner Slash
     {
         juce::Path cheekLexan;
         constexpr float x0 = 36.0f;
@@ -1330,10 +1455,10 @@ void Nl3Panel::paintTopBar(juce::Graphics& g) {
     g.setColour(juce::Colour(Palette::kTopBarBorder));
     g.drawHorizontalLine(int(topBarRect_.getBottom()) - 1, 0.0f, float(kLogicalW));
 
-    // Monogram Nord-red plugin badge
+    // Monogram red plugin badge
     const juce::Rectangle<float> badge(14.0f, 8.0f, 124.0f, 26.0f);
-    juce::ColourGradient badgeGrad(juce::Colour(Palette::kNordRedHi), badge.getX(), badge.getY(),
-                                   juce::Colour(Palette::kNordRedLo), badge.getX(), badge.getBottom(), false);
+    juce::ColourGradient badgeGrad(juce::Colour(Palette::kPanelRedHi), badge.getX(), badge.getY(),
+                                   juce::Colour(Palette::kPanelRedLo), badge.getX(), badge.getBottom(), false);
     g.setGradientFill(badgeGrad);
     g.fillRoundedRectangle(badge, 4.5f);
     g.setColour(juce::Colours::white.withAlpha(0.25f));
@@ -1356,7 +1481,7 @@ void Nl3Panel::paintTopBar(juce::Graphics& g) {
 
     juce::String statusTxt = "No ROM Loaded - Click Load ROM or drop OS .zip";
     if (state_.hw.romLoaded) {
-        statusTxt = "Nord Lead 3 " + juce::String(state_.hw.romVersion) + "  |  MC68331 + 6x DSP56362";
+        statusTxt = "Lead 3 " + juce::String(state_.hw.romVersion) + "  |  MC68331 + 6x DSP56362";
     }
     if (state_.statusToast.isNotEmpty()) {
         statusTxt = state_.statusToast;
@@ -1379,7 +1504,7 @@ void Nl3Panel::paintTopBar(juce::Graphics& g) {
         uint32_t topHex = 0xFF252831u;
         uint32_t botHex = 0xFF191B22u;
         if (hover_.util == int(i)) { topHex = 0xFF343844u; botHex = 0xFF242730u; }
-        if (active) { topHex = Palette::kNordRedHi; botHex = Palette::kNordRedLo; }
+        if (active) { topHex = Palette::kPanelRedHi; botHex = Palette::kPanelRedLo; }
 
         juce::ColourGradient bg(juce::Colour(topHex), ub.bounds.getX(), ub.bounds.getY(),
                                 juce::Colour(botHex), ub.bounds.getX(), ub.bounds.getBottom(), false);
@@ -1392,7 +1517,7 @@ void Nl3Panel::paintTopBar(juce::Graphics& g) {
 }
 
 void Nl3Panel::paintDynamicDisplaysAndBrandLeds(juce::Graphics& g) {
-    // 1. 2x16 HD44780 LCD with iconic beveled Nord-Red frame
+    // 1. 2x16 HD44780 LCD with iconic beveled Signal-Red frame
     drawHd44780Lcd(g, lcdBezelRect_, state_.hw.lcdRaw0, state_.hw.lcdRaw1,
                    state_.hw.lcdCgram, state_.hw.romLoaded);
 
@@ -1447,9 +1572,9 @@ void Nl3Panel::paintKeybed(juce::Graphics& g) {
     g.setColour(juce::Colour(0xFF0A0B0Eu));
     g.fillRect(tray);
 
-    // Authentic Nord Lead 3 red bent-metal overhang lip above the 49-key keybed
-    juce::ColourGradient redLip(juce::Colour(Palette::kNordRedHi), 0.0f, 744.0f,
-                                juce::Colour(Palette::kNordRedEdge), 0.0f, 751.0f, false);
+    // Signal-red bent-metal overhang lip above the 49-key keybed
+    juce::ColourGradient redLip(juce::Colour(Palette::kPanelRedHi), 0.0f, 744.0f,
+                                juce::Colour(Palette::kPanelRedEdge), 0.0f, 751.0f, false);
     g.setGradientFill(redLip);
     g.fillRect(246.0f, 744.0f, float(kLogicalW) - 272.0f, 6.0f);
 
@@ -1485,7 +1610,7 @@ void Nl3Panel::paintKeybed(juce::Graphics& g) {
         g.setColour(juce::Colours::white.withAlpha(held ? 0.14f : 0.36f));
         g.fillRect(r.getX() + 1.0f, r.getY() + 2.0f, 1.4f, r.getHeight() - 9.0f);
 
-        // Tactile front key bevel lip + sleek glowing Nord-red LED accent on held keys
+        // Tactile front key bevel lip + sleek glowing red LED accent on held keys
         g.setColour(juce::Colour(held ? 0xFFA2968Cu : 0xFFBEB7A8u));
         g.fillRect(r.getX() + 1.0f, r.getBottom() - (held ? 3.5f : 6.0f),
                    r.getWidth() - 2.0f, held ? 3.0f : 5.0f);
@@ -1707,9 +1832,33 @@ void Nl3Panel::paint(juce::Graphics& g) {
         drawTriLedWindow2x3(g, tw.center, activeIdx);
     }
 
+    const bool unisonEnsOn = processor_.apvts().getRawParameterValue("openam_unison_on") != nullptr
+                          && processor_.apvts().getRawParameterValue("openam_unison_on")->load() >= 0.5f;
+    const int unisonEnsModel = processor_.apvts().getRawParameterValue("openam_unison_model") != nullptr
+                             ? std::clamp(int(std::lround(processor_.apvts().getRawParameterValue("openam_unison_model")->load())), 0, 2)
+                             : 1;
+
     // 4. Tactile Hardware Buttons + Status LEDs + Color-Coded Shift Legends
     for (size_t i = 0; i < buttons_.size(); ++i) {
         const auto& b = buttons_[i];
+        if (b.hwBtnId == kBtnUnisonEnsOn) {
+            drawTactButton(g, b.bounds, "UNISON", "", false, hover_.btn == int(i),
+                           unisonEnsOn, true, unisonEnsOn, LedColor::Red, b.style, b.onDarkSlate);
+            continue;
+        }
+        if (b.hwBtnId == kBtnUnisonEnsModel) {
+            const char* mLbl = (unisonEnsModel == 0) ? "CLASSIC" : (unisonEnsModel == 1 ? "ANALOG" : "ANA FULL");
+            const LedColor mCol = (unisonEnsModel == 2) ? LedColor::Green : LedColor::Amber;
+            drawTactButton(g, b.bounds, mLbl, "", false, hover_.btn == int(i),
+                           unisonEnsModel > 0, true, unisonEnsModel > 0, mCol, b.style, b.onDarkSlate);
+            g.setColour(juce::Colour(Palette::kInkWhite).withAlpha(0.85f));
+            juce::Path caret;
+            const float cx = b.bounds.getRight() - 9.0f;
+            const float cy = b.bounds.getCentreY();
+            caret.addTriangle(cx - 2.4f, cy - 1.5f, cx + 2.4f, cy - 1.5f, cx, cy + 2.2f);
+            g.fillPath(caret);
+            continue;
+        }
         const bool pressed = (dragKind_ == DragKind::Button && dragIndex_ == int(i));
         const bool latched = (b.hwBtnId == nl3::hw::BTN_SHIFT && shiftLatched_) ||
                              (b.isMorphBtn && latchedMorphBtnId_ == b.hwBtnId);
@@ -1728,7 +1877,7 @@ void Nl3Panel::paint(juce::Graphics& g) {
         g.fillAll();
         g.setColour(juce::Colour(Palette::kAmber));
         g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(22.0f), 10.0f, 3.0f);
-        drawPanelCaption(g, "Drop Clavia Nord Lead 3 OS ROM (.zip / .exe) or SysEx (.syx)",
+        drawPanelCaption(g, "Drop Lead 3 OS ROM (.zip / .exe) or SysEx (.syx)",
                          getLocalBounds().toFloat(), 24.0f, 0xFFFFFFFFu, Face::JostSemi);
     }
 }

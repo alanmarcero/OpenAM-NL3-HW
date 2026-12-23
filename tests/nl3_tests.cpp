@@ -475,11 +475,11 @@ static void renderMs(Nl3Board& board, int ms, int sr, std::vector<float>& outL, 
 }
 
 static void testRealRomBootAudioAndPanel(const std::string& romPath) {
-    std::cout << "\n=== Nord Lead 3 OS v1.20 Real-ROM Boot, Audio, Panel & Benchmark ===\n";
+    std::cout << "\n=== Lead 3 OS v1.20 Real-ROM Boot, Audio, Panel & Benchmark ===\n";
     Nl3RomImage img;
     bool loaded = Nl3RomLoader::loadFromFile(romPath, img);
     std::cout << "ROM Loader: " << img.statusMessage << "\n";
-    CHECK(loaded && img.valid, "Loaded & verified Nord Lead 3 OS ROM");
+    CHECK(loaded && img.valid, "Loaded & verified Lead 3 OS ROM");
     CHECK(img.code.size() == 0x317A8, "MC68331 code section == 0x317A8 bytes");
     CHECK(img.dsp.size() == 0x7F94, "DSP56362 firmware section == 0x7F94 bytes");
 
@@ -868,7 +868,7 @@ int main(int argc, char** argv) {
     if (!romPath.empty()) {
         testRealRomBootAudioAndPanel(romPath);
     } else {
-        std::cout << "\n[SKIP] Nord Lead 3 OS ROM not found in default paths.\n";
+        std::cout << "\n[SKIP] Lead 3 OS ROM not found in default paths.\n";
     }
 
     std::cout << "\n=== Summary: " << (gFailures == 0 ? "ALL PASSED" : "FAILED")

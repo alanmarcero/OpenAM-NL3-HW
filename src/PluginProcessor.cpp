@@ -253,7 +253,18 @@ OpenNl3Processor::OpenNl3Processor()
     ccMod_    = midiCc_.findEntry(apvts_.getRawParameterValue("modWheel"));
     ccAt_     = midiCc_.findEntry(apvts_.getRawParameterValue("aftertouch"));
     ccSlot_   = midiCc_.findEntry(apvts_.getRawParameterValue("activeSlot"));
-    allParamRaws_.reserve(32);
+    unisonEnsOnRaw_      = apvts_.getRawParameterValue("openam_unison_on");
+    unisonEnsModelRaw_   = apvts_.getRawParameterValue("openam_unison_model");
+    unisonEnsVoicesRaw_  = apvts_.getRawParameterValue("openam_unison_voices");
+    unisonEnsDetuneRaw_  = apvts_.getRawParameterValue("openam_unison_detune");
+    unisonEnsSpreadRaw_  = apvts_.getRawParameterValue("openam_unison_spread");
+    unisonEnsBodyRaw_    = apvts_.getRawParameterValue("openam_unison_body");
+    unisonEnsVintageRaw_ = apvts_.getRawParameterValue("openam_unison_vintage");
+    ccUniVoices_ = midiCc_.findEntry(unisonEnsVoicesRaw_);
+    ccUniDetune_ = midiCc_.findEntry(unisonEnsDetuneRaw_);
+    ccUniSpread_ = midiCc_.findEntry(unisonEnsSpreadRaw_);
+    analogUnison_.prepare(hostSampleRate_);
+    allParamRaws_.reserve(40);
     for (auto* p : getParameters()) {
         if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(p)) {
             if (auto* raw = apvts_.getRawParameterValue(ranged->paramID))
@@ -394,6 +405,30 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenNl3Processor::createPara
                 [](int v, int) { return juce::String(v); })));
     }
     layout.add(std::move(synth));
+
+    auto detAttrs = juce::AudioParameterFloatAttributes()
+        .withStringFromValueFunction([](float v, int) { return juce::String(v, 1) + " ct"; });
+    auto sprAttrs = juce::AudioParameterFloatAttributes()
+        .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; });
+    auto uni = std::make_unique<juce::AudioProcessorParameterGroup>("unison", "Analog Unison", "|");
+    uni->addChild(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("openam_unison_on", 1), "Analog Unison", false));
+    uni->addChild(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("openam_unison_model", 1), "Analog Unison Model",
+        juce::StringArray{ "Classic", "Analog 60%", "Analog Full" }, 1));
+    uni->addChild(std::make_unique<juce::AudioParameterInt>(
+        juce::ParameterID("openam_unison_voices", 1), "Analog Unison Voices", 2, 12, 4));
+    uni->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("openam_unison_detune", 1), "Analog Unison Detune",
+        juce::NormalisableRange<float>(0.0f, 50.0f, 0.1f), 14.0f, detAttrs));
+    uni->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("openam_unison_spread", 1), "Analog Unison Spread",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 75.0f, sprAttrs));
+    uni->addChild(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("openam_unison_body", 1), "Analog Unison Body", true));
+    uni->addChild(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("openam_unison_vintage", 1), "Analog Unison Vintage", true));
+    layout.add(std::move(uni));
     return layout;
 }
 
@@ -428,7 +463,7 @@ void OpenNl3Processor::autoDiscoverAndLoadRom() {
     }
 
     std::lock_guard<std::mutex> lk(boardMutex_);
-    setToastLocked("Drop Nord Lead 3 OS v1.20 ROM (.zip / .exe) or click Load ROM");
+    setToastLocked("Drop Lead 3 OS v1.20 ROM (.zip / .exe) or click Load ROM");
     publishSnapshotLocked();
 }
 
@@ -479,7 +514,7 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath,
     if (persistPath)
         saveRomPathConfig(loadedRomPath_);
 
-    setToastLocked(ok ? ("Booted Nord Lead 3 " + juce::String(board_.captureSnapshot().romVersion) + " (MC68331 + 6x DSP56362)")
+    setToastLocked(ok ? ("Booted Lead 3 " + juce::String(board_.captureSnapshot().romVersion) + " (MC68331 + 6x DSP56362)")
                       : "ROM loaded (boot incomplete)");
     publishSnapshotLocked();
     return ok;
@@ -509,7 +544,7 @@ bool OpenNl3Processor::importSysexBytes(const uint8_t* data, size_t size, const 
 
     std::lock_guard<std::mutex> lk(boardMutex_);
     if (!board_.rom.valid) {
-        setToastLocked("Load Nord Lead 3 ROM before importing .syx");
+        setToastLocked("Load Lead 3 ROM before importing .syx");
         publishSnapshotLocked();
         return false;
     }
@@ -545,13 +580,13 @@ bool OpenNl3Processor::importSysexFromFile(const juce::File& file) {
 
 bool OpenNl3Processor::exportSysexDump(const juce::File& file) {
     std::lock_guard<std::mutex> lk(boardMutex_);
-    // Standard Clavia Nord Lead 3 SysEx dump container wrapping live SRAM edit-buffer / slot state
+    // Standard Lead 3 SysEx dump container wrapping live SRAM edit-buffer / slot state
     std::vector<uint8_t> syx;
     syx.reserve(280);
     syx.push_back(0xF0);
-    syx.push_back(0x33); // Clavia manufacturer ID
+    syx.push_back(0x33); // Manufacturer ID
     syx.push_back(static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x0F));
-    syx.push_back(0x09); // Nord Lead 3 model ID
+    syx.push_back(0x09); // Lead 3 model ID
     syx.push_back(static_cast<uint8_t>(currentBank_.load(std::memory_order_relaxed) & 0x07));
     syx.push_back(static_cast<uint8_t>(currentProgram_.load(std::memory_order_relaxed) & 0x7F));
     const size_t sramOff = 0x3B000u;
@@ -600,7 +635,7 @@ suite::HardwareRomInfo OpenNl3Processor::buildHardwareRomInfo() const {
     std::lock_guard<std::mutex> lk(boardMutex_);
     suite::HardwareRomInfo info;
     info.isHardwareEmulator = true;
-    info.expectedFiles = "Clavia Nord Lead 3 OS v1.20 ROM (.zip / .exe / .bin)";
+    info.expectedFiles = "Lead 3 OS v1.20 ROM (.zip / .exe / .bin)";
     info.loadedPath = loadedRomPath_;
     info.sha256 = juce::String(loadedRomSha256_);
     info.crc32Hex = board_.rom.valid ? juce::String::formatted("0x%08X", loadedRomCrc32_) : "";
@@ -619,6 +654,7 @@ void OpenNl3Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
         hostSampleRate_ = (sampleRate > 0.0) ? sampleRate : 48000.0;
         monoScratchR_.assign(static_cast<size_t>(std::max(16384, samplesPerBlock)), 0.0f);
         board_.setHostSampleRate(hostSampleRate_);
+        analogUnison_.prepare(hostSampleRate_);
         safetyLimiter_.prepare(hostSampleRate_);
         const auto mode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
         safetyLimiter_.setMode(mode);
@@ -633,8 +669,15 @@ void OpenNl3Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     setLatencySamples(latency);
 }
 
+void OpenNl3Processor::releaseResources() {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    analogUnison_.reset();
+    safetyLimiter_.reset();
+    postFx_.reset();
+}
+
 void OpenNl3Processor::releaseTrackedNotesLocked(int channelOrNegAll) {
-    // Nord Lead 3 OS v1.20 ignores CC 123 (All Notes Off) alone, so explicitly emit
+    // Lead 3 OS v1.20 ignores CC 123 (All Notes Off) alone, so explicitly emit
     // Note Off + Sustain Off for every tracked active note.
     const int chStart = (channelOrNegAll >= 0 && channelOrNegAll < 16) ? channelOrNegAll : 0;
     const int chEnd   = (channelOrNegAll >= 0 && channelOrNegAll < 16) ? (channelOrNegAll + 1) : 16;
@@ -683,6 +726,7 @@ void OpenNl3Processor::reset() {
         board_.pushMidiMessage(m1, 3);
         board_.pushMidiMessage(m2, 3);
     }
+    analogUnison_.reset();
     safetyLimiter_.reset();
     postFx_.reset();
     midiOutFramer_.reset();
@@ -769,7 +813,7 @@ void OpenNl3Processor::selectSlot(int slot0to3) {
 }
 
 void OpenNl3Processor::copySlotToSlot(int srcSlot, int dstSlot) {
-    // Hardware Nord Lead 3 Slot Copy: select src, press Monitor(Copy), select dst, press Shift+Monitor(Paste)
+    // Hardware Lead 3 Slot Copy: select src, press Monitor(Copy), select dst, press Shift+Monitor(Paste)
     selectSlot(srcSlot);
     setPanelButton(nl3::hw::BTN_MONITOR, true);
     setPanelButton(nl3::hw::BTN_MONITOR, false);
@@ -1088,6 +1132,7 @@ void OpenNl3Processor::flushCommandsLocked() {
                     board_.pushMidiMessage(m1, 3);
                     board_.pushMidiMessage(m2, 3);
                 }
+                analogUnison_.reset();
                 safetyLimiter_.reset();
                 postFx_.reset();
                 setToastLocked("All Notes Off (MIDI Panic)");
@@ -1274,6 +1319,7 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
                 releaseTrackedNotesLocked(std::clamp(msg.getChannel() - 1, 0, 15));
                 board_.pushMidiMessage(raw, static_cast<size_t>(sz));
                 if (cc == 120) {
+                    analogUnison_.reset();
                     safetyLimiter_.reset();
                     postFx_.reset();
                 }
@@ -1401,8 +1447,20 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
 
     advanceButtonDwellLocked(numSamples);
 
-    // Optional studio Post-FX Rack (bypassed by default for authentic hardware playback)
+    suite::AnalogUnisonEnsemble::Params uniP;
+    uniP.enabled = unisonEnsOnRaw_ != nullptr && unisonEnsOnRaw_->load(std::memory_order_relaxed) >= 0.5f;
+    uniP.model = unisonEnsModelRaw_ != nullptr
+        ? std::clamp(static_cast<int>(std::lround(unisonEnsModelRaw_->load(std::memory_order_relaxed))), 0, 2)
+        : 1;
+    uniP.voices = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(ccUniVoices_, unisonEnsVoicesRaw_))), 2, 12);
+    uniP.detuneCents = std::clamp(MidiCcMapping::valueForEntry(ccUniDetune_, unisonEnsDetuneRaw_), 0.0f, 50.0f);
+    uniP.spread = std::clamp(MidiCcMapping::valueForEntry(ccUniSpread_, unisonEnsSpreadRaw_) * 0.01f, 0.0f, 1.0f);
+    uniP.body = (unisonEnsBodyRaw_ == nullptr || unisonEnsBodyRaw_->load(std::memory_order_relaxed) >= 0.5f) ? 1.0f : 0.0f;
+    uniP.vintage = (unisonEnsVintageRaw_ == nullptr || unisonEnsVintageRaw_->load(std::memory_order_relaxed) >= 0.5f) ? 1.0f : 0.0f;
+
+    // Analog Unison Ensemble + Optional studio Post-FX Rack
     if (outR != nullptr) {
+        analogUnison_.process(outL, outR, numSamples, uniP);
         postFx_.process(outL, outR, numSamples, rt.postFx, hostBpm);
         if (useMonoScratch) {
             for (int i = 0; i < numSamples; ++i)
@@ -1416,6 +1474,7 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
             float* tmpR = scratchCap > 0 ? monoScratchR_.data() : (outL + pos);
             if (tmpR != outL + pos)
                 std::memcpy(tmpR, outL + pos, static_cast<size_t>(chunk) * sizeof(float));
+            analogUnison_.process(outL + pos, tmpR, chunk, uniP);
             postFx_.process(outL + pos, tmpR, chunk, rt.postFx, hostBpm);
             if (tmpR != outL + pos) {
                 for (int i = 0; i < chunk; ++i)
@@ -1944,7 +2003,7 @@ bool OpenNl3Processor::loadPatchRecord(const suite::PatchRecord& rec) {
         {
             std::lock_guard<std::mutex> lk(boardMutex_);
             if (!board_.rom.valid) {
-                setToastLocked("Load Nord Lead 3 ROM before importing .syx");
+                setToastLocked("Load Lead 3 ROM before importing .syx");
                 publishSnapshotLocked();
                 return false;
             }
@@ -1980,7 +2039,7 @@ bool OpenNl3Processor::loadPatchRecord(const suite::PatchRecord& rec) {
                     {
                         std::lock_guard<std::mutex> lk(boardMutex_);
                         if (!board_.rom.valid) {
-                            setToastLocked("Load Nord Lead 3 ROM before importing .syx");
+                            setToastLocked("Load Lead 3 ROM before importing .syx");
                             publishSnapshotLocked();
                             return false;
                         }
@@ -2044,7 +2103,8 @@ void OpenNl3Processor::mutateCurrentPatch(float amount) {
         apvts_, amt,
         [this](const juce::String& id) { return midiCc_.isLocked(id); },
         [](const juce::String& id) {
-            return id == "masterLevel" || id == "pitchStick" || id == "modWheel" || id == "aftertouch" || id == "activeSlot";
+            return id == "masterLevel" || id == "pitchStick" || id == "modWheel" || id == "aftertouch"
+                || id == "activeSlot" || id.startsWith("openam_unison_");
         },
         static_cast<uint32_t>(juce::Time::getMillisecondCounter()));
     patchDirty_.store(true, std::memory_order_relaxed);

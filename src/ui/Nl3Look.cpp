@@ -352,9 +352,9 @@ void paintCapCatchlight(juce::Graphics& g, float cx, float cy, float radius) {
 
 void drawPowderCoatedRed(juce::Graphics& g, juce::Rectangle<float> bounds) {
     // Satin RAL 3020 powder-coated aluminum illuminated from top-left
-    juce::ColourGradient base(juce::Colour(Palette::kNordRedHi), bounds.getX(), bounds.getY(),
-                              juce::Colour(Palette::kNordRedLo), bounds.getRight(), bounds.getBottom(), false);
-    base.addColour(0.45, juce::Colour(Palette::kNordRedMid));
+    juce::ColourGradient base(juce::Colour(Palette::kPanelRedHi), bounds.getX(), bounds.getY(),
+                              juce::Colour(Palette::kPanelRedLo), bounds.getRight(), bounds.getBottom(), false);
+    base.addColour(0.45, juce::Colour(Palette::kPanelRedMid));
     g.setGradientFill(base);
     g.fillRect(bounds);
 
@@ -373,13 +373,13 @@ void drawPowderCoatedRed(juce::Graphics& g, juce::Rectangle<float> bounds) {
     // Crisp top aluminum chamfer highlight & bottom overhang shadow
     g.setColour(juce::Colours::white.withAlpha(0.24f));
     g.fillRect(bounds.getX(), bounds.getY(), bounds.getWidth(), 1.6f);
-    g.setColour(juce::Colour(Palette::kNordRedEdge).withAlpha(0.75f));
+    g.setColour(juce::Colour(Palette::kPanelRedEdge).withAlpha(0.75f));
     g.fillRect(bounds.getX(), bounds.getBottom() - 2.0f, bounds.getWidth(), 2.0f);
     shadeSurface(g, bounds, true);
 }
 
 void drawWoodEndCheek(juce::Graphics& g, juce::Rectangle<float> bounds, bool isLeft) {
-    // Rich satin reddish-mahogany stained wood side panels harmonizing with Nord Signal Red
+    // Rich satin reddish-mahogany stained wood side panels harmonizing with Signal Red
     const uint32_t leftCol  = isLeft ? 0xFF6B281Cu : 0xFF3E140Du;
     const uint32_t midCol   = 0xFF561D14u;
     const uint32_t rightCol = isLeft ? 0xFF36100Bu : 0xFF642419u;
@@ -530,7 +530,7 @@ void drawEncoderWithLedRing(juce::Graphics& g, float cx, float cy,
                             float capRadius, float ringRadius,
                             uint16_t mask15, RingColorMode colorMode,
                             float visualAngle, bool hovered, bool dragging) {
-    // Authentic Nord Lead 3 flat-bottomed dark circular LED collar housing
+    // Authentic Lead 3 flat-bottomed dark circular LED collar housing
     const float collarR = ringRadius + 4.4f;
     const float chordY = cy + collarR * 0.78f;
 
@@ -611,7 +611,7 @@ void drawEncoderWithLedRing(juce::Graphics& g, float cx, float cy,
 }
 
 void drawTriLedWindow2x3(juce::Graphics& g, juce::Point<float> center, int activeIndex) {
-    // Signature Nord Lead 3 recessed 2x3 triangular LED window (left col points '<', right col points '>')
+    // Signature Lead 3 recessed 2x3 triangular LED window (left col points '<', right col points '>')
     const juce::Rectangle<float> win(center.x - 13.5f, center.y - 21.0f, 27.0f, 42.0f);
     g.setColour(juce::Colour(0xFF0E1014u));
     g.fillRoundedRectangle(win.expanded(1.2f), 3.2f);
@@ -671,7 +671,7 @@ void drawAnalogPot(juce::Graphics& g, float cx, float cy, float radius,
     constexpr float kSpan  =  4.7123890f;
 
     if (masterWedgeArc) {
-        // Authentic Nord Lead 3 curved tapered dark-slate wedge arc around MASTER LEVEL
+        // Authentic Lead 3 curved tapered dark-slate wedge arc around MASTER LEVEL
         juce::Path arc;
         constexpr int kSteps = 28;
         for (int i = 0; i <= kSteps; ++i) {
@@ -710,7 +710,7 @@ void drawAnalogPot(juce::Graphics& g, float cx, float cy, float radius,
     const float ang = kStart + clamped * kSpan;
     drawFlutedCap(g, cx, cy, radius, ang, hovered, dragging, false, false);
 
-    // Crisp Clavia angled white pointer stripe running across cap and bevel
+    // Crisp angled white pointer stripe running across cap and bevel
     const float x1 = cx + std::cos(ang) * (radius * 0.10f);
     const float y1 = cy + std::sin(ang) * (radius * 0.10f);
     const float x2 = cx + std::cos(ang) * (radius * 0.90f);
@@ -1195,7 +1195,7 @@ void drawSevenSegDigit(juce::Graphics& g, juce::Rectangle<float> r, uint8_t rawA
         makeHoriz(x + t * 0.5f + gap, y + hm - t * 0.5f, w - t - gap * 2.0f)
     };
 
-    // Subtle 5-deg hardware italic slant matching real Clavia LED digit geometry
+    // Subtle 5-deg hardware italic slant matching real hardware LED digit geometry
     const auto slant = juce::AffineTransform::shear(-0.085f, 0.0f)
                            .translated(r.getCentreY() * 0.085f, 0.0f);
 
@@ -1238,12 +1238,12 @@ void drawHd44780Lcd(juce::Graphics& g, juce::Rectangle<float> bezelBounds,
                     const std::array<uint8_t, 16>& raw1,
                     const std::array<uint8_t, 64>& cgram,
                     bool romLoaded) {
-    // Signature Nord Lead 3 thick chamfered Signal-Red bezel around the backlit green LCD
+    // Signature Lead 3 thick chamfered Signal-Red bezel around the backlit green LCD
     g.setColour(juce::Colours::black.withAlpha(0.48f));
     g.fillRoundedRectangle(bezelBounds.translated(1.5f, 2.2f), 6.0f);
 
-    juce::ColourGradient bezelGrad(juce::Colour(Palette::kNordRedHi), bezelBounds.getX(), bezelBounds.getY(),
-                                   juce::Colour(Palette::kNordRedLo), bezelBounds.getRight(), bezelBounds.getBottom(), false);
+    juce::ColourGradient bezelGrad(juce::Colour(Palette::kPanelRedHi), bezelBounds.getX(), bezelBounds.getY(),
+                                   juce::Colour(Palette::kPanelRedLo), bezelBounds.getRight(), bezelBounds.getBottom(), false);
     g.setGradientFill(bezelGrad);
     g.fillRoundedRectangle(bezelBounds, 6.0f);
     g.setColour(juce::Colours::white.withAlpha(0.28f));
@@ -1308,7 +1308,7 @@ void drawHd44780Lcd(juce::Graphics& g, juce::Rectangle<float> bezelBounds,
 }
 
 void drawWoodenPitchStick(juce::Graphics& g, juce::Rectangle<float> slot, float normMinus1To1, bool dragging) {
-    // Authentic Clavia horizontal carved Scandinavian beechwood U-saddle Pitch Stick
+    // Horizontal carved beechwood U-saddle Pitch Stick
     g.setColour(juce::Colour(0xFF06070Au));
     g.fillRoundedRectangle(slot.expanded(1.2f), 2.5f);
     juce::ColourGradient slotGrad(juce::Colour(0xFF050608u), slot.getX(), slot.getY(),
@@ -1398,7 +1398,7 @@ void drawWoodenPitchStick(juce::Graphics& g, juce::Rectangle<float> slot, float 
 }
 
 void drawStoneModWheel(juce::Graphics& g, juce::Rectangle<float> slot, float norm0To1, bool dragging) {
-    // Authentic Clavia narrow arched pale Swedish stone Modulation Wheel with carved V-notch
+    // Narrow arched pale stone Modulation Wheel with carved V-notch
     g.setColour(juce::Colour(0xFF050608u));
     g.fillRoundedRectangle(slot.expanded(1.2f), 2.5f);
     g.setColour(dragging ? juce::Colour(Palette::kAmber) : juce::Colours::white.withAlpha(0.16f));

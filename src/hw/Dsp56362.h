@@ -21,7 +21,7 @@ namespace nl3 {
 
 // Clean-room Motorola DSP56362 24-bit fixed-point DSP core with HI08, ESAI, and DMA0/DMA1.
 // Implements the complete instruction set and hardware architecture required to execute the
-// Clavia Nord Lead 3 6-DSP synthesis firmware unmodified at native 24-bit precision.
+// Lead 3 6-DSP synthesis firmware unmodified at native 24-bit precision.
 class Dsp56362 {
 public:
     static constexpr uint32_t kMemSize = 0x4000; // 16K words each for P, X, Y internal RAM
