@@ -91,7 +91,8 @@ public:
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return true; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 4.0; }
+    // 45 s amp release (last finite panel mark, manual p. 80) + 92 s Post-FX delay ring to -60 dB.
+    double getTailLengthSeconds() const override { return 137.0; }
 
     int getNumPrograms() override { return 128; }
     int getCurrentProgram() override;
