@@ -23,7 +23,9 @@ On startup, OpenAM-NL3-HW automatically searches:
 1. Last loaded ROM path saved in settings
 2. `<Documents>/OpenAM-NL3-HW/ROMs/` (and legacy `<Documents>/OpenNL3/ROMs/`)
 3. `<Downloads>/`
-4. `<cwd>/roms/` and the plugin/executable directory
+4. `<cwd>/` and `<cwd>/roms/`
+
+In steps 2-4, the file name must contain `lead 3`, `lead3`, or `nl3` (any letter case) and end in `.zip`, `.exe`, or `.bin`.
 
 You can also click **Load ROM** in the top bar or drag and drop a `.zip`, `.exe`, or `.bin` onto the plugin window.
 
