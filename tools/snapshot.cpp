@@ -316,6 +316,14 @@ int runAutomatedChecks() {
         if (hadSettings) settingsFile.replaceWithData(savedSettings.getData(), savedSettings.getSize());
     }
 
+    // auval, pluginval and the VST3 test host do not write the last-session file.
+    check(suite::LastSessionState::isPluginHelperProcessName("auval")
+              && suite::LastSessionState::isPluginHelperProcessName("auvaltool")
+              && suite::LastSessionState::isPluginHelperProcessName("pluginval")
+              && suite::LastSessionState::isPluginHelperProcessName("vst3plugintesthost")
+              && !suite::LastSessionState::isPluginHelperProcessName("reaper"),
+          "auval, pluginval and the VST3 test host do not write the last-session file");
+
     std::printf("OpenNL3Shot --verify-ui: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails == 0 ? 0 : 1;
 }
