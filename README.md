@@ -1,6 +1,6 @@
 # OpenAM-NL3-HW
 
-Hardware-level emulator of the Lead 3 virtual-analog and FM performance synthesizer, packaged as a VST3, AU, LV2, and Standalone instrument. It executes the unmodified Lead 3 OS v1.20 firmware directly on emulated Motorola MC68331 (CPU32) and 6x Motorola DSP56362 24-bit fixed-point DSP silicon, so every oscillator, morphing multi-filter, unison voice, FM operator, 15-LED encoder ring, HD44780 LCD pixel, and 7-segment digit comes straight from the hardware firmware.
+Hardware-level emulator of the Lead 3 virtual-analog and FM performance synthesizer, packaged as a VST3, AU, CLAP, LV2, and Standalone instrument. It executes the unmodified Lead 3 OS v1.20 firmware directly on emulated Motorola MC68331 (CPU32) and 6x Motorola DSP56362 24-bit fixed-point DSP silicon, so every oscillator, morphing multi-filter, unison voice, FM operator, 15-LED encoder ring, HD44780 LCD pixel, and 7-segment digit comes straight from the hardware firmware.
 
 Independent hardware preservation project: unaffiliated with or endorsed by any original hardware manufacturer.
 
@@ -58,7 +58,7 @@ Click **Silicon** in the top bar to open the collapsible Silicon Hardware Inspec
 
 ## Building from source
 
-Requires CMake 3.22+ and a C11/C++17 compiler. Formats default to VST3 and Standalone, plus AU on macOS and LV2 on Linux. JUCE 8.0.9 is fetched from GitHub unless `-DOPENNL3_JUCE_DIR=/path/to/JUCE` is set.
+Requires CMake 3.22+ and a C11/C++17 compiler. Formats default to VST3, CLAP, and Standalone, plus AU on macOS and LV2 on Linux. JUCE 8.0.9 is fetched from GitHub unless `-DOPENNL3_JUCE_DIR=/path/to/JUCE` is set.
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -71,7 +71,7 @@ On Windows with LLVM `clang-cl`, Ninja, and `xwin`:
 .\build.ps1
 ```
 
-Outputs are written under `build/OpenNL3_artefacts/Release/` (`VST3/OpenAM-NL3-HW.vst3`, `AU/OpenAM-NL3-HW.component` on macOS, `LV2/OpenAM-NL3-HW.lv2` on Linux, and `Standalone/OpenAM-NL3-HW`).
+Outputs are written under `build/OpenNL3_artefacts/Release/` (`VST3/OpenAM-NL3-HW.vst3`, `CLAP/OpenAM-NL3-HW.clap`, `AU/OpenAM-NL3-HW.component` on macOS, `LV2/OpenAM-NL3-HW.lv2` on Linux, and `Standalone/OpenAM-NL3-HW`).
 
 ### Running tests
 
