@@ -739,7 +739,9 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
     if (e.mods.isPopupMenu() || e.mods.isAltDown()) {
         for (const auto& pot : pots_) {
             if (p.getDistanceFrom(pot.center) <= pot.radius + 7.0f) {
-                processor_.midiCc().showMenu(kPotParamIds[std::clamp(pot.potId, 0, 6)], *this);
+                const auto potArea = juce::Rectangle<float>(pot.radius * 2.0f, pot.radius * 2.0f).withCentre(pot.center);
+                processor_.midiCc().showMenu(kPotParamIds[std::clamp(pot.potId, 0, 6)], *this,
+                                             localAreaToGlobal(potArea).toNearestInt());
                 return;
             }
         }
@@ -750,12 +752,12 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
                 return;
             }
             if (btn.hwBtnId == kBtnUnisonEnsOn) {
-                processor_.midiCc().showMenu("openam_unison_on", *this);
+                processor_.midiCc().showMenu("openam_unison_on", *this, localAreaToGlobal(btn.bounds).toNearestInt());
                 return;
             }
         }
         if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
-            processor_.midiCc().showMenu("modWheel", *this);
+            processor_.midiCc().showMenu("modWheel", *this, localAreaToGlobal(modWheelRect_).toNearestInt());
             return;
         }
         return;
