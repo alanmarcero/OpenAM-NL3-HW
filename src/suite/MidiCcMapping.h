@@ -545,7 +545,7 @@ public:
             true);
     }
 
-    void showMenu(juce::String id, juce::Component &anchor)
+    void showMenu(juce::String id, juce::Component &anchor, juce::Rectangle<int> targetScreenArea = {})
     {
         juce::PopupMenu menu;
         addLockMenuItem(menu, id, 1);
@@ -565,7 +565,13 @@ public:
         menu.addItem(4, "Copy Value");
         menu.addItem(5, "Paste Value", hasCopiedNorm_);
 
-        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&anchor),
+        auto opts = juce::PopupMenu::Options().withDeletionCheck(anchor);
+        if (!targetScreenArea.isEmpty())
+            opts = opts.withTargetScreenArea(targetScreenArea);
+        if (targetScreenArea.isEmpty())
+            opts = opts.withTargetComponent(&anchor);
+
+        menu.showMenuAsync(opts,
             [this, parameterId = std::move(id), values = std::move(vals),
              safe = juce::Component::SafePointer<juce::Component>(&anchor)](int selection) {
                 if (safe == nullptr || selection == 0)
@@ -581,12 +587,12 @@ public:
             });
     }
 
-    void showMenu(std::vector<juce::String> ids, juce::Component &anchor)
+    void showMenu(std::vector<juce::String> ids, juce::Component &anchor, juce::Rectangle<int> targetScreenArea = {})
     {
         if (ids.empty())
             return;
         if (ids.size() == 1) {
-            showMenu(std::move(ids.front()), anchor);
+            showMenu(std::move(ids.front()), anchor, targetScreenArea);
             return;
         }
         juce::PopupMenu menu;
@@ -610,7 +616,14 @@ public:
         menu.addSubMenu("Lock Param", lockSub);
         menu.addSubMenu("CC Assignment", ccSub);
         menu.addSubMenu("Value", valSub);
-        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&anchor),
+
+        auto opts = juce::PopupMenu::Options().withDeletionCheck(anchor);
+        if (!targetScreenArea.isEmpty())
+            opts = opts.withTargetScreenArea(targetScreenArea);
+        if (targetScreenArea.isEmpty())
+            opts = opts.withTargetComponent(&anchor);
+
+        menu.showMenuAsync(opts,
             [this, paramIds = std::move(ids), values = std::move(valueItems),
              safe = juce::Component::SafePointer<juce::Component>(&anchor)](int selection) {
                 if (safe == nullptr || selection <= 0)
