@@ -531,11 +531,20 @@ void Nl3Panel::showUnisonModelMenu() {
     menu.addSectionHeader("Analog Character");
     menu.addItem(4, "Center Body Anchor (ZDF Low Split)", curModel > 0 && bodyP != nullptr, bodyOn);
     menu.addItem(5, "Vintage Card Drift & Trim", curModel > 0 && vintP != nullptr, vintOn);
+    menu.addSeparator();
+    menu.addItem(6, "Lock / MIDI CC...");
 
     juce::Component::SafePointer<Nl3Panel> safeThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options().withParentComponent(getTopLevelComponent()),
         [safeThis, modelP, bodyP, vintP, bodyOn, vintOn](int choice) {
             if (safeThis == nullptr || choice <= 0) return;
+            if (choice == 6) {
+                const auto mouse = juce::Desktop::getMousePosition();
+                safeThis->processor_.midiCc().showMenu(
+                    std::vector<juce::String>{ "openam_unison_model", "openam_unison_body", "openam_unison_vintage" },
+                    *safeThis, juce::Rectangle<int>(mouse.x, mouse.y, 1, 1));
+                return;
+            }
             if (choice >= 1 && choice <= 3) {
                 modelP->beginChangeGesture();
                 modelP->setValueNotifyingHost(modelP->convertTo0to1(float(choice - 1)));
