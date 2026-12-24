@@ -343,6 +343,18 @@ int runAutomatedChecks() {
               && !suite::LastSessionState::isPluginHelperProcessName("reaper"),
           "auval, pluginval and the VST3 test host do not write the last-session file");
 
+    // 7. A restored state snaps a bool parameter that holds a raw value such as 0.6.
+    {
+        OpenNl3Processor p;
+        auto* unisonOn = p.apvts().getParameter("openam_unison_on");
+        unisonOn->setValueNotifyingHost(1.0f);
+        juce::MemoryBlock state;
+        p.getStateInformation(state);
+        unisonOn->setValue(0.6f);
+        p.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        check(unisonOn->getValue() == 1.0f, "setStateInformation snaps Analog Unison to 1");
+    }
+
     std::printf("OpenNL3Shot --verify-ui: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails == 0 ? 0 : 1;
 }
