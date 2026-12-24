@@ -263,6 +263,25 @@ int runAutomatedChecks() {
                   "Extended Settings still shows the wired controls and the Post-FX tab");
         }
         ed->setSettingsOverlayVisible(false);
+        {
+            // The LIM button goes dark when a click turns the limiter off.
+            std::function<juce::Button*(juce::Component&)> findLim = [&](juce::Component& c) -> juce::Button* {
+                if (auto* button = dynamic_cast<juce::Button*>(&c); button != nullptr && button->getButtonText() == "SOFT")
+                    return button;
+                for (auto* child : c.getChildren())
+                    if (auto* found = findLim(*child)) return found;
+                return nullptr;
+            };
+            auto* lim = findLim(*ed);
+            check(lim != nullptr, "The toolbar LIM button reads SOFT");
+            if (lim != nullptr) {
+                const auto litColour = lim->findColour(juce::TextButton::buttonColourId);
+                for (int i = 0; i < 3; ++i) lim->onClick(); // BRKW, LOOK, LIM:-
+                check(lim->getButtonText() == "LIM:-" && lim->findColour(juce::TextButton::buttonColourId) != litColour,
+                      "The LIM button goes dark when the limiter is off");
+                lim->onClick();
+            }
+        }
     }
 
     // 5. SoftClip passes a -6 dBFS sine unchanged and holds a +6 dBFS sine under the ceiling.
