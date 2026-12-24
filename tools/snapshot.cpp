@@ -288,6 +288,34 @@ int runAutomatedChecks() {
               "SoftClip passes -6 dBFS unchanged and holds +6 dBFS under the ceiling");
     }
 
+    // 6. After a crash, the Standalone keeps an autosave that is newer than the app's settings file.
+    {
+        juce::PropertiesFile::Options app; // The options of src/suite/LowLatencyStandaloneApp.cpp.
+        app.applicationName = "OpenAM-NL3-HW";
+        app.filenameSuffix = ".settings";
+        app.osxLibrarySubFolder = "Application Support";
+        const juce::File settingsFile = app.getDefaultFile();
+        juce::MemoryBlock savedSettings;
+        const bool hadSettings = settingsFile.loadFileAsData(savedSettings);
+        settingsFile.create();
+        settingsFile.setLastModificationTime(juce::Time::getCurrentTime() - juce::RelativeTime::hours(1));
+        const auto autosave = juce::File::createTempFile(".bin");
+        {
+            juce::AudioProcessor::setTypeOfNextNewPlugin(juce::AudioProcessor::wrapperType_Standalone);
+            OpenNl3Processor p;
+            juce::AudioProcessor::setTypeOfNextNewPlugin(juce::AudioProcessor::wrapperType_Undefined);
+            juce::MemoryBlock state;
+            p.getStateInformation(state);
+            autosave.replaceWithData(state.getData(), state.getSize());
+            suite::LastSessionState session(p, "OpenAM-NL3-HW");
+            session.enableForTesting(autosave);
+            check(session.shouldIgnoreIncomingState(), "Standalone crash recovery keeps the newer autosave");
+        }
+        autosave.deleteFile();
+        settingsFile.deleteFile();
+        if (hadSettings) settingsFile.replaceWithData(savedSettings.getData(), savedSettings.getSize());
+    }
+
     std::printf("OpenNL3Shot --verify-ui: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails == 0 ? 0 : 1;
 }
