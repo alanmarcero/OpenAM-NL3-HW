@@ -140,8 +140,9 @@ public:
         prevMode_ = activeMode;
         const float targetGain = targetMasterGain();
         const float ceilingLin = std::pow(10.0f, ceilingDb_.load(std::memory_order_relaxed) * 0.05f);
-        const float invCeiling = 1.0f / std::max(0.05f, ceilingLin);
-        const float softLinearThresh = 1e-5f * ceilingLin;
+        const float softLinearThresh = 0.70f * ceilingLin;
+        const float softHeadroom = std::max(1e-5f, ceilingLin - softLinearThresh);
+        const float invSoftHeadroom = 1.0f / softHeadroom;
 
         float maxGr = 1.0f;
         float blkPeakL = 0.0f;
@@ -157,8 +158,8 @@ public:
             if (activeMode == Mode::SoftClip) {
                 const float inPeak = std::max(std::abs(l), std::abs(r));
                 if (inPeak > softLinearThresh) {
-                    l = ceilingLin * std::tanh(l * invCeiling);
-                    r = stereo ? (ceilingLin * std::tanh(r * invCeiling)) : l;
+                    l = softClipSample(l, softLinearThresh, softHeadroom, invSoftHeadroom);
+                    r = stereo ? softClipSample(r, softLinearThresh, softHeadroom, invSoftHeadroom) : l;
                     const float outPeak = std::max(std::abs(l), std::abs(r));
                     if (inPeak > 1e-6f)
                         g = std::min(1.0f, outPeak / inPeak);
@@ -233,6 +234,15 @@ public:
     }
 
 private:
+    static float softClipSample(float x, float thresh, float headroom, float invHeadroom) noexcept
+    {
+        const float ax = std::abs(x);
+        if (ax <= thresh)
+            return x;
+        const float shaped = thresh + headroom * std::tanh((ax - thresh) * invHeadroom);
+        return (x < 0.0f) ? -shaped : shaped;
+    }
+
     static float sanitize(float x) noexcept
     {
         return std::isfinite(x) ? std::clamp(x, -16.0f, 16.0f) : 0.0f;

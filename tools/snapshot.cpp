@@ -237,6 +237,29 @@ int runAutomatedChecks() {
         ed->setSettingsOverlayVisible(false);
     }
 
+    // 5. SoftClip passes a -6 dBFS sine unchanged and holds a +6 dBFS sine under the ceiling.
+    {
+        suite::SafetyLimiter lim;
+        lim.prepare(48000.0);
+        lim.setMode(suite::SafetyLimiter::Mode::SoftClip);
+        std::vector<float> quiet(4800), loud(4800);
+        for (size_t i = 0; i < quiet.size(); ++i) {
+            quiet[i] = 0.5f * std::sin(2.0f * juce::MathConstants<float>::pi * 1000.0f * float(i) / 48000.0f);
+            loud[i] = 4.0f * quiet[i];
+        }
+        const auto quietIn = quiet;
+        lim.process(quiet.data(), quiet.data(), int(quiet.size()));
+        lim.process(loud.data(), loud.data(), int(loud.size()));
+        float maxChange = 0.0f, loudPeak = 0.0f;
+        for (size_t i = 0; i < quiet.size(); ++i) {
+            maxChange = std::max(maxChange, std::abs(quiet[i] - quietIn[i]));
+            loudPeak = std::max(loudPeak, std::abs(loud[i]));
+        }
+        std::printf("SoftClip: -6 dBFS max change %.6f, +6 dBFS peak %.4f\n", maxChange, loudPeak);
+        check(maxChange == 0.0f && loudPeak <= std::pow(10.0f, lim.ceilingDb() * 0.05f),
+              "SoftClip passes -6 dBFS unchanged and holds +6 dBFS under the ceiling");
+    }
+
     std::printf("OpenNL3Shot --verify-ui: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails == 0 ? 0 : 1;
 }
