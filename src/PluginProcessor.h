@@ -228,7 +228,7 @@ private:
     void timerCallback() override;
     void autoDiscoverAndLoadRom();
     bool importSysexBytes(const uint8_t* data, size_t size, const juce::String& label);
-    bool queueBundledPatchLocked(int bankIdx, int slot, bool drain);
+    bool queueBundledPatchLocked(int bankIdx, int slot, bool drain, bool syncParams = true);
     void saveRomPathConfig(const juce::String& path);
     juce::File getRomConfigFile() const;
     void enqueueCmd(const PendingCmd& cmd) noexcept;
