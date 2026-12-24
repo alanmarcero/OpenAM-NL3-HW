@@ -71,12 +71,24 @@ int runAutomatedChecks() {
         check(p1.getNumPrograms() == 128, "getNumPrograms returns 128 real programs");
         check(p1.getCurrentProgram() == 0, "Fresh startup current program is 0");
         check(p1.getProgramName(0).contains("BA Andy Moor"), "Fresh startup program 0 is 'BA Andy Moor'");
+        // Program 0 values differ from the defaults.
+        const bool romLoaded = p1.getUiState().hw.romLoaded;
+        auto& oscMod = *p1.apvts().getRawParameterValue("oscMod");
+        check(!romLoaded || (*p1.apvts().getRawParameterValue("oscMix") == 16.0f && oscMod == 66.0f
+                             && *p1.apvts().getRawParameterValue("flt1Freq") == 83.0f),
+              "Fresh program 0 shows its stored Osc Mix, Osc Mod Amount and Filter 1 Freq");
         const juce::String secondBundled = p1.patchManager().banks()[0].patches[1].name;
         p1.setCurrentProgram(1);
         check(p1.getCurrentProgram() == 1 && p1.getProgramName(1) == secondBundled,
               "setCurrentProgram(1) stays in Alan M: NL3 rev3 bank");
+        auto* oscModParam = p1.apvts().getParameter("oscMod");
+        oscModParam->setValueNotifyingHost(oscModParam->convertTo0to1(20.0f));
         juce::MemoryBlock bundledState;
         p1.getStateInformation(bundledState);
+        p1.midiCc().setLocked("oscMod", true);
+        p1.setCurrentProgram(0);
+        check(!romLoaded || oscMod == 20.0f, "A locked Osc Mod Amount keeps its value across a program change");
+        p1.midiCc().setLocked("oscMod", false);
 
         p1.selectBankAndProgram(3, 42);
         check(p1.getProgramName(42) == "B4-043", "selectBankAndProgram(3, 42) switches to B4-043");
@@ -176,6 +188,8 @@ int runAutomatedChecks() {
         p2.setStateInformation(bundledState.getData(), static_cast<int>(bundledState.getSize()));
         check(p2.getCurrentProgram() == 1 && p2.getProgramName(1) == secondBundled,
               "Bundled bank round-trips through getStateInformation/setStateInformation");
+        check(!romLoaded || *p2.apvts().getRawParameterValue("oscMod") == 20.0f,
+              "A state restore keeps the saved Osc Mod Amount over the program's stored 0");
     }
 
     // 2. Legacy state blob without userFlashGz still applies masterLevel/arpRate/glideRate/unisonAmt

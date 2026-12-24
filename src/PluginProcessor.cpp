@@ -15,29 +15,30 @@ struct SynthCcParamDef {
     const char* name;
     int cc;
     int defVal;
+    int programField; // The value number in the program frame.
 };
 
 static constexpr std::array<SynthCcParamDef, 20> kSynthCcParams = {{
-    { "flt1Freq",  "Filter 1 Freq",      74, 127 },
-    { "flt2Freq",  "Filter 2 Freq",      59,  64 },
-    { "fltRes",    "Filter Resonance",   42,   0 },
-    { "fltEnvAmt", "Filter Env Amount",  43,  64 },
-    { "oscMix",    "Osc 1/2 Mix",         8,  64 },
-    { "oscMod",    "Osc Mod Amount",     70,   0 },
-    { "osc1Shape", "Osc 1 Shape",        79,  64 },
-    { "osc2Shape", "Osc 2 Shape",       102,  64 },
-    { "lfo1Rate",  "LFO 1 Rate",         19,  48 },
-    { "lfo1Amt",   "LFO 1 Amount",       22,   0 },
-    { "lfo2Rate",  "LFO 2 Rate",         23,  48 },
-    { "lfo2Amt",   "LFO 2 Amount",       25,   0 },
-    { "ampAtk",    "Amp Attack",         73,   0 },
-    { "ampDcy",    "Amp Decay",          36,  64 },
-    { "ampSus",    "Amp Sustain",        37, 127 },
-    { "ampRel",    "Amp Release",        72,  24 },
-    { "fltAtk",    "Filter Attack",      38,   0 },
-    { "fltDcy",    "Filter Decay",       39,  64 },
-    { "fltSus",    "Filter Sustain",     40, 127 },
-    { "fltRel",    "Filter Release",     41,  24 },
+    { "flt1Freq",  "Filter 1 Freq",      74, 127, 23 },
+    { "flt2Freq",  "Filter 2 Freq",      59,  64, 25 },
+    { "fltRes",    "Filter Resonance",   42,   0, 24 },
+    { "fltEnvAmt", "Filter Env Amount",  43,  64, 22 },
+    { "oscMix",    "Osc 1/2 Mix",         8,  64,  4 },
+    { "oscMod",    "Osc Mod Amount",     70,   0,  5 },
+    { "osc1Shape", "Osc 1 Shape",        79,  64,  0 },
+    { "osc2Shape", "Osc 2 Shape",       102,  64,  3 },
+    { "lfo1Rate",  "LFO 1 Rate",         19,  48,  6 },
+    { "lfo1Amt",   "LFO 1 Amount",       22,   0,  7 },
+    { "lfo2Rate",  "LFO 2 Rate",         23,  48,  8 },
+    { "lfo2Amt",   "LFO 2 Amount",       25,   0,  9 },
+    { "ampAtk",    "Amp Attack",         73,   0, 10 },
+    { "ampDcy",    "Amp Decay",          36,  64, 11 },
+    { "ampSus",    "Amp Sustain",        37, 127, 12 },
+    { "ampRel",    "Amp Release",        72,  24, 13 },
+    { "fltAtk",    "Filter Attack",      38,   0, 15 },
+    { "fltDcy",    "Filter Decay",       39,  64, 16 },
+    { "fltSus",    "Filter Sustain",     40, 127, 17 },
+    { "fltRel",    "Filter Release",     41,  24, 18 },
 }};
 
 template <size_t N>
@@ -520,7 +521,7 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath,
     return ok;
 }
 
-bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain) {
+bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain, bool syncParams) {
     const auto& banks = bundledBanks();
     if (!board_.rom.valid || bankIdx < 0 || bankIdx >= static_cast<int>(banks.size()) || slot < 0)
         return false;
@@ -528,6 +529,16 @@ bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain
     if (src == nullptr)
         return false;
     queueNl3FrameLocked(board_, src, drain);
+
+    // The payload packs 7 bits per byte after a 16-bit version, so value f spans bytes 43 + f and 44 + f.
+    // The next block sends a locked parameter's value to the firmware.
+    for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
+        const uint8_t* bytes = src + 43 + kSynthCcParams[i].programField;
+        const int value = ((bytes[0] & 0x1F) << 2) | ((bytes[1] >> 5) & 0x03);
+        lastSynthCcVal_[i] = value;
+        if (syncParams && !MidiCcMapping::isLockedEntry(synthCcEntries_[i]))
+            setParamSynced(apvts_, kSynthCcParams[i].id, static_cast<float>(value));
+    }
     return true;
 }
 
@@ -1778,7 +1789,7 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
         }
         if (board_.rom.valid && bootOk) {
             if (nextBundled >= 0) {
-                queueBundledPatchLocked(nextBundled, prog, true);
+                queueBundledPatchLocked(nextBundled, prog, true, false); // Keep the restored values.
             } else if (flashEmpty) {
                 if (rebooted || prevBundled >= 0)
                     board_.triggerInitSound(false);
