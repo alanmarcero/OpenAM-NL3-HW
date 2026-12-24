@@ -355,6 +355,14 @@ int runAutomatedChecks() {
         check(unisonOn->getValue() == 1.0f, "setStateInformation snaps Analog Unison to 1");
     }
 
+    // 8. The Arp Rate text covers the Lead 3 range of 30 to 240 BPM (manual p. 97).
+    {
+        OpenNl3Processor p;
+        const auto* arpRate = p.apvts().getParameter("arpRate");
+        check(arpRate->getText(0.0f, 16) == "30 BPM" && arpRate->getText(1.0f, 16) == "240 BPM",
+              "Arp Rate reads 30 BPM at 0% and 240 BPM at 100%");
+    }
+
     std::printf("OpenNL3Shot --verify-ui: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails == 0 ? 0 : 1;
 }
