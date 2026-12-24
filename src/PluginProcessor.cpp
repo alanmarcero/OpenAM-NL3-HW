@@ -370,7 +370,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenNl3Processor::createPara
         juce::ParameterID("arpRate", 1), "Arp Rate",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.38f,
         juce::AudioParameterFloatAttributes().withStringFromValueFunction([](float v, int) {
-            return juce::String(juce::roundToInt(40.0f + v * 260.0f)) + " BPM";
+            return juce::String(juce::roundToInt(30.0f + v * 210.0f)) + " BPM";
         })));
     perf->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("glideRate", 1), "Glide Rate",

@@ -671,7 +671,7 @@ void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
             const juce::String id(kPotParamIds[pid]);
             const float norm = getPotValue(pid);
             juce::String valStr = juce::String(juce::roundToInt(norm * 100.0f)) + "%";
-            if (pid == 1) valStr = juce::String(juce::roundToInt(40.0f + norm * 260.0f)) + " BPM";
+            if (pid == 1) valStr = juce::String(juce::roundToInt(30.0f + norm * 210.0f)) + " BPM";
             if (pid == 4) valStr = juce::String(juce::roundToInt(2.0f + norm * 10.0f)) + " voices";
             if (pid == 5) valStr = juce::String(norm * 50.0f, 1) + " ct";
             onHoverInfo(pot.label, valStr, processor_.midiCc().assignment(id),
