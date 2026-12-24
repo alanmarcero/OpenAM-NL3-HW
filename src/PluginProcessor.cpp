@@ -1721,6 +1721,10 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
 
         if (auto apvtsTree = state.getChildWithName(apvts_.state.getType()); apvtsTree.isValid())
             apvts_.replaceState(apvtsTree.createCopy());
+        // replaceState skips a bool whose raw value, such as 0.6, already snaps to the saved value.
+        for (auto* param : getParameters())
+            if (param->isBoolean())
+                param->setValue(param->getValue() < 0.5f ? 0.0f : 1.0f);
 
         // Thread-safe restoration under boardMutex_, always applied even when userFlashGz is absent!
         masterLevel_ = prevLock ? prevMasterLevel : std::clamp(float(state.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
