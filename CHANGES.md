@@ -1,0 +1,13 @@
+# OpenAM-NL3-HW changes
+
+## 1.4.3
+- Arp Rate shows 30-240 BPM, the range in the manual (it showed 40-300 BPM). The rate it plays does not change.
+- Report a 137 s tail, which covers the longest finite release and the Post-FX delay, so offline bounces keep the whole ring.
+- Right-click CC menus open at the clicked control, and the ANALOG unison menu has Lock, CC Assignment and Value items like the other controls.
+- The UNISON and ANALOG buttons sit below the ANALOG UNISON tab instead of on its label.
+- The SoftClip limiter passes audio below 0.70 of its ceiling unchanged.
+- The LIM button stays lit only while the limiter is on.
+- Switch parameters restore as fully on or off when a session loads.
+- Extended Settings no longer shows controls that OpenAM-NL3-HW does not read.
+- Standalone crash recovery checks the settings file the app writes, and validator runs no longer overwrite the last-session file.
+- The Guide names the file types the window accepts, and the README lists the ROM search folders and the CLAP format.
