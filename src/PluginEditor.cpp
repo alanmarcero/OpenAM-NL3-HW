@@ -325,9 +325,23 @@ void OpenNl3Editor::toggleExtendedSettingsOverlay() {
                 });
         };
 
+        suite::ExtendedSettingsCapabilities caps;
+        caps.showQuality = false;
+        caps.showSafetyBuffer = false;
+        caps.showOpenGl = false;
+        caps.showPitchBendOverride = false;
+        caps.showMpe = false;
+        caps.showMacros = false;
+        caps.showTuningControls = false;
+        caps.showVoiceControls = false;
+        caps.showVintageDrift = false;
+        caps.showVoiceSpread = false;
+        caps.showAuthenticDac = false;
+        caps.showKeyboardToggle = false;
+
         settingsDialog_ = std::make_unique<suite::ExtendedSettingsDialog>(
             processor_.getExtendedSettings(), &processor_.midiCc(), &processor_.mtsClient(),
-            hwInfo, std::move(cb), "OpenAM-NL3-HW");
+            hwInfo, std::move(cb), "OpenAM-NL3-HW", std::move(caps));
         settingsDialog_->setTheme(suite::ToolbarTheme::forTheme(uiTheme_, juce::Colour(0xFFE02820u)));
         addChildComponent(*settingsDialog_);
     }

@@ -234,6 +234,34 @@ int runAutomatedChecks() {
         check(!ed->getWantsKeyboardFocus(), "QWERTY capture OFF by default in plugin");
         ed->setBrowserOverlayVisible(true);
         ed->setSettingsOverlayVisible(true);
+        {
+            // Extended Settings shows no control for a setting that the plugin never reads.
+            juce::StringArray texts;
+            std::function<void(juce::Component&)> collect = [&](juce::Component& c) {
+                if (auto* label = dynamic_cast<juce::Label*>(&c)) texts.add(label->getText());
+                if (auto* button = dynamic_cast<juce::Button*>(&c)) texts.add(button->getButtonText());
+                if (auto* tabs = dynamic_cast<juce::TabbedComponent*>(&c)) {
+                    texts.addArray(tabs->getTabNames());
+                    for (int i = 0; i < tabs->getNumTabs(); ++i) collect(*tabs->getTabContentComponent(i));
+                }
+                for (auto* child : c.getChildren()) collect(*child);
+            };
+            for (auto* child : ed->getChildren())
+                if (auto* dialog = dynamic_cast<suite::ExtendedSettingsDialog*>(child)) collect(*dialog);
+            const juce::StringArray unread{ "Realtime Quality:", "Offline Render Quality:", "HW Safety Buffer:",
+                "OpenGL UI Acceleration (restart editor)", "Pitch Bend Override:",
+                "Enable MPE (Per-Note Bend / Slide CC74 / Pressure)", "Assignable Macros (1-8):", "Master A4 (Hz):",
+                "Fine Tune (cents):", "Polyphony Limit (0=Def):", "Vintage Drift:", "Stereo Voice Spread:",
+                "Voice Steal Priority:", "Mono Note Priority:", "Authentic Hardware DAC Character",
+                "Show On-Screen Keyboard", "Load Scala (.scl)...", "Load Keyboard Map (.kbm)...",
+                "Load AnaMark (.tun)...", "Reset to 12-TET" };
+            for (const auto& text : unread)
+                if (texts.contains(text)) std::printf("Extended Settings shows \"%s\"\n", text.toRawUTF8());
+            check(std::none_of(unread.begin(), unread.end(), [&](const juce::String& text) { return texts.contains(text); }),
+                  "Extended Settings shows no control for an unread setting or a button without a callback");
+            check(texts.contains("Velocity Curve:") && texts.contains("CPU Multicore Processing") && texts.contains("Post-FX"),
+                  "Extended Settings still shows the wired controls and the Post-FX tab");
+        }
         ed->setSettingsOverlayVisible(false);
     }
 
