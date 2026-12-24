@@ -466,8 +466,8 @@ void Nl3Panel::buildLayout() {
     // BOTTOM KEYBOARD & LEFT-HAND PERFORMANCE CHEEK
     // Staggered horizontal beechwood U-saddle Pitch Stick + Slim Stone Mod Wheel
     // =========================================================================
-    addBtn("UNISON", "", kBtnUnisonEnsOn,    0xFFFFu, 1344.0f, 166.0f, 70.0f, 21.0f, LedColor::Red,   ButtonStyle::Standard, false, true, false);
-    addBtn("ANALOG", "", kBtnUnisonEnsModel, 0xFFFFu, 1454.0f, 166.0f, 94.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, false, true, false);
+    addBtn("UNISON", "", kBtnUnisonEnsOn,    0xFFFFu, 1344.0f, 172.0f, 70.0f, 21.0f, LedColor::Red,   ButtonStyle::Standard, false, true, false);
+    addBtn("ANALOG", "", kBtnUnisonEnsModel, 0xFFFFu, 1454.0f, 172.0f, 94.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, false, true, false);
     pots_.push_back({ "Voices", 4, 13.5f, false, { 1372.0f, 224.0f } });
     pots_.push_back({ "Detune", 5, 13.5f, false, { 1445.0f, 224.0f } });
     pots_.push_back({ "Spread", 6, 13.5f, false, { 1518.0f, 224.0f } });
