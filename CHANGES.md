@@ -1,5 +1,9 @@
 # OpenAM-NL3-HW changes
 
+## 1.4.4
+- Loading a program from the bundled banks sets the 20 synthesis parameters (filters, oscillators, LFOs and envelopes) to the program's stored values. They stayed at their defaults, so the first move of a control made the sound jump. Locked parameters keep their values, and automation that runs through a program change reaches the new program.
+- Right-click and Alt-click on a toolbar button or the master volume do nothing. Before, they ran the button, moved the volume to the pointer or reset it to 0 dB.
+
 ## 1.4.3
 - Arp Rate shows 30-240 BPM, the range in the manual (it showed 40-300 BPM). The rate it plays does not change.
 - Report a 137 s tail, which covers the longest finite release and the Post-FX delay, so offline bounces keep the whole ring.
