@@ -1,5 +1,8 @@
 # OpenAM-NL3-HW changes
 
+## 1.4.5
+- Host edits to the 20 synthesis parameters restore to the firmware when a session reloads. In v1.4.4 they reverted to the saved program's unedited values, and in v1.4.3 they stayed at static defaults.
+
 ## 1.4.4
 - Loading a program from the bundled banks sets the 20 synthesis parameters (filters, oscillators, LFOs and envelopes) to the program's stored values. They stayed at their defaults, so the first move of a control made the sound jump. Locked parameters keep their values, and automation that runs through a program change reaches the new program.
 - Right-click and Alt-click on a toolbar button or the master volume do nothing. Before, they ran the button, moved the volume to the pointer or reset it to 0 dB.
