@@ -10,36 +10,7 @@
 
 namespace {
 
-struct SynthCcParamDef {
-    const char* id;
-    const char* name;
-    int cc;
-    int defVal;
-    int programField; // The value number in the program frame.
-};
-
-static constexpr std::array<SynthCcParamDef, 20> kSynthCcParams = {{
-    { "flt1Freq",  "Filter 1 Freq",      74, 127, 23 },
-    { "flt2Freq",  "Filter 2 Freq",      59,  64, 25 },
-    { "fltRes",    "Filter Resonance",   42,   0, 24 },
-    { "fltEnvAmt", "Filter Env Amount",  43,  64, 22 },
-    { "oscMix",    "Osc 1/2 Mix",         8,  64,  4 },
-    { "oscMod",    "Osc Mod Amount",     70,   0,  5 },
-    { "osc1Shape", "Osc 1 Shape",        79,  64,  0 },
-    { "osc2Shape", "Osc 2 Shape",       102,  64,  3 },
-    { "lfo1Rate",  "LFO 1 Rate",         19,  48,  6 },
-    { "lfo1Amt",   "LFO 1 Amount",       22,   0,  7 },
-    { "lfo2Rate",  "LFO 2 Rate",         23,  48,  8 },
-    { "lfo2Amt",   "LFO 2 Amount",       25,   0,  9 },
-    { "ampAtk",    "Amp Attack",         73,   0, 10 },
-    { "ampDcy",    "Amp Decay",          36,  64, 11 },
-    { "ampSus",    "Amp Sustain",        37, 127, 12 },
-    { "ampRel",    "Amp Release",        72,  24, 13 },
-    { "fltAtk",    "Filter Attack",      38,   0, 15 },
-    { "fltDcy",    "Filter Decay",       39,  64, 16 },
-    { "fltSus",    "Filter Sustain",     40, 127, 17 },
-    { "fltRel",    "Filter Release",     41,  24, 18 },
-}};
+constexpr auto& kSynthCcParams = OpenNl3Processor::kSynthCcParams;
 
 template <size_t N>
 void copyCString(char (&dst)[N], const char* src) noexcept {
@@ -536,8 +507,10 @@ bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain
         const uint8_t* bytes = src + 43 + kSynthCcParams[i].programField;
         const int value = ((bytes[0] & 0x1F) << 2) | ((bytes[1] >> 5) & 0x03);
         lastSynthCcVal_[i] = value;
-        if (syncParams && !MidiCcMapping::isLockedEntry(synthCcEntries_[i]))
+        if (syncParams && !MidiCcMapping::isLockedEntry(synthCcEntries_[i])) {
             setParamSynced(apvts_, kSynthCcParams[i].id, static_cast<float>(value));
+            synthCcSentMask_ &= ~(1u << static_cast<uint32_t>(i));
+        }
     }
     return true;
 }
@@ -577,6 +550,7 @@ bool OpenNl3Processor::importSysexBytes(const uint8_t* data, size_t size, const 
         board_.pushMidiMessage(data, size);
         setToastLocked("Streaming SysEx: " + label + " (" + juce::String(size) + " bytes)");
     }
+    resetSynthCcTrackingToApvtsLocked();
     publishSnapshotLocked();
     lastSession_.markDirty();
     return true;
@@ -1113,6 +1087,7 @@ void OpenNl3Processor::flushCommandsLocked() {
                 break;
             case PendingCmd::InitSound:
                 board_.triggerInitSound(c.iVal != 0);
+                resetSynthCcTrackingToApvtsLocked();
                 setToastLocked(c.iVal ? "Initialized FM Sound (Shift + Synth)"
                                       : "Initialized Sawtooth Patch (Shift + Sound)");
                 break;
@@ -1122,6 +1097,7 @@ void OpenNl3Processor::flushCommandsLocked() {
                 const uint8_t pc[2]      = { static_cast<uint8_t>(0xC0u | ch), static_cast<uint8_t>(c.iVal & 0x7F) };
                 board_.pushMidiMessage(bankLsb, 3);
                 board_.pushMidiMessage(pc, 2);
+                resetSynthCcTrackingToApvtsLocked();
                 break;
             }
             case PendingCmd::SelectSlot: {
@@ -1194,12 +1170,35 @@ void OpenNl3Processor::syncApvtsToBoardLocked() {
         const int v = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
         if (v != lastSynthCcVal_[i]) {
             lastSynthCcVal_[i] = v;
+            synthCcSentMask_ |= (1u << static_cast<uint32_t>(i));
             const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch),
                                        static_cast<uint8_t>(kSynthCcParams[i].cc),
                                        static_cast<uint8_t>(v) };
             board_.pushMidiMessage(ccMsg, 3);
             patchDirty_.store(true, std::memory_order_relaxed);
         }
+    }
+}
+
+uint32_t OpenNl3Processor::currentSynthCcEditMaskLocked() const noexcept {
+    uint32_t mask = synthCcSentMask_;
+    size_t i = 0;
+    while (i < kSynthCcParams.size()) {
+        const int v = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
+        if (v != lastSynthCcVal_[i])
+            mask |= (1u << static_cast<uint32_t>(i));
+        ++i;
+    }
+    return mask;
+}
+
+void OpenNl3Processor::resetSynthCcTrackingToApvtsLocked() noexcept {
+    synthCcSentMask_ = 0;
+    size_t i = 0;
+    while (i < kSynthCcParams.size()) {
+        if (!MidiCcMapping::isLockedEntry(synthCcEntries_[i]))
+            lastSynthCcVal_[i] = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
+        ++i;
     }
 }
 
@@ -1641,22 +1640,24 @@ void OpenNl3Processor::getStateInformation(juce::MemoryBlock& destData) {
     std::vector<uint8_t> liveSram;
     {
         std::lock_guard<std::mutex> lk(boardMutex_);
-        state.setProperty("version", 2, nullptr);
+        state.setProperty("version", 3, nullptr);
+        state.setProperty("synthCcMask", static_cast<int>(currentSynthCcEditMaskLocked()), nullptr);
         state.setProperty("romPath", loadedRomPath_, nullptr);
-        state.setProperty("masterLevel", masterLevel_, nullptr);
-        state.setProperty("arpRate", arpRate_, nullptr);
-        state.setProperty("glideRate", glideRate_, nullptr);
-        state.setProperty("unisonAmt", unisonAmt_, nullptr);
+        state.setProperty("masterLevel", std::clamp(MidiCcMapping::valueForEntry(ccMaster_), 0.0f, 1.0f), nullptr);
+        state.setProperty("arpRate", std::clamp(MidiCcMapping::valueForEntry(ccArp_), 0.0f, 1.0f), nullptr);
+        state.setProperty("glideRate", std::clamp(MidiCcMapping::valueForEntry(ccGlide_), 0.0f, 1.0f), nullptr);
+        state.setProperty("unisonAmt", std::clamp(MidiCcMapping::valueForEntry(ccUnison_), 0.0f, 1.0f), nullptr);
         const int bank = currentBank_.load(std::memory_order_relaxed);
         const int bundledIdx = activeBundledBank_.load(std::memory_order_relaxed);
         const auto& banks = bundledBanks();
         const juce::String activeBankId = (bundledIdx >= 0 && bundledIdx < static_cast<int>(banks.size()))
             ? juce::String(banks[static_cast<size_t>(bundledIdx)].id)
             : ("flash_bank_" + juce::String(bank + 1));
+        const int savedSlot = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(ccSlot_))), 0, 3);
         state.setProperty("program", currentProgram_.load(std::memory_order_relaxed), nullptr);
         state.setProperty("bank", bank, nullptr);
         state.setProperty("activeBankId", activeBankId, nullptr);
-        state.setProperty("activeSlot", activeSlot_.load(std::memory_order_relaxed), nullptr);
+        state.setProperty("activeSlot", savedSlot, nullptr);
         state.setProperty("editorWidth", savedEditorW_.load(std::memory_order_relaxed), nullptr);
         state.setProperty("editorHeight", savedEditorH_.load(std::memory_order_relaxed), nullptr);
         userFlash = board_.getUserFlash();
@@ -1730,25 +1731,40 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
         const auto* masterRaw = apvts_.getRawParameterValue("masterLevel");
         const float prevMasterLevel = masterRaw != nullptr ? masterRaw->load() : masterLevel_;
 
-        if (auto apvtsTree = state.getChildWithName(apvts_.state.getType()); apvtsTree.isValid())
+        const int stateVersion = static_cast<int>(state.getProperty("version", 1));
+        const auto apvtsTree = state.getChildWithName(apvts_.state.getType());
+        const bool hasApvts = apvtsTree.isValid();
+        if (hasApvts)
             apvts_.replaceState(apvtsTree.createCopy());
         // replaceState skips a bool whose raw value, such as 0.6, already snaps to the saved value.
         for (auto* param : getParameters())
             if (param->isBoolean())
                 param->setValue(param->getValue() < 0.5f ? 0.0f : 1.0f);
+        midiCc_.restoreState(state);
 
         // Thread-safe restoration under boardMutex_, always applied even when userFlashGz is absent!
-        masterLevel_ = prevLock ? prevMasterLevel : std::clamp(float(state.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
-        arpRate_     = std::clamp(float(state.getProperty("arpRate", 0.38f)), 0.0f, 1.0f);
-        glideRate_   = std::clamp(float(state.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
-        unisonAmt_   = std::clamp(float(state.getProperty("unisonAmt", 0.25f)), 0.0f, 1.0f);
+        const float restoredMaster = hasApvts
+            ? std::clamp(MidiCcMapping::valueForEntry(ccMaster_), 0.0f, 1.0f)
+            : std::clamp(float(state.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
+        masterLevel_ = prevLock ? prevMasterLevel : restoredMaster;
+        arpRate_     = hasApvts ? std::clamp(MidiCcMapping::valueForEntry(ccArp_), 0.0f, 1.0f)
+                                : std::clamp(float(state.getProperty("arpRate", 0.38f)), 0.0f, 1.0f);
+        glideRate_   = hasApvts ? std::clamp(MidiCcMapping::valueForEntry(ccGlide_), 0.0f, 1.0f)
+                                : std::clamp(float(state.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
+        unisonAmt_   = hasApvts ? std::clamp(MidiCcMapping::valueForEntry(ccUnison_), 0.0f, 1.0f)
+                                : std::clamp(float(state.getProperty("unisonAmt", 0.25f)), 0.0f, 1.0f);
+        pitchStick_  = hasApvts ? std::clamp(MidiCcMapping::valueForEntry(ccPitch_), -1.0f, 1.0f) : 0.0f;
+        modWheel_    = hasApvts ? std::clamp(MidiCcMapping::valueForEntry(ccMod_), 0.0f, 1.0f) : 0.0f;
+        const float restoredAt = hasApvts ? std::clamp(MidiCcMapping::valueForEntry(ccAt_), 0.0f, 1.0f) : 0.0f;
 
         const int prevProg = currentProgram_.load(std::memory_order_relaxed);
         const int prevBank = currentBank_.load(std::memory_order_relaxed);
         const int prevBundled = activeBundledBank_.load(std::memory_order_relaxed);
         const int prog = std::clamp(int(state.getProperty("program", 0)), 0, 127);
         const int bank = std::clamp(int(state.getProperty("bank", 0)), 0, 7);
-        const int slot = std::clamp(int(state.getProperty("activeSlot", 0)), 0, 3);
+        const int slot = hasApvts && !state.hasProperty("activeSlot")
+            ? std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(ccSlot_))), 0, 3)
+            : std::clamp(int(state.getProperty("activeSlot", 0)), 0, 3);
         const auto activeBankId = state.getProperty("activeBankId").toString();
         int nextBundled = -1;
         if (activeBankId.startsWith("bundled_")) {
@@ -1782,32 +1798,106 @@ void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
                 if (board_.rom.valid) {
                     board_.reset(false);
                     bootOk = board_.boot(6000);
-                } else {
+                }
+                if (!board_.rom.valid)
                     bootOk = false;
+            }
+        }
+
+        auto apvtsSynthVal = [&](size_t idx) noexcept {
+            return std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[idx]))), 0, 127);
+        };
+        bool allSynthAtDefault = true;
+        size_t di = 0;
+        while (di < kSynthCcParams.size()) {
+            if (apvtsSynthVal(di) != kSynthCcParams[di].defVal)
+                allSynthAtDefault = false;
+            ++di;
+        }
+
+        bool flashProgSent = false;
+        if (board_.rom.valid && bootOk) {
+            if (nextBundled >= 0) {
+                const bool syncLegacyDefaults = (stateVersion < 3 && allSynthAtDefault);
+                queueBundledPatchLocked(nextBundled, prog, true, syncLegacyDefaults);
+            }
+            if (nextBundled < 0 && flashEmpty && (rebooted || prevBundled >= 0))
+                board_.triggerInitSound(false);
+            if (nextBundled < 0 && !flashEmpty && (rebooted || prevBundled >= 0 || bank != prevBank || prog != prevProg)) {
+                const uint8_t bsel[3] = { static_cast<uint8_t>(0xB0u | (slot & 0x03)), 32u, static_cast<uint8_t>(bank) };
+                const uint8_t pchg[2] = { static_cast<uint8_t>(0xC0u | (slot & 0x03)), static_cast<uint8_t>(prog) };
+                board_.pushMidiMessage(bsel, 3);
+                board_.pushMidiMessage(pchg, 2);
+                flashProgSent = true;
+            }
+        }
+
+        if (stateVersion < 3) {
+            synthCcSentMask_ = 0;
+            if (nextBundled < 0 || !allSynthAtDefault || !(board_.rom.valid && bootOk)) {
+                size_t si = 0;
+                while (si < kSynthCcParams.size()) {
+                    lastSynthCcVal_[si] = apvtsSynthVal(si);
+                    ++si;
                 }
             }
         }
-        if (board_.rom.valid && bootOk) {
-            if (nextBundled >= 0) {
-                queueBundledPatchLocked(nextBundled, prog, true, false); // Keep the restored values.
-            } else if (flashEmpty) {
-                if (rebooted || prevBundled >= 0)
-                    board_.triggerInitSound(false);
-            } else if (rebooted || prevBundled >= 0 || bank != prevBank || prog != prevProg) {
-                const uint8_t bsel[3] = { 0xB0u, 32u, static_cast<uint8_t>(bank) };
-                const uint8_t pchg[2] = { 0xC0u, static_cast<uint8_t>(prog) };
-                board_.pushMidiMessage(bsel, 3);
-                board_.pushMidiMessage(pchg, 2);
+        if (stateVersion >= 3) {
+            if (flashProgSent && board_.rom.valid && bootOk)
+                board_.drainMidiIn(100, 60);
+            const bool hasMask = state.hasProperty("synthCcMask");
+            const uint32_t savedMask = hasMask ? static_cast<uint32_t>(static_cast<int>(state.getProperty("synthCcMask"))) : 0xFFFFFu;
+            const uint8_t ch = static_cast<uint8_t>(slot & 0x03);
+            uint32_t newMask = 0;
+            bool pushedAnyCc = false;
+            size_t si = 0;
+            while (si < kSynthCcParams.size()) {
+                const int v = apvtsSynthVal(si);
+                const uint32_t bit = (1u << static_cast<uint32_t>(si));
+                const bool sendForBundled = (nextBundled >= 0) && (v != lastSynthCcVal_[si] || (hasMask && (savedMask & bit) != 0));
+                const bool sendForFlash = (nextBundled < 0) && hasMask && (savedMask & bit) != 0;
+                if (sendForBundled || sendForFlash) {
+                    newMask |= bit;
+                    if (board_.rom.valid && bootOk) {
+                        const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch),
+                                                   static_cast<uint8_t>(kSynthCcParams[si].cc),
+                                                   static_cast<uint8_t>(v) };
+                        board_.pushMidiMessage(ccMsg, 3);
+                        pushedAnyCc = true;
+                    }
+                }
+                lastSynthCcVal_[si] = v;
+                ++si;
             }
+            synthCcSentMask_ = newMask;
+            if (pushedAnyCc && board_.rom.valid && bootOk)
+                board_.drainMidiIn(100, 30);
         }
 
         board_.setMasterLevel(masterLevel_);
         board_.setArpRate(arpRate_);
         board_.setGlideRate(glideRate_);
         board_.setUnisonAmt(unisonAmt_);
-        syncBoardToApvtsLocked();
+        board_.setPitchStick(pitchStick_);
+        board_.setModWheel(modWheel_);
+        board_.setAftertouch(restoredAt);
 
-        midiCc_.restoreState(state);
+        if (!hasApvts || prevLock)
+            setParamSynced(apvts_, "masterLevel", masterLevel_);
+        if (!hasApvts) {
+            setParamSynced(apvts_, "arpRate", arpRate_);
+            setParamSynced(apvts_, "glideRate", glideRate_);
+            setParamSynced(apvts_, "unisonAmt", unisonAmt_);
+        }
+        setParamSynced(apvts_, "activeSlot", static_cast<float>(slot));
+        lastApvtsMaster_ = masterLevel_;
+        lastApvtsArp_    = arpRate_;
+        lastApvtsGlide_  = glideRate_;
+        lastApvtsUnison_ = unisonAmt_;
+        lastApvtsPitch_  = pitchStick_;
+        lastApvtsMod_    = modWheel_;
+        lastApvtsAt_     = restoredAt;
+        lastApvtsSlot_   = slot;
         if (auto abTree = state.getChildWithName("OpenAMAbCompare"); abTree.isValid()) {
             if (auto abXml = abTree.createXml())
                 abSlots_.fromXml(abXml.get());
@@ -2221,13 +2311,15 @@ bool OpenNl3Processor::deleteUserPatchBank(const juce::String& bankId) {
 
 juce::MemoryBlock OpenNl3Processor::capturePatchStateBlock() {
     juce::ValueTree t("NL3Patch");
-    t.setProperty("masterLevel", masterLevel_, nullptr);
-    t.setProperty("arpRate", arpRate_, nullptr);
-    t.setProperty("glideRate", glideRate_, nullptr);
-    t.setProperty("unisonAmt", unisonAmt_, nullptr);
+    t.setProperty("version", 3, nullptr);
+    t.setProperty("synthCcMask", static_cast<int>(currentSynthCcEditMaskLocked()), nullptr);
+    t.setProperty("masterLevel", std::clamp(MidiCcMapping::valueForEntry(ccMaster_), 0.0f, 1.0f), nullptr);
+    t.setProperty("arpRate", std::clamp(MidiCcMapping::valueForEntry(ccArp_), 0.0f, 1.0f), nullptr);
+    t.setProperty("glideRate", std::clamp(MidiCcMapping::valueForEntry(ccGlide_), 0.0f, 1.0f), nullptr);
+    t.setProperty("unisonAmt", std::clamp(MidiCcMapping::valueForEntry(ccUnison_), 0.0f, 1.0f), nullptr);
     t.setProperty("bank", currentBank_.load(std::memory_order_relaxed), nullptr);
     t.setProperty("program", currentProgram_.load(std::memory_order_relaxed), nullptr);
-    t.setProperty("activeSlot", activeSlot_.load(std::memory_order_relaxed), nullptr);
+    t.setProperty("activeSlot", std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(ccSlot_))), 0, 3), nullptr);
     t.addChild(apvts_.copyState(), -1, nullptr);
     juce::MemoryBlock mb;
     juce::MemoryOutputStream mos(mb, false);
@@ -2261,6 +2353,9 @@ void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb, bool pr
     }
     if (auto apvtsTree = t.getChildWithName(apvts_.state.getType()); apvtsTree.isValid())
         apvts_.replaceState(apvtsTree.createCopy());
+    std::for_each(preserved.begin(), preserved.end(), [](const auto& kv) {
+        kv.first->setValueNotifyingHost(kv.second);
+    });
     masterLevel_ = keepMaster ? prevMaster : std::clamp(float(t.getProperty("masterLevel", 0.90f)), 0.0f, 1.0f);
     arpRate_     = keepArp    ? prevArp    : std::clamp(float(t.getProperty("arpRate", 0.38f)), 0.0f, 1.0f);
     glideRate_   = keepGlide  ? prevGlide  : std::clamp(float(t.getProperty("glideRate", 0.16f)), 0.0f, 1.0f);
@@ -2269,9 +2364,39 @@ void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb, bool pr
     board_.setArpRate(arpRate_);
     board_.setGlideRate(glideRate_);
     board_.setUnisonAmt(unisonAmt_);
-    syncBoardToApvtsLocked();
-    for (const auto& [ranged, val] : preserved)
-        ranged->setValueNotifyingHost(val);
+    setParamSynced(apvts_, "masterLevel", masterLevel_);
+    setParamSynced(apvts_, "arpRate", arpRate_);
+    setParamSynced(apvts_, "glideRate", glideRate_);
+    setParamSynced(apvts_, "unisonAmt", unisonAmt_);
+    lastApvtsMaster_ = masterLevel_;
+    lastApvtsArp_    = arpRate_;
+    lastApvtsGlide_  = glideRate_;
+    lastApvtsUnison_ = unisonAmt_;
+    if (static_cast<int>(t.getProperty("version", 1)) >= 3) {
+        const bool hasMask = t.hasProperty("synthCcMask");
+        const uint32_t savedMask = hasMask ? static_cast<uint32_t>(static_cast<int>(t.getProperty("synthCcMask"))) : 0xFFFFFu;
+        const uint8_t ch = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
+        bool pushedAnyCc = false;
+        size_t si = 0;
+        while (si < kSynthCcParams.size()) {
+            const int v = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[si]))), 0, 127);
+            const uint32_t bit = (1u << static_cast<uint32_t>(si));
+            if (v != lastSynthCcVal_[si] || (hasMask && (savedMask & bit) != 0)) {
+                synthCcSentMask_ |= bit;
+                if (board_.rom.valid && board_.booted) {
+                    const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch),
+                                               static_cast<uint8_t>(kSynthCcParams[si].cc),
+                                               static_cast<uint8_t>(v) };
+                    board_.pushMidiMessage(ccMsg, 3);
+                    pushedAnyCc = true;
+                }
+            }
+            lastSynthCcVal_[si] = v;
+            ++si;
+        }
+        if (pushedAnyCc && board_.rom.valid && board_.booted)
+            board_.drainMidiIn(100, 30);
+    }
     publishSnapshotLocked();
 }
 

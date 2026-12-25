@@ -448,6 +448,117 @@ void testBundledPresetBanks() {
     restored.triggerInitSound(false);
     CHECK(restored.getProgramName(0) == "B1-001",
           "triggerInitSound() clears active bundled bank back to hardware bank");
+
+    if (hasRom) {
+        auto renderRms = [](OpenNl3Processor& p) {
+            p.prepareToPlay(48000.0, 256);
+            auto s = p.getExtendedSettings();
+            s.rt.vintageDrift = 0.0f;
+            p.applyExtendedSettings(s);
+            juce::AudioBuffer<float> b(2, 256);
+            juce::MidiBuffer empty;
+            int warm = 0;
+            while (warm < 24) {
+                b.clear();
+                p.processBlock(b, empty);
+                ++warm;
+            }
+            juce::MidiBuffer on;
+            on.addEvent(juce::MidiMessage::noteOn(1, 60, juce::uint8(100)), 0);
+            double sumSq = 0.0;
+            int blk = 0;
+            while (blk < 36) {
+                b.clear();
+                juce::MidiBuffer m;
+                if (blk == 0)
+                    m = on;
+                p.processBlock(b, m);
+                if (blk >= 4) {
+                    const float* ch0 = b.getReadPointer(0);
+                    int i = 0;
+                    while (i < 256) {
+                        sumSq += static_cast<double>(ch0[i]) * static_cast<double>(ch0[i]);
+                        ++i;
+                    }
+                }
+                ++blk;
+            }
+            juce::MidiBuffer off;
+            off.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+            int rel = 0;
+            while (rel < 20) {
+                b.clear();
+                juce::MidiBuffer m;
+                if (rel == 0)
+                    m = off;
+                p.processBlock(b, m);
+                ++rel;
+            }
+            p.reset();
+            return std::sqrt(sumSq / static_cast<double>(32 * 256));
+        };
+
+        CHECK(proc.loadPatchRecord(firstPatch), "Load BA Andy Moor for NL3HW-c3 baseline");
+        juce::MemoryBlock baseMb;
+        proc.getStateInformation(baseMb);
+        const double baseRms = renderRms(proc);
+
+        // Simulate a v1.4.3 state (version 2, bundled_0 prog 0, all 20 synth params stuck at static defVal).
+        auto v2Tree = juce::ValueTree::readFromData(baseMb.getData(), baseMb.getSize());
+        v2Tree.setProperty("version", 2, nullptr);
+        v2Tree.removeProperty("synthCcMask", nullptr);
+        auto v2Params = v2Tree.getChildWithName(proc.apvts().state.getType());
+        int ci = 0;
+        while (v2Params.isValid() && ci < v2Params.getNumChildren()) {
+            auto ch = v2Params.getChild(ci);
+            if (ch.hasType("PARAM")) {
+                const auto pid = ch.getProperty("id").toString();
+                size_t ki = 0;
+                while (ki < OpenNl3Processor::kSynthCcParams.size()) {
+                    if (pid == OpenNl3Processor::kSynthCcParams[ki].id)
+                        ch.setProperty("value", static_cast<double>(OpenNl3Processor::kSynthCcParams[ki].defVal), nullptr);
+                    ++ki;
+                }
+            }
+            ++ci;
+        }
+        juce::MemoryBlock v2Mb;
+        {
+            juce::MemoryOutputStream mos(v2Mb, false);
+            v2Tree.writeToStream(mos);
+        }
+        restored.setStateInformation(v2Mb.getData(), static_cast<int>(v2Mb.getSize()));
+        const double v2Rms = renderRms(restored);
+        juce::MemoryBlock resavedV3;
+        restored.getStateInformation(resavedV3);
+        OpenNl3Processor v2ResavedProc;
+        v2ResavedProc.setStateInformation(resavedV3.getData(), static_cast<int>(resavedV3.getSize()));
+        const double v2ResavedRms = renderRms(v2ResavedProc);
+        const float upgradedFlt1 = restored.apvts().getRawParameterValue("flt1Freq")->load();
+        CHECK(upgradedFlt1 < 127.0f && baseRms > 0.01
+                  && std::abs(20.0 * std::log10(v2Rms / baseRms)) < 4.0
+                  && std::abs(20.0 * std::log10(v2ResavedRms / baseRms)) < 4.0,
+              "v1.4.3 legacy state upgrades synthesis APVTS defaults and preserves BA Andy Moor sound across v3 re-save");
+
+        // Edit ampAtk (0 -> 127), flt1Freq (-> 0), flt2Freq (-> 0), and fltEnvAmt (-> 0) via APVTS, save v3 state, restore, and verify attenuation.
+        CHECK(proc.loadPatchRecord(firstPatch), "Load BA Andy Moor for NL3HW-c3 edit test");
+        if (auto* pAtk = proc.apvts().getParameter("ampAtk"))
+            pAtk->setValueNotifyingHost(pAtk->convertTo0to1(127.0f));
+        if (auto* pFlt1 = proc.apvts().getParameter("flt1Freq"))
+            pFlt1->setValueNotifyingHost(pFlt1->convertTo0to1(0.0f));
+        if (auto* pFlt2 = proc.apvts().getParameter("flt2Freq"))
+            pFlt2->setValueNotifyingHost(pFlt2->convertTo0to1(0.0f));
+        if (auto* pEnvAmt = proc.apvts().getParameter("fltEnvAmt"))
+            pEnvAmt->setValueNotifyingHost(pEnvAmt->convertTo0to1(0.0f));
+        juce::MemoryBlock editedMb;
+        proc.getStateInformation(editedMb);
+        v2ResavedProc.setStateInformation(editedMb.getData(), static_cast<int>(editedMb.getSize()));
+        const double editedRms = renderRms(v2ResavedProc);
+        const float restoredAtk = v2ResavedProc.apvts().getRawParameterValue("ampAtk")->load();
+        const float restoredFlt1 = v2ResavedProc.apvts().getRawParameterValue("flt1Freq")->load();
+        CHECK(restoredAtk == 127.0f && restoredFlt1 == 0.0f && editedRms < baseRms * 0.05,
+              "Restored v3 host parameter edits reach the firmware and attenuate output by >26 dB");
+    }
 }
 
 void testAuxLookaheadAlignmentAndMidiClock() {
