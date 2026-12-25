@@ -29,6 +29,37 @@
 
 class OpenNl3Processor : public juce::AudioProcessor, private juce::Timer {
 public:
+    struct SynthCcParamDef {
+        const char* id;
+        const char* name;
+        int cc;
+        int defVal;
+        int programField;
+    };
+
+    static constexpr std::array<SynthCcParamDef, 20> kSynthCcParams = {{
+        { "flt1Freq",  "Filter 1 Freq",      74, 127, 23 },
+        { "flt2Freq",  "Filter 2 Freq",      59,  64, 25 },
+        { "fltRes",    "Filter Resonance",   42,   0, 24 },
+        { "fltEnvAmt", "Filter Env Amount",  43,  64, 22 },
+        { "oscMix",    "Osc 1/2 Mix",         8,  64,  4 },
+        { "oscMod",    "Osc Mod Amount",     70,   0,  5 },
+        { "osc1Shape", "Osc 1 Shape",        79,  64,  0 },
+        { "osc2Shape", "Osc 2 Shape",       102,  64,  3 },
+        { "lfo1Rate",  "LFO 1 Rate",         19,  48,  6 },
+        { "lfo1Amt",   "LFO 1 Amount",       22,   0,  7 },
+        { "lfo2Rate",  "LFO 2 Rate",         23,  48,  8 },
+        { "lfo2Amt",   "LFO 2 Amount",       25,   0,  9 },
+        { "ampAtk",    "Amp Attack",         73,   0, 10 },
+        { "ampDcy",    "Amp Decay",          36,  64, 11 },
+        { "ampSus",    "Amp Sustain",        37, 127, 12 },
+        { "ampRel",    "Amp Release",        72,  24, 13 },
+        { "fltAtk",    "Filter Attack",      38,   0, 15 },
+        { "fltDcy",    "Filter Decay",       39,  64, 16 },
+        { "fltSus",    "Filter Sustain",     40, 127, 17 },
+        { "fltRel",    "Filter Release",     41,  24, 18 },
+    }};
+
     struct UiState {
         nl3::Nl3Board::UiSnapshot hw;
         juce::String romFilename;
@@ -235,6 +266,8 @@ private:
     void flushCommandsLocked();
     void syncApvtsToBoardLocked();
     void syncBoardToApvtsLocked();
+    uint32_t currentSynthCcEditMaskLocked() const noexcept;
+    void resetSynthCcTrackingToApvtsLocked() noexcept;
     double updateMidiClockTransportLocked(double bpm, bool playing);
     void advanceButtonDwellLocked(int numSamples);
     void publishSnapshotLocked();
@@ -304,6 +337,7 @@ private:
     float lastApvtsAt_     = 0.0f;
     int   lastApvtsSlot_   = 0;
     std::array<int, 20> lastSynthCcVal_{};
+    uint32_t synthCcSentMask_ = 0;
     const MidiCcMapping::Entry* ccMaster_ = nullptr;
     const MidiCcMapping::Entry* ccArp_    = nullptr;
     const MidiCcMapping::Entry* ccGlide_  = nullptr;
