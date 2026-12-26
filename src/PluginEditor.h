@@ -44,6 +44,8 @@ private:
     void timerCallback() override;
     void updateWindowAspect();
     void applyUiPreferences(const suite::ExtendedSettings& s);
+    void stopBrowserAudition();
+    bool isQwertyOrShortcutBlocked() const noexcept;
     void togglePatchBrowserOverlay();
     void toggleExtendedSettingsOverlay();
 

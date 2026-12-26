@@ -746,6 +746,7 @@ void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
     for (const auto& pot : pots_) {
         if (p.getDistanceFrom(pot.center) > pot.radius + 7.0f) continue;
         const int pid = std::clamp(pot.potId, 0, 6);
+        processor_.midiCc().clearOverride(kPotParamIds[pid]);
         processor_.uiBeginParamGesture(kPotParamIds[pid]);
         setPotValue(pid, kPotDefaults[pid]);
         processor_.uiEndParamGesture(kPotParamIds[pid]);
@@ -753,6 +754,7 @@ void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
         return;
     }
     if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
+        processor_.midiCc().clearOverride("modWheel");
         processor_.uiBeginParamGesture("modWheel");
         processor_.setModWheel(0.0f);
         processor_.uiEndParamGesture("modWheel");
@@ -993,7 +995,9 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
     }
 }
 
-void Nl3Panel::mouseUp(const juce::MouseEvent&) {
+void Nl3Panel::mouseUp(const juce::MouseEvent& e) {
+    if (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown())
+        return;
     if (releaseActiveDrag(true)) repaint();
 }
 
