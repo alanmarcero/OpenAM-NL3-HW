@@ -91,9 +91,7 @@ OpenNl3Editor::OpenNl3Editor(OpenNl3Processor& processor)
     } else {
         updateWindowAspect();
     }
-    if (suiteToolbar_)
-        suiteToolbar_->setPatchDisplay(processor_.getProgramName(processor_.getCurrentProgram()),
-                                       processor_.isPatchDirty());
+    timerCallback();
     startTimerHz(20);
 }
 

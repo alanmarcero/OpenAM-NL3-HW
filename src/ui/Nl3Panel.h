@@ -42,6 +42,11 @@ public:
     size_t encoderCount() const { return encoders_.size(); }
     size_t buttonCount() const { return buttons_.size(); }
     size_t triWindowCount() const { return triWindows_.size(); }
+    juce::Rectangle<float> buttonBoundsForHwId(int hwBtnId) const noexcept {
+        for (const auto& b : buttons_)
+            if (b.hwBtnId == hwBtnId) return b.bounds;
+        return {};
+    }
 
     void paint(juce::Graphics& g) override;
     void resized() override;
