@@ -101,7 +101,23 @@ OpenNl3Editor::~OpenNl3Editor() {
         processor_.triggerAuditionChord(false);
     }
     stopTimer();
+    panel_.releaseActiveDrag(false);
     releaseAllQwertyNotes();
+}
+
+void OpenNl3Editor::stopBrowserAudition() {
+    ++auditionGen_;
+    if (auditionActive_) {
+        auditionActive_ = false;
+        processor_.triggerAuditionChord(false);
+    }
+}
+
+bool OpenNl3Editor::isQwertyOrShortcutBlocked() const noexcept {
+    return (patchBrowser_ && patchBrowser_->isVisible())
+        || (settingsDialog_ && settingsDialog_->isVisible())
+        || dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr
+        || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0;
 }
 
 void OpenNl3Editor::applyUiPreferences(const suite::ExtendedSettings& s) {
@@ -214,6 +230,7 @@ void OpenNl3Editor::togglePatchBrowserOverlay() {
                 safe->processor_.triggerAuditionChord(false);
             });
         };
+        cb.onStopAudition = [this]() { stopBrowserAudition(); };
         cb.onSavePatch = [this](const juce::String& name, const juce::String& bankId) {
             processor_.saveCurrentPatchToUserBank(name, bankId);
             if (patchBrowser_) patchBrowser_->reload();
@@ -261,14 +278,17 @@ void OpenNl3Editor::togglePatchBrowserOverlay() {
         cb.onDuplicateUserBank = [this](const juce::String& id) { processor_.duplicateUserPatchBank(id); if (patchBrowser_) patchBrowser_->reload(); };
         cb.onDeleteUserBank = [this](const juce::String& id) { processor_.deleteUserPatchBank(id); if (patchBrowser_) patchBrowser_->reload(); };
         cb.onRescan = [this]() { processor_.rebuildPatchManagerBanks(); };
-        cb.onClose = [this]() { resized(); };
+        cb.onClose = [this]() { stopBrowserAudition(); resized(); };
 
         patchBrowser_ = std::make_unique<suite::PatchBrowserComponent>(processor_.patchManager(), std::move(cb));
         patchBrowser_->setTheme(suite::ToolbarTheme::forTheme(uiTheme_, juce::Colour(0xFFE02820u)));
         addChildComponent(*patchBrowser_);
     }
     const bool show = !patchBrowser_->isVisible();
+    if (!show)
+        stopBrowserAudition();
     if (show) {
+        releaseAllQwertyNotes();
         processor_.rebuildPatchManagerBanks();
         patchBrowser_->reload();
     }
@@ -278,6 +298,7 @@ void OpenNl3Editor::togglePatchBrowserOverlay() {
 }
 
 void OpenNl3Editor::toggleExtendedSettingsOverlay() {
+    stopBrowserAudition();
     if (patchBrowser_) patchBrowser_->setVisible(false);
     if (settingsDialog_ == nullptr) {
         suite::ExtendedSettingsDialog::Callbacks cb;
@@ -344,6 +365,8 @@ void OpenNl3Editor::toggleExtendedSettingsOverlay() {
         addChildComponent(*settingsDialog_);
     }
     const bool show = !settingsDialog_->isVisible();
+    if (show)
+        releaseAllQwertyNotes();
     settingsDialog_->setVisible(show);
     if (show) settingsDialog_->toFront(true);
     resized();
@@ -369,16 +392,22 @@ bool OpenNl3Editor::keyPressed(const juce::KeyPress& key) {
                           || (settingsDialog_ && settingsDialog_->isVisible());
     if (key == juce::KeyPress::escapeKey) {
         if (overlayOpen) {
+            stopBrowserAudition();
             if (patchBrowser_) patchBrowser_->setVisible(false);
             if (settingsDialog_) settingsDialog_->setVisible(false);
             resized();
             return true;
         }
-        qwertyHeld_.fill(false);
+        stopBrowserAudition();
+        panel_.releaseActiveDrag(false);
+        releaseAllQwertyNotes();
         processor_.sendAllNotesOff();
         return true;
     }
-    if (overlayOpen) return false;
+    if (isQwertyOrShortcutBlocked()) {
+        releaseAllQwertyNotes();
+        return false;
+    }
     if (key.getModifiers().isCommandDown() && (key.getKeyCode() == 'Z' || key.getKeyCode() == 'z')) {
         if (key.getModifiers().isShiftDown()) return processor_.performRedo();
         return processor_.performUndo();
@@ -388,8 +417,10 @@ bool OpenNl3Editor::keyPressed(const juce::KeyPress& key) {
 
 bool OpenNl3Editor::keyStateChanged(bool /*isKeyDown*/) {
     if (!qwertyEnabled_) return false;
-    if ((patchBrowser_ && patchBrowser_->isVisible()) || (settingsDialog_ && settingsDialog_->isVisible()))
+    if (isQwertyOrShortcutBlocked()) {
+        releaseAllQwertyNotes();
         return false;
+    }
     const auto mods = juce::ModifierKeys::getCurrentModifiers();
     if (mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown()) {
         releaseAllQwertyNotes();
@@ -399,6 +430,7 @@ bool OpenNl3Editor::keyStateChanged(bool /*isKeyDown*/) {
 }
 
 void OpenNl3Editor::focusLost(FocusChangeType /*cause*/) {
+    panel_.releaseActiveDrag(false);
     releaseAllQwertyNotes();
 }
 

@@ -436,6 +436,7 @@ int main(int argc, char** argv) {
 
     juce::String mainOut = "docs/screenshots/opennl3-main.png";
     juce::String inspOut = "docs/screenshots/opennl3-inspector.png";
+    juce::String settingsHwOut;
     juce::String romArg;
 
     int positional = 0;
@@ -443,6 +444,10 @@ int main(int argc, char** argv) {
         const juce::String arg(argv[i]);
         if (arg == "--rom" && i + 1 < argc) {
             romArg = argv[++i];
+            continue;
+        }
+        if (arg == "--settings-hw" && i + 1 < argc) {
+            settingsHwOut = argv[++i];
             continue;
         }
         if (positional == 0) mainOut = arg;
@@ -524,6 +529,40 @@ int main(int argc, char** argv) {
         juce::PNGImageFormat png;
         return png.writeImageToStream(img, fos);
     };
+
+    if (settingsHwOut.isNotEmpty()) {
+        std::unique_ptr<OpenNl3Editor> ed(static_cast<OpenNl3Editor*>(proc.createEditor()));
+        const int w = nl3ui::Nl3Panel::kLogicalW;
+        const int h = ed->panel().desiredLogicalHeight();
+        ed->setSize(w, h);
+        if (!hasRom) ed->panel().setInjectedState(makeDemoState());
+        else ed->panel().refreshState();
+        ed->setSettingsOverlayVisible(true);
+        std::function<void(juce::Component&)> selectHwTab = [&](juce::Component& c) {
+            if (auto* tabs = dynamic_cast<juce::TabbedComponent*>(&c))
+                for (int ti = 0; ti < tabs->getNumTabs(); ++ti)
+                    if (tabs->getTabNames()[ti].containsIgnoreCase("Interface"))
+                        tabs->setCurrentTabIndex(ti, false);
+            for (auto* ch : c.getChildren())
+                selectHwTab(*ch);
+        };
+        selectHwTab(*ed);
+        juce::Image img(juce::Image::ARGB, w, h, true);
+        {
+            juce::Graphics g(img);
+            ed->paintEntireComponent(g, false);
+        }
+        const juce::File outFile = juce::File::isAbsolutePath(settingsHwOut)
+            ? juce::File(settingsHwOut)
+            : juce::File::getCurrentWorkingDirectory().getChildFile(settingsHwOut);
+        outFile.getParentDirectory().createDirectory();
+        juce::FileOutputStream fos(outFile);
+        if (!fos.openedOk()) return 1;
+        fos.setPosition(0);
+        fos.truncate();
+        juce::PNGImageFormat png;
+        return png.writeImageToStream(img, fos) ? 0 : 1;
+    }
 
     const bool ok1 = renderPng(mainOut, false);
     const bool ok2 = renderPng(inspOut, true);

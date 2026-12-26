@@ -476,6 +476,93 @@ void testUiBashRegressions() {
                 CHECK(fltAfter != fltBefore, "Turning panel Filter 1 encoder syncs APVTS flt1Freq via hardware MIDI Out");
             }
         }
+
+        // 5. Wave 2A/2B/2C/2D: JUCE 8 mouseUp, off-keybed glissando, CC override reset at default, overlay QWERTY release, and ROM label height
+        {
+            OpenNl3Editor ed(proc);
+            ed.setSize(1600, 1008);
+            auto& pnl = ed.panel();
+            const juce::ModifierKeys leftMods(juce::ModifierKeys::leftButtonModifier);
+            const juce::ModifierKeys rightOnlyMods(juce::ModifierKeys::rightButtonModifier);
+            const auto t0 = juce::Time::getCurrentTime();
+            const auto kb = pnl.keybedBounds();
+            const juce::Point<float> kPt(kb.getX() + 18.0f, kb.getBottom() - 20.0f);
+            pnl.mouseDown(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), kPt, leftMods,
+                                           1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &pnl, &pnl, t0, kPt, t0, 1, false));
+            pumpAudio(proc, 2);
+            const auto stDown = proc.getUiState();
+            const bool anyDown = std::any_of(stDown.heldNotes.begin(), stDown.heldNotes.end(), [](bool h) { return h; });
+            CHECK(anyDown, "Wave 2A: keybed mouseDown triggers note");
+            pnl.mouseUp(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), kPt, rightOnlyMods,
+                                         1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &pnl, &pnl, t0, kPt, t0, 1, false));
+            pumpAudio(proc, 2);
+            const auto stMid = proc.getUiState();
+            CHECK(std::any_of(stMid.heldNotes.begin(), stMid.heldNotes.end(), [](bool h) { return h; }),
+                  "Wave 2A: stray right-only mouseUp does not drop left-held key");
+            const juce::Point<float> offPt(kPt.x, kb.getY() - 20.0f);
+            pnl.mouseDrag(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), offPt, leftMods,
+                                           1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &pnl, &pnl, t0, kPt, t0, 1, false));
+            pumpAudio(proc, 2);
+            const auto stOff = proc.getUiState();
+            CHECK(std::none_of(stOff.heldNotes.begin(), stOff.heldNotes.end(), [](bool h) { return h; }),
+                  "Wave 2A: off-keybed glissando drag releases held note immediately");
+            pnl.mouseUp(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), offPt, leftMods,
+                                         1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &pnl, &pnl, t0, kPt, t0, 1, false));
+
+            const auto psC = pnl.pitchStickBounds().getCentre();
+            pnl.mouseDown(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), psC, leftMods,
+                                           1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &pnl, &pnl, t0, psC, t0, 1, false));
+            const juce::Point<float> psDrag(psC.x + 25.0f, psC.y);
+            pnl.mouseDrag(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), psDrag, leftMods,
+                                           1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &pnl, &pnl, t0, psC, t0, 1, false));
+            pumpAudio(proc, 2);
+            CHECK(std::fabs(proc.getUiState().pitchStick) > 0.1f, "Wave 2A: pitch stick drag bends away from center");
+            pnl.mouseUp(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), psDrag, leftMods,
+                                         1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &pnl, &pnl, t0, psC, t0, 1, false));
+            pumpAudio(proc, 2);
+            CHECK(std::fabs(proc.getUiState().pitchStick) < 1e-4f,
+                  "Wave 2A: JUCE 8 leftButtonModifier mouseUp centers pitch stick");
+
+            // Wave 2C: CC override reset when host parameter is ALREADY at default
+            proc.midiCc().resetParamToDefault("masterLevel");
+            proc.midiCc().assignCc("masterLevel", 7);
+            proc.midiCc().applyCc(7, 16);
+            CHECK(proc.midiCc().hasOverride("masterLevel"), "Wave 2C: CC 7 creates override on masterLevel");
+            proc.midiCc().resetParamToDefault("masterLevel");
+            CHECK(!proc.midiCc().hasOverride("masterLevel")
+                      && std::fabs(proc.midiCc().valueFor("masterLevel") - 0.90f) < 0.02f,
+                  "Wave 2C: resetParamToDefault clears CC override when host param was already at default");
+            proc.midiCc().assignCc("masterLevel", -1);
+
+            // Wave 2B & 2D: Opening overlay releases held QWERTY note, blocks Cmd+Z, Esc closes overlay, ROM label height >= 180
+            ed.syncQwertyKeys([](int code) { return code == 'Z'; });
+            pumpAudio(proc, 2);
+            CHECK(proc.getUiState().heldNotes[48], "Wave 2B: QWERTY 'Z' triggers MIDI 48");
+            ed.setBrowserOverlayVisible(true);
+            pumpAudio(proc, 2);
+            CHECK(!proc.getUiState().heldNotes[48], "Wave 2B: opening Patch Browser releases held QWERTY MIDI 48");
+            CHECK(!ed.keyPressed(juce::KeyPress('z', juce::ModifierKeys::commandModifier, 0)),
+                  "Wave 2B: Cmd+Z blocked while Patch Browser is open");
+            CHECK(ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+                  "Wave 2C: Esc closes Patch Browser overlay");
+
+            ed.setSettingsOverlayVisible(true);
+            int maxRomLblH = 0;
+            std::function<void(juce::Component&)> scanRomLbl = [&](juce::Component& c) {
+                if (auto* lbl = dynamic_cast<juce::Label*>(&c))
+                    if (lbl->getText().contains("Expected:") && lbl->getText().contains("SHA-256:"))
+                        maxRomLblH = std::max(maxRomLblH, lbl->getHeight());
+                if (auto* tabs = dynamic_cast<juce::TabbedComponent*>(&c))
+                    for (int ti = 0; ti < tabs->getNumTabs(); ++ti)
+                        if (auto* page = tabs->getTabContentComponent(ti))
+                            scanRomLbl(*page);
+                for (auto* ch : c.getChildren())
+                    scanRomLbl(*ch);
+            };
+            scanRomLbl(ed);
+            ed.setSettingsOverlayVisible(false);
+            CHECK(maxRomLblH >= 180, "Wave 2D: ExtendedSettingsDialog Interface & HW ROM label height >= 180 px");
+        }
     }
 }
 
