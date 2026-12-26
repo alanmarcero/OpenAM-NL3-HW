@@ -308,6 +308,7 @@ uint64_t OpenNl3Processor::computeUndoStateHash() const noexcept {
     h = mixFloat(h, uiSnap.arpRate);
     h = mixFloat(h, uiSnap.glideRate);
     h = mixFloat(h, uiSnap.unisonAmt);
+    h = mix(h, static_cast<uint64_t>(activeBundledBank_.load(std::memory_order_relaxed) + 1));
     h = mix(h, static_cast<uint64_t>(currentBank_.load(std::memory_order_relaxed)));
     h = mix(h, static_cast<uint64_t>(currentProgram_.load(std::memory_order_relaxed)));
     h = mix(h, static_cast<uint64_t>(activeSlot_.load(std::memory_order_relaxed)));
@@ -328,42 +329,53 @@ void OpenNl3Processor::timerCallback() {
 juce::AudioProcessorValueTreeState::ParameterLayout OpenNl3Processor::createParameterLayout() {
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
     auto pctFmt = [](float v, int) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; };
+    auto pctParse = [](const juce::String& s) {
+        return s.trim().trimCharactersAtEnd("%").trim().getFloatValue() * 0.01f;
+    };
     auto biPctFmt = [](float v, int) {
         const int p = juce::roundToInt(v * 100.0f);
         return (p > 0 ? "+" : "") + juce::String(p) + "%";
+    };
+    auto biPctParse = [](const juce::String& s) {
+        return s.trim().trimCharactersAtEnd("%").trim().getFloatValue() * 0.01f;
     };
 
     auto perf = std::make_unique<juce::AudioProcessorParameterGroup>("perf", "Performance & Output", "|");
     perf->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("masterLevel", 1), "Master Level",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.90f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt).withValueFromStringFunction(pctParse)));
     perf->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("arpRate", 1), "Arp Rate",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.38f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction([](float v, int) {
-            return juce::String(juce::roundToInt(30.0f + v * 210.0f)) + " BPM";
-        })));
+        juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction([](float v, int) {
+                return juce::String(juce::roundToInt(30.0f + v * 210.0f)) + " BPM";
+            })
+            .withValueFromStringFunction([](const juce::String& s) {
+                const float bpm = s.trim().upToFirstOccurrenceOf("B", false, true).trim().getFloatValue();
+                return (bpm - 30.0f) / 210.0f;
+            })));
     perf->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("glideRate", 1), "Glide Rate",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.16f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt).withValueFromStringFunction(pctParse)));
     perf->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("unisonAmt", 1), "Unison Detune",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.25f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt).withValueFromStringFunction(pctParse)));
     perf->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("pitchStick", 1), "Pitch Stick",
         juce::NormalisableRange<float>(-1.0f, 1.0f, 0.001f), 0.0f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(biPctFmt)));
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(biPctFmt).withValueFromStringFunction(biPctParse)));
     perf->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("modWheel", 1), "Mod Wheel",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.0f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt).withValueFromStringFunction(pctParse)));
     perf->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("aftertouch", 1), "Aftertouch",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.0f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt).withValueFromStringFunction(pctParse)));
     perf->addChild(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("activeSlot", 1), "Active Slot",
         juce::StringArray{ "Slot A", "Slot B", "Slot C", "Slot D" }, 0));
@@ -373,15 +385,18 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenNl3Processor::createPara
     for (const auto& def : kSynthCcParams) {
         synth->addChild(std::make_unique<juce::AudioParameterInt>(
             juce::ParameterID(def.id, 1), def.name, 0, 127, def.defVal,
-            juce::AudioParameterIntAttributes().withStringFromValueFunction(
-                [](int v, int) { return juce::String(v); })));
+            juce::AudioParameterIntAttributes()
+                .withStringFromValueFunction([](int v, int) { return juce::String(v); })
+                .withValueFromStringFunction([](const juce::String& s) { return s.trim().getIntValue(); })));
     }
     layout.add(std::move(synth));
 
     auto detAttrs = juce::AudioParameterFloatAttributes()
-        .withStringFromValueFunction([](float v, int) { return juce::String(v, 1) + " ct"; });
+        .withStringFromValueFunction([](float v, int) { return juce::String(v, 1) + " ct"; })
+        .withValueFromStringFunction([](const juce::String& s) { return s.trim().getFloatValue(); });
     auto sprAttrs = juce::AudioParameterFloatAttributes()
-        .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; });
+        .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; })
+        .withValueFromStringFunction([](const juce::String& s) { return s.trim().trimCharactersAtEnd("%").trim().getFloatValue(); });
     auto uni = std::make_unique<juce::AudioProcessorParameterGroup>("unison", "Analog Unison", "|");
     uni->addChild(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID("openam_unison_on", 1), "Analog Unison", false));
@@ -492,15 +507,9 @@ bool OpenNl3Processor::loadRomFromFile(const juce::File& file, bool persistPath,
     return ok;
 }
 
-bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain, bool syncParams) {
-    const auto& banks = bundledBanks();
-    if (!board_.rom.valid || bankIdx < 0 || bankIdx >= static_cast<int>(banks.size()) || slot < 0)
-        return false;
-    const uint8_t* src = bundledPatchFrame(banks[static_cast<size_t>(bankIdx)], static_cast<size_t>(slot));
+void OpenNl3Processor::syncSynthCcParamsFromFrameLocked(const uint8_t* src, bool syncParams) {
     if (src == nullptr)
-        return false;
-    queueNl3FrameLocked(board_, src, drain);
-
+        return;
     // The payload packs 7 bits per byte after a 16-bit version, so value f spans bytes 43 + f and 44 + f.
     // The next block sends a locked parameter's value to the firmware.
     for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
@@ -512,6 +521,17 @@ bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain
             synthCcSentMask_ &= ~(1u << static_cast<uint32_t>(i));
         }
     }
+}
+
+bool OpenNl3Processor::queueBundledPatchLocked(int bankIdx, int slot, bool drain, bool syncParams) {
+    const auto& banks = bundledBanks();
+    if (!board_.rom.valid || bankIdx < 0 || bankIdx >= static_cast<int>(banks.size()) || slot < 0)
+        return false;
+    const uint8_t* src = bundledPatchFrame(banks[static_cast<size_t>(bankIdx)], static_cast<size_t>(slot));
+    if (src == nullptr)
+        return false;
+    queueNl3FrameLocked(board_, src, drain);
+    syncSynthCcParamsFromFrameLocked(src, syncParams);
     return true;
 }
 
@@ -550,7 +570,12 @@ bool OpenNl3Processor::importSysexBytes(const uint8_t* data, size_t size, const 
         board_.pushMidiMessage(data, size);
         setToastLocked("Streaming SysEx: " + label + " (" + juce::String(size) + " bytes)");
     }
-    resetSynthCcTrackingToApvtsLocked();
+    if (!frames.empty()) {
+        activeBundledBank_.store(-1, std::memory_order_relaxed);
+        syncSynthCcParamsFromFrameLocked(frames.back().data(), true);
+    } else {
+        resetSynthCcTrackingToApvtsLocked();
+    }
     publishSnapshotLocked();
     lastSession_.markDirty();
     return true;
@@ -565,24 +590,44 @@ bool OpenNl3Processor::importSysexFromFile(const juce::File& file) {
 
 bool OpenNl3Processor::exportSysexDump(const juce::File& file) {
     std::lock_guard<std::mutex> lk(boardMutex_);
-    // Standard Lead 3 SysEx dump container wrapping live SRAM edit-buffer / slot state
+    flushCommandsLocked();
     std::vector<uint8_t> syx;
-    syx.reserve(280);
-    syx.push_back(0xF0);
-    syx.push_back(0x33); // Manufacturer ID
-    syx.push_back(static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x0F));
-    syx.push_back(0x09); // Lead 3 model ID
-    syx.push_back(static_cast<uint8_t>(currentBank_.load(std::memory_order_relaxed) & 0x07));
-    syx.push_back(static_cast<uint8_t>(currentProgram_.load(std::memory_order_relaxed) & 0x7F));
-    const size_t sramOff = 0x3B000u;
-    if (board_.sram.size() >= sramOff + 128) {
-        for (size_t i = 0; i < 128; ++i) {
-            const uint8_t b = board_.sram[sramOff + i];
-            syx.push_back(static_cast<uint8_t>((b >> 4) & 0x0F));
-            syx.push_back(static_cast<uint8_t>(b & 0x0F));
+    if (board_.rom.valid && board_.booted) {
+        board_.drainMidiIn(100, 160);
+        uint8_t outByte = 0;
+        while (board_.popMidiOutByte(outByte)) {}
+        const uint8_t slot = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
+        const uint8_t req[8] = { 0xF0u, 0x33u, 0x7Fu, 0x09u, 0x30u, slot, 0x00u, 0xF7u };
+        board_.pushMidiMessage(req, sizeof(req));
+        board_.drainMidiIn(60, 80);
+        std::vector<uint8_t> rawOut;
+        rawOut.reserve(kNl3SyxFrameSize + 16);
+        while (board_.popMidiOutByte(outByte))
+            rawOut.push_back(outByte);
+        const auto frames = extractNl3SyxFrames(rawOut.data(), rawOut.size());
+        if (!frames.empty())
+            syx.assign(frames.back().begin(), frames.back().end());
+    }
+    if (syx.empty()) {
+        const int bundledIdx = activeBundledBank_.load(std::memory_order_relaxed);
+        const int prog = std::clamp(currentProgram_.load(std::memory_order_relaxed), 0, 127);
+        const auto& banks = bundledBanks();
+        if (bundledIdx >= 0 && bundledIdx < static_cast<int>(banks.size())) {
+            if (const uint8_t* src = bundledPatchFrame(banks[static_cast<size_t>(bundledIdx)], static_cast<size_t>(prog)))
+                syx.assign(src, src + kNl3SyxFrameSize);
         }
     }
-    syx.push_back(0xF7);
+    if (syx.empty()) {
+        syx.assign(kNl3SyxFrameSize, 0x00u);
+        syx[0] = 0xF0u;
+        syx[1] = 0x33u;
+        syx[2] = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x0Fu);
+        syx[3] = 0x09u;
+        syx[4] = 0x20u;
+        syx[5] = 0x04u;
+        syx[6] = 0x00u;
+        syx[kNl3SyxFrameSize - 1] = 0xF7u;
+    }
     const bool ok = file.replaceWithData(syx.data(), syx.size());
     setToastLocked(ok ? ("Exported SysEx: " + file.getFileName()) : "SysEx export failed");
     publishSnapshotLocked();
@@ -844,6 +889,19 @@ void OpenNl3Processor::turnDial(int steps) {
 }
 
 void OpenNl3Processor::setPanelButton(int hwBtnId, bool pressed) {
+    if (pressed && !btnDownAtomic_[static_cast<size_t>(nl3::hw::BTN_SHIFT)].load(std::memory_order_relaxed)) {
+        int slot = -1;
+        if (hwBtnId == nl3::hw::BTN_SLOT_A) slot = 0;
+        else if (hwBtnId == nl3::hw::BTN_SLOT_B) slot = 1;
+        else if (hwBtnId == nl3::hw::BTN_SLOT_C) slot = 2;
+        else if (hwBtnId == nl3::hw::BTN_SLOT_D) slot = 3;
+        if (slot >= 0) {
+            activeSlot_.store(slot, std::memory_order_relaxed);
+            lastApvtsSlot_ = slot;
+            setParamSynced(apvts_, "activeSlot", static_cast<float>(slot));
+            lastSession_.markDirty();
+        }
+    }
     PendingCmd c;
     c.type = PendingCmd::BtnSet;
     c.id = hwBtnId;
@@ -1163,6 +1221,11 @@ void OpenNl3Processor::syncApvtsToBoardLocked() {
     if (sl != lastApvtsSlot_) {
         lastApvtsSlot_ = sl;
         activeSlot_.store(sl, std::memory_order_relaxed);
+        const int btn = slotButtonForIndex(sl);
+        board_.setButton(btn, true);
+        btnDownAtomic_[static_cast<size_t>(btn)].store(true, std::memory_order_relaxed);
+        buttonHoldSamples_[static_cast<size_t>(btn)] = std::max(256, static_cast<int>(hostSampleRate_ * 0.030));
+        buttonPendingRelease_[static_cast<size_t>(btn)] = true;
     }
 
     const uint8_t ch = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
@@ -1511,6 +1574,28 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     uint8_t outByte = 0;
     while (board_.popMidiOutByte(outByte))
         midiOutFramer_.pushByteToMidiBuffer(outByte, 0, midiMessages);
+
+    const uint8_t activeCh = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
+    for (const auto meta : midiMessages) {
+        if (meta.numBytes != 3) continue;
+        const uint8_t st = meta.data[0];
+        if ((st & 0xF0u) != 0xB0u || (st & 0x0Fu) != activeCh) continue;
+        const int ccNum = meta.data[1] & 0x7F;
+        const int ccVal = meta.data[2] & 0x7F;
+        for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
+            if (kSynthCcParams[i].cc != ccNum) continue;
+            lastSynthCcVal_[i] = ccVal;
+            synthCcSentMask_ |= (1u << static_cast<uint32_t>(i));
+            if (!MidiCcMapping::isLockedEntry(synthCcEntries_[i])) {
+                if (auto* p = apvts_.getParameter(kSynthCcParams[i].id)) {
+                    const float norm = p->convertTo0to1(static_cast<float>(ccVal));
+                    if (std::abs(p->getValue() - norm) > 1e-4f)
+                        p->setValueNotifyingHost(norm);
+                }
+            }
+            break;
+        }
+    }
 
     if (toastFramesRemaining_ > 0) {
         toastFramesRemaining_ -= numSamples;
@@ -2149,6 +2234,8 @@ bool OpenNl3Processor::loadPatchRecord(const suite::PatchRecord& rec) {
                             return false;
                         }
                         queueNl3FrameLocked(board_, frames[static_cast<size_t>(frameIdx)].data(), false);
+                        activeBundledBank_.store(-1, std::memory_order_relaxed);
+                        syncSynthCcParamsFromFrameLocked(frames[static_cast<size_t>(frameIdx)].data(), true);
                         setToastLocked("Streaming SysEx: " + rec.name + " (" + juce::String(kNl3SyxFrameSize) + " bytes)");
                         publishSnapshotLocked();
                     }
@@ -2317,6 +2404,7 @@ juce::MemoryBlock OpenNl3Processor::capturePatchStateBlock() {
     t.setProperty("arpRate", std::clamp(MidiCcMapping::valueForEntry(ccArp_), 0.0f, 1.0f), nullptr);
     t.setProperty("glideRate", std::clamp(MidiCcMapping::valueForEntry(ccGlide_), 0.0f, 1.0f), nullptr);
     t.setProperty("unisonAmt", std::clamp(MidiCcMapping::valueForEntry(ccUnison_), 0.0f, 1.0f), nullptr);
+    t.setProperty("activeBundledBank", activeBundledBank_.load(std::memory_order_relaxed), nullptr);
     t.setProperty("bank", currentBank_.load(std::memory_order_relaxed), nullptr);
     t.setProperty("program", currentProgram_.load(std::memory_order_relaxed), nullptr);
     t.setProperty("activeSlot", std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(ccSlot_))), 0, 3), nullptr);
@@ -2337,10 +2425,12 @@ void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb, bool pr
     const bool keepArp = preserveLocked && midiCc_.isLocked("arpRate");
     const bool keepGlide = preserveLocked && midiCc_.isLocked("glideRate");
     const bool keepUnison = preserveLocked && midiCc_.isLocked("unisonAmt");
+    const bool keepSlot = preserveLocked && midiCc_.isLocked("activeSlot");
     const float prevMaster = masterLevel_;
     const float prevArp = arpRate_;
     const float prevGlide = glideRate_;
     const float prevUnison = unisonAmt_;
+    const int prevSlot = activeSlot_.load(std::memory_order_relaxed);
     if (preserveLocked) {
         const bool lockMaster = extSettings_.rt.lockMasterSection;
         for (auto* p : getParameters()) {
@@ -2372,6 +2462,52 @@ void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb, bool pr
     lastApvtsArp_    = arpRate_;
     lastApvtsGlide_  = glideRate_;
     lastApvtsUnison_ = unisonAmt_;
+
+    const int wantSlot = keepSlot ? prevSlot : std::clamp(int(t.getProperty("activeSlot", prevSlot)), 0, 3);
+    for (int s = 0; s < 4; ++s) {
+        const int sb = slotButtonForIndex(s);
+        board_.setButton(sb, false);
+        btnDownAtomic_[static_cast<size_t>(sb)].store(false, std::memory_order_relaxed);
+        buttonHoldSamples_[static_cast<size_t>(sb)] = 0;
+        buttonPendingRelease_[static_cast<size_t>(sb)] = false;
+    }
+    if (wantSlot != activeSlot_.load(std::memory_order_relaxed)) {
+        activeSlot_.store(wantSlot, std::memory_order_relaxed);
+        if (board_.rom.valid && board_.booted) {
+            const int btn = slotButtonForIndex(wantSlot);
+            board_.setButton(btn, true);
+            board_.drainMidiIn(0, 35);
+            board_.setButton(btn, false);
+            board_.drainMidiIn(0, 20);
+        }
+    }
+    setParamSynced(apvts_, "activeSlot", static_cast<float>(wantSlot));
+    lastApvtsSlot_ = wantSlot;
+
+    const int curBundled = activeBundledBank_.load(std::memory_order_relaxed);
+    const int curBank = currentBank_.load(std::memory_order_relaxed);
+    const int curProg = currentProgram_.load(std::memory_order_relaxed);
+    const int wantBundled = t.hasProperty("activeBundledBank") ? int(t.getProperty("activeBundledBank")) : curBundled;
+    const int wantBank = std::clamp(int(t.getProperty("bank", curBank)), 0, 7);
+    const int wantProg = std::clamp(int(t.getProperty("program", curProg)), 0, 127);
+    if (wantBundled != curBundled || wantBank != curBank || wantProg != curProg) {
+        activeBundledBank_.store(wantBundled, std::memory_order_relaxed);
+        currentBank_.store(wantBank, std::memory_order_relaxed);
+        currentProgram_.store(wantProg, std::memory_order_relaxed);
+        if (board_.rom.valid && board_.booted) {
+            if (wantBundled >= 0 && wantBundled < static_cast<int>(bundledBanks().size())) {
+                queueBundledPatchLocked(wantBundled, wantProg, true, false);
+            } else {
+                const uint8_t ch = static_cast<uint8_t>(wantSlot & 0x03);
+                const uint8_t bankLsb[3] = { static_cast<uint8_t>(0xB0u | ch), 32u, static_cast<uint8_t>(wantBank & 0x07) };
+                const uint8_t pc[2]      = { static_cast<uint8_t>(0xC0u | ch), static_cast<uint8_t>(wantProg & 0x7F) };
+                board_.pushMidiMessage(bankLsb, 3);
+                board_.pushMidiMessage(pc, 2);
+                board_.drainMidiIn(120, 40);
+            }
+        }
+    }
+
     if (static_cast<int>(t.getProperty("version", 1)) >= 3) {
         const bool hasMask = t.hasProperty("synthCcMask");
         const uint32_t savedMask = hasMask ? static_cast<uint32_t>(static_cast<int>(t.getProperty("synthCcMask"))) : 0xFFFFFu;

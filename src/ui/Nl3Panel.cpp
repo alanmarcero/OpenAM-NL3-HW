@@ -466,11 +466,11 @@ void Nl3Panel::buildLayout() {
     // BOTTOM KEYBOARD & LEFT-HAND PERFORMANCE CHEEK
     // Staggered horizontal beechwood U-saddle Pitch Stick + Slim Stone Mod Wheel
     // =========================================================================
-    addBtn("UNISON", "", kBtnUnisonEnsOn,    0xFFFFu, 1344.0f, 172.0f, 70.0f, 21.0f, LedColor::Red,   ButtonStyle::Standard, false, true, false);
-    addBtn("ANALOG", "", kBtnUnisonEnsModel, 0xFFFFu, 1454.0f, 172.0f, 94.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, false, true, false);
-    pots_.push_back({ "Voices", 4, 13.5f, false, { 1372.0f, 224.0f } });
-    pots_.push_back({ "Detune", 5, 13.5f, false, { 1445.0f, 224.0f } });
-    pots_.push_back({ "Spread", 6, 13.5f, false, { 1518.0f, 224.0f } });
+    addBtn("UNISON", "", kBtnUnisonEnsOn,    0xFFFFu, 1344.0f, 178.0f, 70.0f, 21.0f, LedColor::Red,   ButtonStyle::Standard, false, true, false);
+    addBtn("ANALOG", "", kBtnUnisonEnsModel, 0xFFFFu, 1454.0f, 178.0f, 94.0f, 21.0f, LedColor::Green, ButtonStyle::Standard, false, true, false);
+    pots_.push_back({ "Voices", 4, 13.5f, false, { 1372.0f, 229.0f } });
+    pots_.push_back({ "Detune", 5, 13.5f, false, { 1445.0f, 229.0f } });
+    pots_.push_back({ "Spread", 6, 13.5f, false, { 1518.0f, 229.0f } });
 
     pitchStickRect_ = {  56.0f, 774.0f,  96.0f,  36.0f };
     modWheelRect_   = { 190.0f, 795.0f,  24.0f, 126.0f };
@@ -534,15 +534,27 @@ void Nl3Panel::showUnisonModelMenu() {
     menu.addSeparator();
     menu.addItem(6, "Lock / MIDI CC...");
 
+    juce::Rectangle<int> targetArea;
+    for (const auto& btn : buttons_) {
+        if (btn.hwBtnId == kBtnUnisonEnsModel) {
+            targetArea = localAreaToGlobal(btn.bounds.toNearestInt());
+            break;
+        }
+    }
+    auto opts = juce::PopupMenu::Options()
+        .withParentComponent(getTopLevelComponent())
+        .withTargetComponent(this);
+    if (!targetArea.isEmpty())
+        opts = opts.withTargetScreenArea(targetArea);
+
     juce::Component::SafePointer<Nl3Panel> safeThis(this);
-    menu.showMenuAsync(juce::PopupMenu::Options().withParentComponent(getTopLevelComponent()),
-        [safeThis, modelP, bodyP, vintP, bodyOn, vintOn](int choice) {
+    menu.showMenuAsync(opts,
+        [safeThis, modelP, bodyP, vintP, bodyOn, vintOn, targetArea](int choice) {
             if (safeThis == nullptr || choice <= 0) return;
             if (choice == 6) {
-                const auto mouse = juce::Desktop::getMousePosition();
                 safeThis->processor_.midiCc().showMenu(
                     std::vector<juce::String>{ "openam_unison_model", "openam_unison_body", "openam_unison_vintage" },
-                    *safeThis, juce::Rectangle<int>(mouse.x, mouse.y, 1, 1));
+                    *safeThis, targetArea);
                 return;
             }
             if (choice >= 1 && choice <= 3) {
@@ -695,6 +707,16 @@ void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
             if (b.hwBtnId == kBtnUnisonEnsOn) desc = "Toggle multi-voice Analog Unison Ensemble stage";
             if (b.hwBtnId == kBtnUnisonEnsModel) desc = "Click to cycle Classic / Analog 60% / Analog Full; right-click for Body & Vintage menu";
             onHoverInfo(b.label, b.shiftSub.isNotEmpty() ? ("Shift: " + b.shiftSub) : "", -1, false, false, desc);
+        } else if (hover_.util >= 0 && hover_.util < int(utilBtns_.size())) {
+            const auto& ub = utilBtns_[size_t(hover_.util)];
+            const char* desc = ub.id == 0 ? "Load Lead 3 OS v1.20 firmware image (.exe, .bin, or .zip)"
+                             : ub.id == 1 ? "Import Lead 3 SysEx patch or MIDI dump (.syx / .mid)"
+                             : ub.id == 2 ? "Initialize basic sawtooth sound (Shift + Sound)"
+                             : ub.id == 3 ? "Initialize FM sound (Shift + Synth)"
+                             : ub.id == 4 ? "Toggle C minor 9th audition chord"
+                             : ub.id == 5 ? "All Notes Off (MIDI Panic)"
+                                          : "Toggle Silicon Hardware Inspector (MC68331 + 6x DSP56362)";
+            onHoverInfo(ub.label, "", -1, false, false, desc);
         } else if (hover_.dial) {
             onHoverInfo("Program / Data Dial", "Rotary", -1, false, false, "Drag or scroll to step programs / menu values");
         } else {
@@ -713,7 +735,7 @@ void Nl3Panel::mouseExit(const juce::MouseEvent&) {
 }
 
 void Nl3Panel::mouseDoubleClick(const juce::MouseEvent& e) {
-    if (e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown()) return;
+    if (e.mods.isPopupMenu() || e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown() || e.mods.isAltDown()) return;
     releaseActiveDrag(false);
     const auto p = e.position;
     static constexpr float kPotDefaults[7] = { 0.90f, 0.38f, 0.16f, 0.25f, 0.20f, 0.28f, 0.75f };

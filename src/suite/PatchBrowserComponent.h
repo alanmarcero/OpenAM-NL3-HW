@@ -854,7 +854,11 @@ private:
         }
         if (menu.getNumItems() == 0)
             return;
-        menu.showMenuAsync(juce::PopupMenu::Options{},
+        const auto rowArea = bankList_.getRowPosition(row, true);
+        auto opts = juce::PopupMenu::Options().withTargetComponent(&bankList_);
+        if (!rowArea.isEmpty())
+            opts = opts.withTargetScreenArea(bankList_.localAreaToGlobal(rowArea));
+        menu.showMenuAsync(opts,
                            [safe = juce::Component::SafePointer<PatchBrowserComponent>(this), item](int res) {
                                if (safe == nullptr || res == 0)
                                    return;
@@ -959,6 +963,8 @@ private:
 
     void listBoxItemClicked(int row, const juce::MouseEvent &e) override
     {
+        if (e.mods.isPopupMenu() || e.mods.isAltDown())
+            return;
         if (row < 0 || row >= static_cast<int>(filtered_.size()))
             return;
         selectedPatch_ = filtered_[static_cast<size_t>(row)];
@@ -976,8 +982,10 @@ private:
             cb_.onAutoAudition();
     }
 
-    void listBoxItemDoubleClicked(int row, const juce::MouseEvent &) override
+    void listBoxItemDoubleClicked(int row, const juce::MouseEvent &e) override
     {
+        if (e.mods.isPopupMenu() || e.mods.isAltDown())
+            return;
         if (row < 0 || row >= static_cast<int>(filtered_.size()))
             return;
         selectedPatch_ = filtered_[static_cast<size_t>(row)];
@@ -1244,19 +1252,41 @@ private:
     bool favoritesViaNav_ = false;
     std::unique_ptr<juce::FileChooser> sourceChooser_;
 
+    class NoMenuButton final : public juce::TextButton
+    {
+    public:
+        using juce::TextButton::TextButton;
+        void mouseDown(const juce::MouseEvent &e) override
+        {
+            menuGesture_ = isMenuClick(e);
+            if (!menuGesture_) juce::TextButton::mouseDown(e);
+        }
+        void mouseDrag(const juce::MouseEvent &e) override { if (!menuGesture_ && !isMenuClick(e)) juce::TextButton::mouseDrag(e); }
+        void mouseUp(const juce::MouseEvent &e) override
+        {
+            const bool ignore = menuGesture_ || isMenuClick(e);
+            menuGesture_ = false;
+            if (!ignore) juce::TextButton::mouseUp(e);
+        }
+        void mouseDoubleClick(const juce::MouseEvent &e) override { if (!menuGesture_ && !isMenuClick(e)) juce::TextButton::mouseDoubleClick(e); }
+    private:
+        static bool isMenuClick(const juce::MouseEvent &e) noexcept { return e.mods.isPopupMenu() || e.mods.isAltDown(); }
+        bool menuGesture_ = false;
+    };
+
     BankListModel bankModel_;
     juce::ListBox bankList_{"Banks"}, patchList_{"Patches"};
-    juce::TextButton closeBtn_, showInitBtn_, favOnlyBtn_, hideDupBtn_, auditionBtn_;
-    juce::TextButton importBankBtn_;
-    juce::TextButton bankUpBtn_, bankDownBtn_, addBankBtn_, addPlaylistBtn_;
-    juce::TextButton renBankBtn_, dupBankBtn_, delBankBtn_, midiBankBtn_;
-    juce::TextButton addFolderBtn_, addFileBtn_, removeSrcBtn_, rescanBtn_, revealBtn_;
+    NoMenuButton closeBtn_, showInitBtn_, favOnlyBtn_, hideDupBtn_, auditionBtn_;
+    NoMenuButton importBankBtn_;
+    NoMenuButton bankUpBtn_, bankDownBtn_, addBankBtn_, addPlaylistBtn_;
+    NoMenuButton renBankBtn_, dupBankBtn_, delBankBtn_, midiBankBtn_;
+    NoMenuButton addFolderBtn_, addFileBtn_, removeSrcBtn_, rescanBtn_, revealBtn_;
     juce::TextEditor searchBox_, nameEdit_, authorEdit_, notesEdit_, tagsEdit_;
     juce::ComboBox catBox_, tagBox_, sortBox_, saveCatBox_;
-    juce::TextButton saveMetaBtn_, favToggleBtn_, setDefaultBtn_, addToPlBtn_;
-    juce::TextButton saveBtn_, saveAsBtn_, revertBtn_, initBtn_;
-    juce::TextButton mutSubtleBtn_, mutMedBtn_, mutFullBtn_;
-    juce::TextButton copyBtn_, pasteBtn_, importBtn_, exportSyxBtn_, exportZipBtn_;
+    NoMenuButton saveMetaBtn_, favToggleBtn_, setDefaultBtn_, addToPlBtn_;
+    NoMenuButton saveBtn_, saveAsBtn_, revertBtn_, initBtn_;
+    NoMenuButton mutSubtleBtn_, mutMedBtn_, mutFullBtn_;
+    NoMenuButton copyBtn_, pasteBtn_, importBtn_, exportSyxBtn_, exportZipBtn_;
 };
 
 } // namespace suite

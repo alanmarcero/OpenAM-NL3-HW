@@ -360,6 +360,125 @@ void testEditorQwertyLifecycleAndAspect() {
     CHECK(!proc.getUiState().heldNotes[64], "~OpenNl3Editor releases held QWERTY E4");
 }
 
+void testUiBashRegressions() {
+    std::cout << "\n=== UI Bug-Bash Regressions (SHOT-OpenAM-NL3-HW-a, NL3HW-c4, ATC1-c11, SHOT-SUITE-a) ===\n";
+    OpenNl3Processor proc;
+    proc.prepareToPlay(48000.0, 256);
+
+    // 1. SHOT-OpenAM-NL3-HW-a: UNISON and ANALOG button LEDs clear the ANALOG UNISON amber title tab (y <= 158.5)
+    {
+        OpenNl3Editor editor(proc);
+        const auto uniBtn = editor.panel().buttonBoundsForHwId(nl3ui::Nl3Panel::kBtnUnisonEnsOn);
+        const auto anaBtn = editor.panel().buttonBoundsForHwId(nl3ui::Nl3Panel::kBtnUnisonEnsModel);
+        // drawTactButton draws LED center at bounds.getY() - 8.5f with outer bezel radius 4.3f
+        const float uniLedTop = uniBtn.getY() - 8.5f - 4.3f;
+        const float anaLedTop = anaBtn.getY() - 8.5f - 4.3f;
+        CHECK(!uniBtn.isEmpty() && !anaBtn.isEmpty() && uniLedTop >= 162.0f && anaLedTop >= 162.0f,
+              "UNISON and ANALOG button LEDs clear the ANALOG UNISON module title tab (y=158.5)");
+
+        // 2. SHOT-SUITE-a: Toolbar 'A>B' button fits wide Verdana font without truncation
+        juce::TextButton* abCopy = nullptr;
+        for (int i = 0; i < editor.getNumChildComponents() && abCopy == nullptr; ++i) {
+            auto* child = editor.getChildComponent(i);
+            for (int j = 0; j < child->getNumChildComponents(); ++j) {
+                if (auto* btn = dynamic_cast<juce::TextButton*>(child->getChildComponent(j))) {
+                    if (btn->getTitle() == "Copy A/B") {
+                        abCopy = btn;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(abCopy != nullptr && abCopy->getWidth() >= 42, "Toolbar A>B button widened to >= 42 px");
+        if (abCopy != nullptr) {
+            const auto font = abCopy->getLookAndFeel().getTextButtonFont(*abCopy, abCopy->getHeight());
+            const juce::Font verdana(juce::FontOptions("Verdana", font.getHeight(), juce::Font::plain).withMetricsKind(font.getMetricsKind()));
+            const int indent = std::min(juce::roundToInt(font.getHeight() * 0.6f),
+                                        2 + std::min(abCopy->getWidth(), abCopy->getHeight()) / 2 / 2);
+            const int textW = abCopy->getWidth() - 2 * indent;
+            const float neededW = juce::GlyphArrangement::getStringWidth(verdana, "A>B")
+                                * juce::Font::getDefaultMinimumHorizontalScaleFactor();
+            CHECK(neededW <= static_cast<float>(textW), "A>B fits toolbar button in Verdana without truncation");
+        }
+    }
+
+    // 3. ATC1-c11: Direct value entry parses formatted text (BPM, %, choices)
+    {
+        CHECK(proc.midiCc().applyDirectValueText("arpRate", "135 BPM"), "Direct value entry accepts '135 BPM' on arpRate");
+        CHECK(std::fabs(proc.apvts().getRawParameterValue("arpRate")->load() - 0.50f) < 0.01f,
+              "'135 BPM' maps to 0.50 normalized arpRate");
+        CHECK(proc.midiCc().applyDirectValueText("pitchStick", "-50%"), "Direct value entry accepts '-50%' on pitchStick");
+        CHECK(std::fabs(proc.apvts().getRawParameterValue("pitchStick")->load() - (-0.50f)) < 0.01f,
+              "'-50%' maps to -0.50 bipolar pitchStick");
+        CHECK(proc.midiCc().applyDirectValueText("masterLevel", "50"), "Direct value entry accepts '50' on masterLevel");
+        CHECK(std::fabs(proc.apvts().getRawParameterValue("masterLevel")->load() - 0.50f) < 0.01f,
+              "'50' maps to 50% (0.50) masterLevel");
+        CHECK(proc.midiCc().applyDirectValueText("activeSlot", "Slot C"), "Direct value entry accepts 'Slot C' on activeSlot");
+        CHECK(juce::roundToInt(proc.apvts().getRawParameterValue("activeSlot")->load()) == 2,
+              "'Slot C' selects slot index 2");
+        proc.midiCc().resetParamToDefault("arpRate");
+        proc.midiCc().resetParamToDefault("pitchStick");
+        proc.midiCc().resetParamToDefault("masterLevel");
+        proc.midiCc().resetParamToDefault("activeSlot");
+    }
+
+    // 4. NL3HW-c4: Slot A..D button sync, .syx import 20-param sync, Undo/A-B slot & patch sync, and encoder MIDI Out sync
+    {
+        proc.setPanelButton(nl3::hw::BTN_SLOT_C, true);
+        proc.setPanelButton(nl3::hw::BTN_SLOT_C, false);
+        pumpAudio(proc, 4);
+        CHECK(proc.getUiState().activeSlot == 2
+                  && juce::roundToInt(proc.apvts().getRawParameterValue("activeSlot")->load()) == 2,
+              "Clicking front-panel SLOT C updates activeSlot state and APVTS parameter to Slot C");
+        proc.selectSlot(0);
+        pumpAudio(proc, 4);
+        CHECK(proc.getUiState().activeSlot == 0, "selectSlot(0) restores Slot A");
+
+        if (proc.getUiState().hw.romLoaded) {
+            const auto& banks = proc.patchManager().banks();
+            if (banks.size() >= 2 && !banks[1].patches.empty()) {
+                // Export Bank 1 Patch 0 ("BA Bass 1") as a standalone .syx and re-import it while on Bank 0 Patch 0 ("BA Andy Moor")
+                CHECK(proc.loadPatchRecord(banks[1].patches[0]), "Load BA Bass 1 to capture its 20 synth CC values");
+                pumpAudio(proc, 8);
+                const float bass1Mix = proc.apvts().getRawParameterValue("oscMix")->load();
+                const float bass1Flt = proc.apvts().getRawParameterValue("flt1Freq")->load();
+                const auto tmpSyx = juce::File::createTempFile(".syx");
+                CHECK(proc.exportSysexDump(tmpSyx), "Export BA Bass 1 .syx");
+                CHECK(tmpSyx.getSize() == 261, "Exported Lead 3 .syx is an authentic 261-byte patch frame");
+
+                CHECK(proc.loadPatchRecord(banks[0].patches[0]), "Switch back to BA Andy Moor");
+                pumpAudio(proc, 8);
+                CHECK(proc.importSysexFromFile(tmpSyx), "Re-import BA Bass 1 .syx");
+                pumpAudio(proc, 8);
+                tmpSyx.deleteFile();
+                CHECK(proc.apvts().getRawParameterValue("oscMix")->load() == bass1Mix
+                          && proc.apvts().getRawParameterValue("flt1Freq")->load() == bass1Flt,
+                      "importSysexFromFile decodes and updates the 20 host synthesis CC parameters");
+
+                // A/B Compare across different slots & programs
+                CHECK(proc.loadPatchRecord(banks[0].patches[0]), "Load BA Andy Moor in A/B Slot A");
+                proc.selectSlot(0);
+                pumpAudio(proc, 8);
+                proc.selectAbSlot(1);
+                CHECK(proc.loadPatchRecord(banks[1].patches[0]), "Load BA Bass 1 in A/B Slot B");
+                proc.selectSlot(2);
+                pumpAudio(proc, 8);
+                proc.selectAbSlot(0);
+                pumpAudio(proc, 8);
+                CHECK(proc.getUiState().activeSlot == 0 && proc.getProgramName(proc.getCurrentProgram()) == "BA Andy Moor",
+                      "Switching A/B Compare back to Slot A restores both Active Slot A and program BA Andy Moor");
+
+                // Panel encoder turn -> firmware MIDI Out CC -> APVTS synthesis param sync
+                const float fltBefore = proc.apvts().getRawParameterValue("flt1Freq")->load();
+                proc.turnEncoder(nl3::hw::ENC_FLT1_FREQ, -24);
+                pumpAudio(proc, 24);
+                const float fltAfter = proc.apvts().getRawParameterValue("flt1Freq")->load();
+                CHECK(fltAfter != fltBefore, "Turning panel Filter 1 encoder syncs APVTS flt1Freq via hardware MIDI Out");
+            }
+        }
+    }
+}
+
 void testBundledPresetBanks() {
     std::cout << "\n=== Bundled Preset Banks ===\n";
     OpenNl3Processor proc;
@@ -903,6 +1022,7 @@ int main() {
     testHoverRepaintGating();
     testMidDragDestructorAndSecondaryClickSafety();
     testEditorQwertyLifecycleAndAspect();
+    testUiBashRegressions();
 
     std::cout << "\n=== UI Summary: " << (gFailures == 0 ? "ALL PASSED" : "FAILED")
               << " (" << gFailures << " failure(s)) ===\n";
