@@ -37,6 +37,9 @@ public:
     }
 
     void refreshState();
+    bool releaseActiveDrag(bool deferShiftRelease);
+    juce::Rectangle<float> pitchStickBounds() const noexcept { return pitchStickRect_; }
+    juce::Rectangle<float> keybedBounds() const noexcept { return keybedRect_; }
 
     // Exposed for headless layout verification
     size_t encoderCount() const { return encoders_.size(); }
@@ -182,7 +185,6 @@ private:
     void openRomPicker();
     void openSysexPicker();
     HoverState hitTestHover(juce::Point<float> pos) const;
-    bool releaseActiveDrag(bool deferShiftRelease);
     void releaseLatchedMorph();
     void releaseLatchedShift(bool deferAfterCombo = false);
     int  hitTestKeybed(juce::Point<float> pos) const;
