@@ -1,5 +1,10 @@
 # OpenAM-NL3-HW changes
 
+## 1.4.6
+- Adjusted `ANALOG UNISON` button and knob vertical spacing so button LEDs clear the module header tab, and widened the `A>B` toolbar button.
+- Synchronized the 20 synthesis host parameters across `.syx` imports, live encoder edits, front-panel Slot A-D switches, Undo/Redo, and A/B Compare.
+- Direct value entry parses formatted parameter text, resetting to default clears MIDI CC overrides, and closing overlays releases held QWERTY and audition notes.
+
 ## 1.4.5
 - Host edits to the 20 synthesis parameters restore to the firmware when a session reloads. In v1.4.4 they reverted to the saved program's unedited values, and in v1.4.3 they stayed at static defaults.
 
