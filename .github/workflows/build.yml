@@ -92,8 +92,13 @@ jobs:
         shell: bash
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
 
-      - name: Configure (Windows / Linux)
-        if: runner.os != 'macOS'
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cmake -B build -T ClangCL -DCMAKE_BUILD_TYPE=Release
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
 
@@ -139,6 +144,10 @@ jobs:
           $o = "OpenAM-NL3-HW-v$v-Windows"
           New-Item -ItemType Directory -Force $o | Out-Null
           Copy-Item -Recurse "$a/VST3/OpenAM-NL3-HW.vst3" $o/
+          $vst3Bin = "$o/OpenAM-NL3-HW.vst3/Contents/x86_64-win/OpenAM-NL3-HW.vst3"
+          if (-not (Test-Path $vst3Bin) -or (Get-Item $vst3Bin).Length -le 0) {
+            throw "Missing or empty Windows VST3 binary: $vst3Bin"
+          }
           if (Test-Path "$a/CLAP/OpenAM-NL3-HW.clap") { Copy-Item -Recurse "$a/CLAP/OpenAM-NL3-HW.clap" $o/ }
           Copy-Item "$a/Standalone/OpenAM-NL3-HW.exe" $o/
           Copy-Item README.md, LICENSE $o/

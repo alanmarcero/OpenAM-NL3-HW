@@ -454,7 +454,7 @@ void Dsp56362::triggerDma1() {
 // -----------------------------------------------------------------------------
 // Register Read / Write & Accumulator Limiting / CCR
 // -----------------------------------------------------------------------------
-uint32_t Dsp56362::readAccLimited(int64_t acc) {
+NL3_COLD_ABI uint32_t Dsp56362::readAccLimited(int64_t acc) {
     // Apply scaling mode (S0=scale down >>1, S1=scale up <<1)
     if (sr & SR_S1) acc <<= 1;
     else if (sr & SR_S0) acc >>= 1;
@@ -601,7 +601,16 @@ bool Dsp56362::evalCond(uint8_t cc) const {
     return false;
 }
 
-void Dsp56362::updateAddrReg(uint8_t regIdx, int32_t delta) {
+NL3_COLD_ABI uint8_t Dsp56362::computeLinearMask() const noexcept {
+    uint8_t mask = 0u;
+    for (uint8_t i = 0u; i < 8u; ++i) {
+        if ((m[i] & 0xFFFFu) == 0xFFFFu)
+            mask |= static_cast<uint8_t>(1u << i);
+    }
+    return mask;
+}
+
+NL3_COLD_ABI void Dsp56362::updateAddrReg(uint8_t regIdx, int32_t delta) {
     uint32_t mod = m[regIdx] & kMask24;
     uint32_t cur = r[regIdx] & kMask24;
     if (mod == 0xFFFFFFu || mod == 0x00FFFFu) {
@@ -626,8 +635,12 @@ void Dsp56362::updateAddrReg(uint8_t regIdx, int32_t delta) {
     }
     // Modulo (mod + 1) arithmetic (for 1 <= mod <= 0x7FFF)
     uint32_t mVal = mod & 0x7FFFu;
+#if defined(__GNUC__) || defined(__clang__)
+    uint32_t p2 = (mVal != 0u) ? (1u << (32 - __builtin_clz(mVal))) : 1u;
+#else
     uint32_t p2 = 1;
     while (p2 <= mVal) p2 <<= 1;
+#endif
     uint32_t base  = cur & ~(p2 - 1u);
     int32_t  lo    = static_cast<int32_t>(base);
     int32_t  hi    = static_cast<int32_t>(base + mVal);
@@ -638,7 +651,7 @@ void Dsp56362::updateAddrReg(uint8_t regIdx, int32_t delta) {
     r[regIdx] = static_cast<uint32_t>(next) & kMask24;
 }
 
-uint32_t Dsp56362::calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt) {
+NL3_COLD_ABI uint32_t Dsp56362::calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt) {
     isImm = false;
     usedExt = false;
     uint8_t mode = (eaMode >> 3) & 7u;
@@ -685,7 +698,7 @@ uint32_t Dsp56362::calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& 
     return addr;
 }
 
-void Dsp56362::checkLoopEnd() {
+NL3_COLD_ABI void Dsp56362::checkLoopEnd() {
     if ((sr & SR_LF) == 0) return;
     // Note: pc has already advanced past the instruction at `la` -> check if `(pc - 1) == la`
     // Actually we check right after executing the instruction whose end is `la`!
@@ -2908,7 +2921,7 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
     }
 }
 
-inline void Dsp56362::execDecoded(const DecodedOp& dec) {
+NL3_COLD_ABI void Dsp56362::execDecoded(const DecodedOp& dec) {
     switch (dec.kind) {
         case DecKind::Nop:
             return;
@@ -3456,7 +3469,7 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
     waitingForFrame     = false;
     audio.tfsPulse      = true;
 
-    DecodedOp* const cache = pCache.data();
+    DecodedOp* __restrict const cache = pCache.data();
     int executed = 0;
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -3510,19 +3523,20 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
         pHandlersBound = true;
     }
 
-    uint32_t* const xP = xMem.data();
-    uint32_t* const yP = yMem.data();
-    uint32_t* const pP = pMem.data();
-    uint32_t* const xyP = xy;
-    uint32_t* const rP  = r.data();
-    uint32_t* const nP  = n.data();
-    uint32_t* const mP  = m.data();
+    uint32_t* __restrict const xP = xMem.data();
+    uint32_t* __restrict const yP = yMem.data();
+    const uint32_t* __restrict const pP = pMem.data();
+    uint32_t* __restrict const xyP = xy;
+    uint32_t* __restrict const rP  = r.data();
+    const uint32_t* __restrict const nP = n.data();
+    const uint32_t* __restrict const mP = m.data();
 
     int64_t  rA  = a;
     int64_t  rB  = b;
     uint32_t rPc = pc & (kMemSize - 1);
     uint32_t rSr = sr;
     uint32_t laPlus1 = (rSr & SR_LF) ? ((la + 1) & (kMemSize - 1)) : 0xFFFFFFFFu;
+    uint8_t  linMask = computeLinearMask();
     const DecodedOp* dec = nullptr;
 
     // Note: in Clang/GCC, force-inlining these lambdas prevents their [&] closure
@@ -3532,13 +3546,35 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
     auto syncIn  = [&]() NL3_INL {
         rA = a; rB = b; rPc = pc & (kMemSize - 1); rSr = sr;
         laPlus1 = (rSr & SR_LF) ? ((la + 1) & (kMemSize - 1)) : 0xFFFFFFFFu;
+        linMask = computeLinearMask();
+    };
+    auto modStep = [&](uint8_t reg, uint32_t cur, int32_t delta) NL3_INL -> uint32_t {
+        const uint32_t mod = mP[reg] & kMask24;
+        if (mod != 0u) {
+            const uint32_t mVal = mod & 0x7FFFu;
+            const uint32_t p2 = (mVal != 0u) ? (1u << (32 - __builtin_clz(mVal))) : 1u;
+            const uint32_t base = cur & ~(p2 - 1u);
+            const int32_t lo = static_cast<int32_t>(base);
+            const int32_t hi = static_cast<int32_t>(base + mVal);
+            const int32_t span = static_cast<int32_t>(mVal + 1u);
+            int32_t next = static_cast<int32_t>(cur) + delta;
+            if (next > hi) next -= span;
+            if (next < lo) next += span;
+            return static_cast<uint32_t>(next) & kMask24;
+        }
+        const uint32_t saved = rP[reg];
+        rP[reg] = cur;
+        updateAddrReg(reg, delta);
+        const uint32_t res = rP[reg];
+        rP[reg] = saved;
+        return res;
     };
     auto fastEaInline = [&](uint8_t eaMode) NL3_INL -> uint32_t {
         uint8_t mode = (eaMode >> 3) & 7u;
         uint8_t reg  = eaMode & 7u;
         uint32_t addr = rP[reg];
         if (__builtin_expect(mode == 4, 0)) return addr;
-        if (__builtin_expect((mP[reg] & 0xFFFFu) == 0xFFFFu, 1)) {
+        if (__builtin_expect((linMask & (1u << reg)) != 0u, 1)) {
             if (__builtin_expect(mode == 3, 1)) { rP[reg] = (addr + 1u) & kMask24; return addr; }
             if (__builtin_expect(mode == 1, 1)) { rP[reg] = (addr + static_cast<uint32_t>(signExt24(nP[reg]))) & kMask24; return addr; }
             if (__builtin_expect(mode == 2, 0)) { rP[reg] = (addr - 1u) & kMask24; return addr; }
@@ -3546,25 +3582,55 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
             if (__builtin_expect(mode == 7, 0)) { uint32_t na = (addr - 1u) & kMask24; rP[reg] = na; return na; }
             if (__builtin_expect(mode == 5, 0)) { return (addr + static_cast<uint32_t>(signExt24(nP[reg]))) & kMask24; }
         }
+        if (mode == 3) { rP[reg] = modStep(reg, addr, +1); return addr; }
+        if (mode == 1) { rP[reg] = modStep(reg, addr, signExt24(nP[reg])); return addr; }
+        if (mode == 2) { rP[reg] = modStep(reg, addr, -1); return addr; }
+        if (mode == 0) { rP[reg] = modStep(reg, addr, -signExt24(nP[reg])); return addr; }
+        if (mode == 7) { const uint32_t na = modStep(reg, addr, -1); rP[reg] = na; return na; }
+        if (mode == 5) return modStep(reg, addr, signExt24(nP[reg]));
         return fastCalcEaNoExt(eaMode);
+    };
+    auto dualEaFast = [&](uint8_t ea1, uint8_t ea2, uint32_t& addr1, uint32_t& addr2) NL3_INL {
+        const uint8_t m1 = (ea1 >> 3) & 7u, g1 = ea1 & 7u;
+        const uint8_t m2 = (ea2 >> 3) & 7u, g2 = ea2 & 7u;
+        const uint8_t mPair = static_cast<uint8_t>((1u << g1) | (1u << g2));
+        if (__builtin_expect(((linMask & mPair) == mPair) && m1 <= 4u && m2 <= 4u, 1)) {
+            const uint32_t a1 = rP[g1];
+            addr1 = a1;
+            if (m1 != 4u) {
+                const uint32_t d1 = (m1 >= 2u) ? ((m1 == 3u) ? 1u : 0xFFFFFFu)
+                                               : static_cast<uint32_t>((m1 == 1u) ? signExt24(nP[g1]) : -signExt24(nP[g1]));
+                rP[g1] = (a1 + d1) & kMask24;
+            }
+            const uint32_t a2 = rP[g2];
+            addr2 = a2;
+            if (m2 != 4u) {
+                const uint32_t d2 = (m2 >= 2u) ? ((m2 == 3u) ? 1u : 0xFFFFFFu)
+                                               : static_cast<uint32_t>((m2 == 1u) ? signExt24(nP[g2]) : -signExt24(nP[g2]));
+                rP[g2] = (a2 + d2) & kMask24;
+            }
+            return;
+        }
+        addr1 = fastEaInline(ea1);
+        addr2 = fastEaInline(ea2);
     };
     auto fastRdX = [&](uint32_t addr) NL3_INL -> uint32_t {
         if (__builtin_expect(addr < 0xFFFF80u, 1)) return xP[addr & (kMemSize - 1)];
-        syncOut(); uint32_t v = readPeriphX(addr); syncIn(); return v;
+        return readPeriphX(addr);
     };
     auto fastWrX = [&](uint32_t addr, uint32_t val) NL3_INL {
         val &= kMask24;
         if (__builtin_expect(addr < 0xFFFF80u, 1)) { xP[addr & (kMemSize - 1)] = val; return; }
-        syncOut(); writePeriphX(addr, val); syncIn();
+        writePeriphX(addr, val);
     };
     auto fastRdY = [&](uint32_t addr) NL3_INL -> uint32_t {
         if (__builtin_expect(addr < 0xFFFF80u, 1)) return yP[addr & (kMemSize - 1)];
-        syncOut(); uint32_t v = readPeriphX(addr); syncIn(); return v;
+        return readPeriphX(addr);
     };
     auto fastWrY = [&](uint32_t addr, uint32_t val) NL3_INL {
         val &= kMask24;
         if (__builtin_expect(addr < 0xFFFF80u, 1)) { yP[addr & (kMemSize - 1)] = val; return; }
-        syncOut(); writePeriphX(addr, val); syncIn();
+        writePeriphX(addr, val);
     };
     auto limAcc = [&](int64_t acc) NL3_INL -> uint32_t {
         if (__builtin_expect((rSr & (SR_S0 | SR_S1)) != 0, 0)) {
@@ -3923,8 +3989,8 @@ L_FastPm4Mpy: {
 }
 
 L_FastPm8NoAlu: {
-    uint32_t addr1 = fastEaInline(dec->c);
-    uint32_t addr2 = fastEaInline(dec->d & 0x3Fu);
+    uint32_t addr1 = 0u, addr2 = 0u;
+    dualEaFast(dec->c, dec->d & 0x3Fu, addr1, addr2);
     bool rx = (dec->d & 0x40u) != 0;
     bool ry = (dec->d & 0x80u) != 0;
     uint32_t v1 = rx ? fastRdX(addr1) : fastRdReg(dec->a);
@@ -3950,8 +4016,8 @@ L_FastPm8Mpy: {
     } else if (__builtin_expect(res != res56, 0)) {
         rSr |= SR_L;
     }
-    uint32_t addr1 = fastEaInline(dec->c);
-    uint32_t addr2 = fastEaInline(dec->d & 0x3Fu);
+    uint32_t addr1 = 0u, addr2 = 0u;
+    dualEaFast(dec->c, dec->d & 0x3Fu, addr1, addr2);
     bool rx = (dec->d & 0x40u) != 0;
     bool ry = (dec->d & 0x80u) != 0;
     uint8_t r1 = dec->a, r2 = dec->b;
@@ -3996,18 +4062,11 @@ L_LuaOff7: {
     int32_t off7 = static_cast<int32_t>(dec->c);
     if (off7 & 0x40) off7 -= 128;
     uint8_t rn = dec->a;
-    uint32_t res;
-    uint32_t mod = mP[rn];
-    if (__builtin_expect(mod == 0xFFFFFFu || mod == 0x00FFFFu, 1)) {
-        res = static_cast<uint32_t>(rP[rn] + off7) & kMask24;
-    } else {
-        uint32_t saved = rP[rn];
-        updateAddrReg(rn, off7);
-        res = rP[rn];
-        rP[rn] = saved;
-    }
-    if (dec->b & 8u) nP[dec->b & 7u] = res;
-    else             rP[dec->b & 7u] = res;
+    uint32_t res = static_cast<uint32_t>(rP[rn] + off7) & kMask24;
+    if (__builtin_expect((linMask & (1u << rn)) == 0u, 0))
+        res = modStep(rn, rP[rn] & kMask24, off7);
+    if (dec->b & 8u) n[dec->b & 7u] = res;
+    if ((dec->b & 8u) == 0u) rP[dec->b & 7u] = res;
     DISPATCH_NEXT();
 }
 
@@ -4035,18 +4094,15 @@ L_MoveRnDisp: {
     int32_t off7 = static_cast<int32_t>(dec->c);
     if (off7 & 0x40) off7 -= 128;
     uint8_t rn = dec->a;
-    uint32_t addr;
-    uint32_t mod = mP[rn];
-    if (__builtin_expect(mod == 0xFFFFFFu || mod == 0x00FFFFu, 1)) {
-        addr = static_cast<uint32_t>(rP[rn] + off7) & kMask24;
-    } else {
-        uint32_t saved = rP[rn];
-        updateAddrReg(rn, off7);
-        addr = rP[rn];
-        rP[rn] = saved;
-    }
+    uint32_t addr = static_cast<uint32_t>(rP[rn] + off7) & kMask24;
+    if (__builtin_expect((linMask & (1u << rn)) == 0u, 0))
+        addr = modStep(rn, rP[rn] & kMask24, off7);
     if (dec->d & 1u) fastWrReg(dec->b, (dec->d & 2u) ? fastRdY(addr) : fastRdX(addr));
-    else { uint32_t v = fastRdReg(dec->b); if (dec->d & 2u) fastWrY(addr, v); else fastWrX(addr, v); }
+    if ((dec->d & 1u) == 0u) {
+        uint32_t v = fastRdReg(dec->b);
+        if (dec->d & 2u) fastWrY(addr, v);
+        if ((dec->d & 2u) == 0u) fastWrX(addr, v);
+    }
     DISPATCH_NEXT();
 }
 
@@ -4161,8 +4217,8 @@ L_ParPm4Single: {
 L_ParPm8Dual: {
     int64_t aOut = rA, bOut = rB; bool wA = false, wB = false;
     evalAluLocal(dec, aOut, bOut, wA, wB, true);
-    uint32_t addr1 = fastEaInline(dec->c);
-    uint32_t addr2 = fastEaInline(dec->d & 0x3Fu);
+    uint32_t addr1 = 0u, addr2 = 0u;
+    dualEaFast(dec->c, dec->d & 0x3Fu, addr1, addr2);
     bool rx = (dec->d & 0x40u) != 0, ry = (dec->d & 0x80u) != 0;
     uint8_t r1 = dec->a, r2 = dec->b;
     uint32_t v1 = rx ? fastRdX(addr1) : fastRdReg(r1);

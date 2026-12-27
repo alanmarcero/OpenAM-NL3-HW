@@ -4,13 +4,14 @@ cmake_minimum_required(VERSION 3.22)
 if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "")
 endif()
-if(MSVC)
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-endif()
 
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" PLUGIN_VERSION LIMIT_COUNT 1)
 string(STRIP "${PLUGIN_VERSION}" PLUGIN_VERSION)
 project(OpenNL3 VERSION ${PLUGIN_VERSION} LANGUAGES C CXX)
+
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 if(MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:lambda>)
@@ -136,6 +137,9 @@ if(OPENNL3_BUILD_PLUGIN)
             juce::juce_gui_extra
         PUBLIC
             juce::juce_recommended_config_flags)
+    if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(OpenNL3 PRIVATE /O2 /clang:-O3)
+    endif()
 
     openam_configure_audio_drivers(OpenNL3)
     openam_attach_low_latency_standalone(OpenNL3 "${CMAKE_CURRENT_SOURCE_DIR}/src/suite/LowLatencyStandaloneApp.cpp")

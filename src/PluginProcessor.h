@@ -337,8 +337,8 @@ private:
     float lastApvtsMod_    = 0.0f;
     float lastApvtsAt_     = 0.0f;
     int   lastApvtsSlot_   = 0;
-    std::array<int, 20> lastSynthCcVal_{};
-    uint32_t synthCcSentMask_ = 0;
+    std::array<std::atomic<int>, 20> lastSynthCcVal_{};
+    std::atomic<uint32_t> synthCcSentMask_{ 0 };
     const MidiCcMapping::Entry* ccMaster_ = nullptr;
     const MidiCcMapping::Entry* ccArp_    = nullptr;
     const MidiCcMapping::Entry* ccGlide_  = nullptr;

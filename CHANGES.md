@@ -1,5 +1,8 @@
 # OpenAM-NL3-HW changes
 
+## 1.4.8
+- Switched Windows builds to `ClangCL` (`/O2 /clang:-O3`), replaced the mutex-based per-instance worker pool with a lock-free process-wide work-stealing `SharedDspPool` across active `DSP56362` chips, added `preserve_most` cold helpers and fast dual-AGU / `MC68331` fast-memory paths, and eliminated UI/host lock contention on `boardMutex_`.
+
 ## 1.4.7
 - Show the plugin version in the bottom-right corner of the hover info bar, clear of the resize grip and hover text.
 - Exclude Python host processes (`python`, `python3*`, `pythonw`) from writing last-session state.

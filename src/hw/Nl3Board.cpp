@@ -2,17 +2,29 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 static inline void nl3CpuPause() { _mm_pause(); }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+static inline void nl3CpuPause() { __asm__ volatile("yield" ::: "memory"); }
 #else
-static inline void nl3CpuPause() {}
+static inline void nl3CpuPause() { std::atomic_signal_fence(std::memory_order_seq_cst); }
 #endif
 
 namespace nl3 {
@@ -130,119 +142,219 @@ std::string Nl3Board::LcdState::rowText(int row) const {
     return out;
 }
 
-// -----------------------------------------------------------------------------
-// Persistent Multi-Core 6-DSP Parallel Worker Pool (1 worker per slave DSP 1..5)
-// Spins with _mm_pause() ONLY during active processAudio() blocks; parks on CV when idle.
-// -----------------------------------------------------------------------------
-struct Nl3Board::DspWorkerPool {
-    struct alignas(64) WorkerSlot {
-        std::atomic<uint64_t> workGen{ 0 };
-        std::atomic<uint64_t> doneGen{ 0 };
-        uint64_t targetGen = 0; // Accessed exclusively by the audio/caller thread
+namespace {
+
+void runDspPairTask(void* ctx) noexcept {
+    static_cast<Dsp56362*>(ctx)->runOneAudioPair();
+}
+
+// Process-wide refcounted work-stealing pool for slave DSPs 1..5.
+// Audio-thread dispatch and completion are 100% mutex-free; workers spin briefly across active
+// blocks and park on OS events when idle, while work-stealing prevents scheduler wakeup stalls.
+class SharedDspPool {
+public:
+    static SharedDspPool& instance() {
+        static SharedDspPool pool;
+        return pool;
+    }
+
+    void acquire() {
+        std::lock_guard<std::mutex> lk(lifecycleMutex_);
+        if (refCount_++ > 0)
+            return;
+        stop_.store(false, std::memory_order_release);
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned cap = (hw > 2u) ? std::min(5u, hw - 1u) : ((hw == 2u) ? 1u : 0u);
+        numWorkers_ = static_cast<int>(cap);
+        for (int i = 0; i < numWorkers_; ++i) {
+            slots_[size_t(i)].initWake();
+            slots_[size_t(i)].state.store(Slot::kIdle, std::memory_order_relaxed);
+            slots_[size_t(i)].awake.store(true, std::memory_order_relaxed);
+            threads_[size_t(i)] = std::thread([this, i]() { workerLoop(i); });
+        }
+    }
+
+    void release() {
+        std::array<std::thread, kMaxWorkers> toJoin;
+        int count = 0;
+        {
+            std::lock_guard<std::mutex> lk(lifecycleMutex_);
+            if (refCount_ <= 0 || --refCount_ > 0)
+                return;
+            stop_.store(true, std::memory_order_release);
+            count = numWorkers_;
+            numWorkers_ = 0;
+            for (int i = 0; i < count; ++i) {
+                slots_[size_t(i)].signalWake();
+                toJoin[size_t(i)] = std::move(threads_[size_t(i)]);
+            }
+        }
+        for (int i = 0; i < count; ++i) {
+            if (toJoin[size_t(i)].joinable())
+                toJoin[size_t(i)].join();
+            slots_[size_t(i)].destroyWake();
+        }
+    }
+
+    int tryDispatch(void (*fn)(void*) noexcept, void* ctx) noexcept {
+        for (int i = 0; i < numWorkers_; ++i) {
+            auto& slot = slots_[size_t(i)];
+            int expected = Slot::kIdle;
+            if (!slot.state.compare_exchange_strong(expected, Slot::kPreparing,
+                                                    std::memory_order_acquire,
+                                                    std::memory_order_relaxed))
+                continue;
+            slot.fn = fn;
+            slot.ctx = ctx;
+            slot.state.store(Slot::kQueued, std::memory_order_seq_cst);
+            if (!slot.awake.load(std::memory_order_seq_cst))
+                slot.signalWake();
+            return i;
+        }
+        return -1;
+    }
+
+    void completeOrSteal(int slotIdx, void (*fn)(void*) noexcept, void* ctx) noexcept {
+        if (slotIdx < 0) {
+            fn(ctx);
+            return;
+        }
+        auto& slot = slots_[size_t(slotIdx)];
+        int expected = Slot::kQueued;
+        if (slot.state.compare_exchange_strong(expected, Slot::kPreparing,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            slot.state.store(Slot::kIdle, std::memory_order_release);
+            fn(ctx);
+            return;
+        }
+        uint32_t spins = 0;
+        while (slot.state.load(std::memory_order_acquire) != Slot::kDone) {
+            nl3CpuPause();
+            if (++spins == 8192u) {
+                std::this_thread::yield();
+                spins = 0;
+            }
+        }
+        slot.state.store(Slot::kIdle, std::memory_order_release);
+    }
+
+    void runSlavesAndDsp0(Nl3Board& board, uint8_t mask) noexcept {
+        std::array<int, 5> dspIndices{};
+        std::array<int, 5> slotIds{};
+        int count = 0;
+        for (int i = 5; i >= 1; --i) {
+            if ((mask & (1u << i)) == 0u)
+                continue;
+            dspIndices[size_t(count)] = i;
+            slotIds[size_t(count)] = tryDispatch(&runDspPairTask, &board.dsps[size_t(i)]);
+            ++count;
+        }
+        board.dsps[0].runOneAudioPair();
+        for (int k = 0; k < count; ++k) {
+            const int dspIdx = dspIndices[size_t(k)];
+            completeOrSteal(slotIds[size_t(k)], &runDspPairTask, &board.dsps[size_t(dspIdx)]);
+        }
+    }
+
+private:
+    static constexpr int kMaxWorkers = 5;
+
+    struct alignas(64) Slot {
+        enum State : int { kIdle = 0, kPreparing = 1, kQueued = 2, kRunning = 3, kDone = 4 };
+        std::atomic<int> state{ kIdle };
+        std::atomic<bool> awake{ false };
+        void (*fn)(void*) noexcept = nullptr;
+        void* ctx = nullptr;
+#if defined(_WIN32)
+        HANDLE wakeEvent = nullptr;
+        void initWake() noexcept {
+            if (wakeEvent == nullptr)
+                wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        }
+        void destroyWake() noexcept {
+            if (wakeEvent != nullptr) {
+                CloseHandle(wakeEvent);
+                wakeEvent = nullptr;
+            }
+        }
+        void signalWake() noexcept {
+            if (wakeEvent != nullptr)
+                SetEvent(wakeEvent);
+        }
+        void waitWake() noexcept {
+            if (wakeEvent != nullptr)
+                WaitForSingleObject(wakeEvent, INFINITE);
+        }
+#else
+        std::mutex wakeMtx;
+        std::condition_variable wakeCv;
+        bool wakeFlag = false;
+        void initWake() noexcept { wakeFlag = false; }
+        void destroyWake() noexcept {}
+        void signalWake() noexcept {
+            {
+                std::lock_guard<std::mutex> lk(wakeMtx);
+                wakeFlag = true;
+            }
+            wakeCv.notify_one();
+        }
+        void waitWake() noexcept {
+            std::unique_lock<std::mutex> lk(wakeMtx);
+            wakeCv.wait(lk, [this]() { return wakeFlag; });
+            wakeFlag = false;
+        }
+#endif
     };
 
-    Nl3Board* board = nullptr;
-    std::array<std::thread, 5> threads;
-    std::array<WorkerSlot, 5> slots;
-    std::mutex mtx;
-    std::condition_variable cvWake;
-    std::atomic<bool> quit{ false };
-    std::atomic<bool> spinning{ false };
-
-    explicit DspWorkerPool(Nl3Board* b) : board(b) {
-        for (int idx = 0; idx < 5; ++idx) {
-            int dspIdx = idx + 1;
-            threads[size_t(idx)] = std::thread([this, idx, dspIdx]() {
-                uint64_t seenGen = 0;
-                WorkerSlot& slot = slots[size_t(idx)];
-                while (!quit.load(std::memory_order_acquire)) {
-                    uint64_t curGen = slot.workGen.load(std::memory_order_acquire);
-                    if (curGen == seenGen) {
-                        if (spinning.load(std::memory_order_acquire)) {
-                            nl3CpuPause();
-                            continue;
-                        }
-                        std::unique_lock<std::mutex> lk(mtx);
-                        cvWake.wait(lk, [&]() {
-                            return quit.load(std::memory_order_acquire) ||
-                                   spinning.load(std::memory_order_acquire) ||
-                                   slot.workGen.load(std::memory_order_acquire) != seenGen;
-                        });
-                        continue;
-                    }
-                    seenGen = curGen;
-                    board->dsps[size_t(dspIdx)].runOneAudioPair();
-                    slot.doneGen.store(seenGen, std::memory_order_release);
-                }
-            });
-        }
-    }
-
-    ~DspWorkerPool() {
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            quit.store(true, std::memory_order_release);
-            spinning.store(false, std::memory_order_release);
-        }
-        cvWake.notify_all();
-        for (auto& t : threads) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-    void beginAudioBlock() {
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            spinning.store(true, std::memory_order_release);
-        }
-        cvWake.notify_all();
-    }
-
-    void endAudioBlock() {
-        std::lock_guard<std::mutex> lk(mtx);
-        spinning.store(false, std::memory_order_release);
-    }
-
-    void runSlavesAndDsp0(uint8_t mask) {
-        // Publish per-worker monotonically increasing generation ONLY for active slaves;
-        // idle workers never observe shared mask state and can never race with subsequent pairs.
-        if (!spinning.load(std::memory_order_acquire)) {
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                for (int i = 1; i < 6; ++i) {
-                    if (mask & (1u << i)) {
-                        WorkerSlot& slot = slots[size_t(i - 1)];
-                        slot.workGen.store(++slot.targetGen, std::memory_order_release);
-                    }
+    void workerLoop(int idx) {
+#if defined(_WIN32)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#endif
+        auto& slot = slots_[size_t(idx)];
+        auto hotUntil = std::chrono::steady_clock::now();
+        while (!stop_.load(std::memory_order_acquire)) {
+            if (slot.state.load(std::memory_order_acquire) == Slot::kQueued) {
+                int expected = Slot::kQueued;
+                if (slot.state.compare_exchange_strong(expected, Slot::kRunning,
+                                                       std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed)) {
+                    slot.fn(slot.ctx);
+                    slot.state.store(Slot::kDone, std::memory_order_release);
+                    hotUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+                    continue;
                 }
             }
-            cvWake.notify_all();
-        } else {
-            for (int i = 1; i < 6; ++i) {
-                if (mask & (1u << i)) {
-                    WorkerSlot& slot = slots[size_t(i - 1)];
-                    slot.workGen.store(++slot.targetGen, std::memory_order_release);
-                }
-            }
-        }
-        // Run DSP 0 concurrently on the calling thread!
-        board->dsps[0].runOneAudioPair();
-        // Wait for each active slave DSP to publish matching doneGen (zero RMW contention)
-        for (int i = 1; i < 6; ++i) {
-            if ((mask & (1u << i)) == 0) continue;
-            const WorkerSlot& slot = slots[size_t(i - 1)];
-            const uint64_t target = slot.targetGen;
-            uint32_t spins = 0;
-            while (slot.doneGen.load(std::memory_order_acquire) != target) {
+            for (int spin = 0; spin < 128; ++spin) {
+                if (slot.state.load(std::memory_order_relaxed) == Slot::kQueued
+                    || stop_.load(std::memory_order_relaxed))
+                    break;
                 nl3CpuPause();
-                if (++spins == 4096u) {
-                    std::this_thread::yield();
-                    spins = 0;
-                }
             }
+            if (slot.state.load(std::memory_order_acquire) == Slot::kQueued
+                || stop_.load(std::memory_order_acquire))
+                continue;
+            if (std::chrono::steady_clock::now() < hotUntil)
+                continue;
+            slot.awake.store(false, std::memory_order_seq_cst);
+            if (slot.state.load(std::memory_order_seq_cst) != Slot::kQueued
+                && !stop_.load(std::memory_order_acquire)) {
+                slot.waitWake();
+            }
+            slot.awake.store(true, std::memory_order_release);
+            hotUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
         }
     }
+
+    std::mutex lifecycleMutex_;
+    int refCount_ = 0;
+    int numWorkers_ = 0;
+    std::atomic<bool> stop_{ false };
+    std::array<Slot, kMaxWorkers> slots_{};
+    std::array<std::thread, kMaxWorkers> threads_{};
 };
+
+} // namespace
 
 // -----------------------------------------------------------------------------
 // Nl3Board Implementation
@@ -250,6 +362,7 @@ struct Nl3Board::DspWorkerPool {
 Nl3Board::Nl3Board() {
     sram.assign(kSramSize, 0);
     flash.assign(kFlashSize, 0xFF);
+    cpu.setFastMemory(sram.data(), flash.data(), &flashState.mode);
     for (int i = 0; i < 6; ++i) dsps[size_t(i)].reset(i);
     lcd.reset();
     // Neutral ADC defaults: Pitch Stick centered (0x80), Mod Wheel = 0, Aftertouch = 0
@@ -265,7 +378,12 @@ Nl3Board::Nl3Board() {
     updateReconFilter();
 }
 
-Nl3Board::~Nl3Board() = default;
+Nl3Board::~Nl3Board() {
+    if (hasPoolRef_) {
+        SharedDspPool::instance().release();
+        hasPoolRef_ = false;
+    }
+}
 
 bool Nl3Board::loadRom(const Nl3RomImage& img) {
     if (!img.valid || img.code.empty() || img.dsp.empty()) return false;
@@ -280,11 +398,11 @@ void Nl3Board::formatMinimalFlashFs() {
 }
 
 void Nl3Board::reset(bool formatEmptyFlash) {
-    if (workerPool) workerPool->endAudioBlock();
     std::fill(sram.begin(), sram.end(), 0);
     if (formatEmptyFlash) {
         std::fill(flash.begin(), flash.end(), 0xFF);
     }
+    cpu.setFastMemory(sram.data(), flash.data(), &flashState.mode);
 
     // Load MC68331 OS CODE into SRAM at 0x00100000
     if (rom.valid && !rom.code.empty()) {
@@ -349,6 +467,9 @@ void Nl3Board::reset(bool formatEmptyFlash) {
     pitCycleAccum = 0.0;
     resamplePos   = 0.0;
     nativePair    = {};
+    dacDcIn       = {};
+    dacDcOut      = {};
+    dacLpf        = {};
     nativePairReadIdx = 2;
     hist          = {};
     for (int ch = 0; ch < 4; ++ch) { recon[ch][0].reset(); recon[ch][1].reset(); }
@@ -925,7 +1046,15 @@ void Nl3Board::stepCpuForDuration(double seconds) {
 
     cpuCycleAccum += seconds * kCpuHz;
     while (cpuCycleAccum >= 8.0) {
-        int cyc = cpu.step(*this);
+        int cyc = 0;
+        const bool canBatch = midiInFifo.empty() && midiBytePaceCycles <= 0.0;
+        if (canBatch) {
+            const double untilPit = kPitPeriodCycles - pitCycleAccum;
+            const double limit = std::min(cpuCycleAccum, std::max(8.0, untilPit));
+            cyc = cpu.stepBatch(*this, static_cast<int>(limit));
+        }
+        if (!canBatch)
+            cyc = cpu.step(*this);
         cpuCycleAccum -= double(cyc);
         pitCycleAccum += double(cyc);
         if (midiBytePaceCycles > 0.0) {
@@ -991,22 +1120,21 @@ void Nl3Board::stepNativeSamplePair() {
     }
 
     if (activeMask == 0) {
-        // Fast path: only DSP0 is active — zero thread coordination overhead!
         dsps[0].runOneAudioPair();
-    } else if (!multicoreEnabled) {
-        // Deterministic lock-free real-time path (zero audio-thread mutexes, condvars, or spin stalls)
+    }
+    if (activeMask != 0 && !multicoreEnabled) {
         for (int i = 5; i >= 1; --i) {
-            if (activeMask & (1u << i)) {
+            if (activeMask & (1u << i))
                 dsps[size_t(i)].runOneAudioPair();
-            }
         }
         dsps[0].runOneAudioPair();
-    } else {
-        if (!workerPool) {
-            workerPool = std::make_unique<DspWorkerPool>(this);
-            if (inAudioBlock) workerPool->beginAudioBlock();
+    }
+    if (activeMask != 0 && multicoreEnabled) {
+        if (!hasPoolRef_) {
+            SharedDspPool::instance().acquire();
+            hasPoolRef_ = true;
         }
-        workerPool->runSlavesAndDsp0(activeMask);
+        SharedDspPool::instance().runSlavesAndDsp0(*this, activeMask);
     }
 
     if (activeMask != 0) {
@@ -1031,14 +1159,23 @@ void Nl3Board::stepNativeSamplePair() {
     }
 
     // Convert ESAI 18-bit right-justified DAC frames (TCR=$007900: 18-bit word, DC bias=-341/$FFFEAB)
-    // to [-1.0, +1.0] float and update meters
+    // through the hardware output AC-coupling capacitor (~9 Hz) and AD1865R analog reconstruction LPF (~15 kHz).
     constexpr float kScale18 = 1.0f / 131072.0f;
     constexpr float kScale24 = 1.0f / 8388608.0f;
     constexpr int32_t kDacDcBias = 341; // Cancels $FFFEAB (-341) hardware DAC offset written by DSP0 P:$0168
+    constexpr float kDcPole = 0.9987186f;
+    constexpr float kDacLpfAlpha = 0.8820269f;
     for (int f = 0; f < 2; ++f) {
         for (int ch = 0; ch < 4; ++ch) {
             int32_t raw = dsps[0].audio.dacFrames[size_t(f)][size_t(ch)] + kDacDcBias;
-            float s = static_cast<float>(raw) * kScale18;
+            float rawF = static_cast<float>(raw) * kScale18;
+            float hp = rawF - dacDcIn[size_t(ch)] + kDcPole * dacDcOut[size_t(ch)];
+            if (hp > -1e-20f && hp < 1e-20f) hp = 0.0f;
+            dacDcIn[size_t(ch)] = rawF;
+            dacDcOut[size_t(ch)] = hp;
+            float s = dacLpf[size_t(ch)] + kDacLpfAlpha * (hp - dacLpf[size_t(ch)]);
+            if (s > -1e-20f && s < 1e-20f) s = 0.0f;
+            dacLpf[size_t(ch)] = s;
             nativePair[size_t(f)][size_t(ch)] = s;
             float a = std::fabs(s);
             if (a > dacMeters[size_t(ch)]) dacMeters[size_t(ch)] = a;
@@ -1116,18 +1253,6 @@ void Nl3Board::processAudio4(float* outA, float* outB, float* outC, float* outD,
     const bool unityRate = (std::fabs(hostSampleRate - nativeSampleRate) < 1.0);
     const bool useRecon = reconActive;
 
-    inAudioBlock = true;
-    bool wokePool = false;
-    if (multicoreEnabled && workerPool) {
-        for (int i = 1; i < 6; ++i) {
-            if (!dsps[size_t(i)].canIdleSkip()) {
-                workerPool->beginAudioBlock();
-                wokePool = true;
-                break;
-            }
-        }
-    }
-
     auto hermite4 = [](const std::array<float, 4>& h, float x) -> float {
         const float c0 = h[1];
         const float c1 = 0.5f * (h[2] - h[0]);
@@ -1190,11 +1315,6 @@ void Nl3Board::processAudio4(float* outA, float* outB, float* outC, float* outD,
         scopeR[scopeWritePos] = c1 + c3;
         scopeWritePos = (scopeWritePos + 1) & 255u;
     }
-
-    if (wokePool || (workerPool && workerPool->spinning.load(std::memory_order_acquire))) {
-        workerPool->endAudioBlock();
-    }
-    inAudioBlock = false;
 }
 
 bool Nl3Board::isLedOn(uint16_t ledId) const {
@@ -1343,6 +1463,19 @@ void Nl3Board::captureSnapshotPod(UiSnapshotPod& snap) const noexcept {
 
 std::vector<uint8_t> Nl3Board::getUserFlash() const {
     return std::vector<uint8_t>(flash.begin() + 0x50000, flash.end());
+}
+
+void Nl3Board::copyUserFlashTo(std::vector<uint8_t>& dst) const noexcept {
+    const size_t userLen = kFlashSize - 0x50000u;
+    if (dst.size() < userLen || flash.size() < kFlashSize)
+        return;
+    std::memcpy(dst.data(), flash.data() + 0x50000u, userLen);
+}
+
+void Nl3Board::copySramTo(std::vector<uint8_t>& dst) const noexcept {
+    if (dst.size() < sram.size() || sram.empty())
+        return;
+    std::memcpy(dst.data(), sram.data(), sram.size());
 }
 
 void Nl3Board::setUserFlash(const std::vector<uint8_t>& data) {

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-#if defined(__clang__) && defined(__x86_64__) && defined(__has_attribute)
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)) && defined(__has_attribute)
 #if __has_attribute(preserve_most)
 #define NL3_COLD_ABI __attribute__((noinline, cold, preserve_most))
 #endif
@@ -409,21 +409,22 @@ private:
         }
     }
 
+    NL3_COLD_ABI uint8_t  computeLinearMask() const noexcept;
     NL3_COLD_ABI const DecodedOp& getDecoded(uint32_t addr);
     NL3_COLD_ABI void     decodeSlot(uint32_t addr);
-    void     execDecoded(const DecodedOp& dec);
+    NL3_COLD_ABI void     execDecoded(const DecodedOp& dec);
     inline void execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& bOut, bool& wA, bool& wB);
 
     NL3_COLD_ABI uint32_t readReg(uint8_t regIdx);
     NL3_COLD_ABI void     writeReg(uint8_t regIdx, uint32_t val);
-    uint32_t readAccLimited(int64_t acc); // Read A/B with 24-bit saturation + SR_L flag
+    NL3_COLD_ABI uint32_t readAccLimited(int64_t acc); // Read A/B with 24-bit saturation + SR_L flag
     int64_t  readAcc56(int idx) const { return idx == 0 ? a : b; }
     void     writeAcc56(int idx, int64_t v) { if (idx == 0) a = signExt56(v); else b = signExt56(v); }
 
     void     updateCcrFromAcc(int64_t rawBeforeMask, int64_t res56, bool updateC = false, bool carry = false, bool updateV = false, bool overflow = false);
     bool     evalCond(uint8_t cc) const;
-    uint32_t calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt = true);
-    void     updateAddrReg(uint8_t regIdx, int32_t delta);
+    NL3_COLD_ABI uint32_t calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt = true);
+    NL3_COLD_ABI void     updateAddrReg(uint8_t regIdx, int32_t delta);
 
     inline void pushStack(uint32_t hi, uint32_t lo) {
         stackH[sp & 15] = hi & kMask24;
@@ -435,7 +436,7 @@ private:
         hi = stackH[sp & 15];
         lo = stackL[sp & 15];
     }
-    void     checkLoopEnd();
+    NL3_COLD_ABI void     checkLoopEnd();
 
     // Execute a single opcode word (used both by step() and by HI08 fast interrupt vectors)
     void     execInstruction(uint32_t op, bool inFastInt);

@@ -93,22 +93,22 @@ bool Cpu68331::testCond(uint8_t cc) const {
 
 void Cpu68331::push16(Bus68k& bus, uint16_t v) {
     a[7] -= 2;
-    bus.write16(a[7], v);
+    busWrite16(bus, a[7], v);
 }
 
 void Cpu68331::push32(Bus68k& bus, uint32_t v) {
     a[7] -= 4;
-    bus.write32(a[7], v);
+    busWrite32(bus, a[7], v);
 }
 
 uint16_t Cpu68331::pop16(Bus68k& bus) {
-    uint16_t v = bus.read16(a[7]);
+    uint16_t v = busRead16(bus, a[7]);
     a[7] += 2;
     return v;
 }
 
 uint32_t Cpu68331::pop32(Bus68k& bus) {
-    uint32_t v = bus.read32(a[7]);
+    uint32_t v = busRead32(bus, a[7]);
     a[7] += 4;
     return v;
 }
@@ -229,13 +229,12 @@ uint32_t Cpu68331::decodeIndexExt(Bus68k& bus, uint32_t baseAddr, bool /*isPc*/)
 
     if (is || (iis < 4)) {
         // Pre-indexed or no-index memory indirect: ([bd, An, Xn], od)
-        uint32_t ptr = bus.read32(static_cast<uint32_t>(base + bd + idx));
+        uint32_t ptr = busRead32(bus, static_cast<uint32_t>(base + bd + idx));
         return static_cast<uint32_t>(ptr + od);
-    } else {
-        // Post-indexed memory indirect: ([bd, An], Xn, od)
-        uint32_t ptr = bus.read32(static_cast<uint32_t>(base + bd));
-        return static_cast<uint32_t>(ptr + idx + od);
     }
+    // Post-indexed memory indirect: ([bd, An], Xn, od)
+    uint32_t ptr = busRead32(bus, static_cast<uint32_t>(base + bd));
+    return static_cast<uint32_t>(ptr + idx + od);
 }
 
 Cpu68331::EA Cpu68331::resolveEA(Bus68k& bus, uint8_t mode, uint8_t reg, Size sz, bool holdPredec) {
@@ -303,24 +302,30 @@ uint32_t Cpu68331::readEA(Bus68k& bus, const EA& ea, Size sz) {
     if (ea.mode == 0) return d[ea.reg] & sizeMask(b);
     if (ea.mode == 1) return a[ea.reg] & sizeMask(b);
     if (ea.mode == 7 && ea.reg == 4) return ea.imm & sizeMask(b);
-    if (sz == Size::Byte) return bus.read8(ea.addr);
-    if (sz == Size::Word) return bus.read16(ea.addr);
-    return bus.read32(ea.addr);
+    if (sz == Size::Byte) return busRead8(bus, ea.addr);
+    if (sz == Size::Word) return busRead16(bus, ea.addr);
+    return busRead32(bus, ea.addr);
 }
 
 void Cpu68331::writeEA(Bus68k& bus, const EA& ea, Size sz, uint32_t val) {
     uint8_t b = static_cast<uint8_t>(sz);
     if (ea.mode == 0) {
         d[ea.reg] = writeLow(d[ea.reg], val, b);
-    } else if (ea.mode == 1) {
-        a[ea.reg] = (sz == Size::Word) ? static_cast<uint32_t>(signExtend(val, 2)) : val;
-    } else if (sz == Size::Byte) {
-        bus.write8(ea.addr, static_cast<uint8_t>(val & 0xFFu));
-    } else if (sz == Size::Word) {
-        bus.write16(ea.addr, static_cast<uint16_t>(val & 0xFFFFu));
-    } else {
-        bus.write32(ea.addr, val);
+        return;
     }
+    if (ea.mode == 1) {
+        a[ea.reg] = (sz == Size::Word) ? static_cast<uint32_t>(signExtend(val, 2)) : val;
+        return;
+    }
+    if (sz == Size::Byte) {
+        busWrite8(bus, ea.addr, static_cast<uint8_t>(val & 0xFFu));
+        return;
+    }
+    if (sz == Size::Word) {
+        busWrite16(bus, ea.addr, static_cast<uint16_t>(val & 0xFFFFu));
+        return;
+    }
+    busWrite32(bus, ea.addr, val);
 }
 
 void Cpu68331::raiseException(Bus68k& bus, uint8_t vectorNumber, int newIpl) {
@@ -337,7 +342,7 @@ void Cpu68331::raiseException(Bus68k& bus, uint8_t vectorNumber, int newIpl) {
     push16(bus, static_cast<uint16_t>(uint16_t(vectorNumber) << 2));
     push32(bus, savedPc);
     push16(bus, savedSr);
-    pc = bus.read32(vbr + uint32_t(vectorNumber) * 4u);
+    pc = busRead32(bus, vbr + uint32_t(vectorNumber) * 4u);
 }
 
 bool Cpu68331::triggerInterrupt(Bus68k& bus, int level, uint8_t vectorNumber) {
@@ -359,28 +364,28 @@ int Cpu68331::execLine0(Bus68k& bus, uint16_t op) {
         uint32_t addr = static_cast<uint32_t>(a[areg] + disp);
         switch (opmode) {
             case 4: { // MOVEP.W d(An), Dn
-                uint16_t hi = bus.read8(addr);
-                uint16_t lo = bus.read8(addr + 2);
+                uint16_t hi = busRead8(bus, addr);
+                uint16_t lo = busRead8(bus, addr + 2);
                 d[dreg] = (d[dreg] & 0xFFFF0000u) | (hi << 8) | lo;
                 return 16;
             }
             case 5: { // MOVEP.L d(An), Dn
-                uint32_t v = (uint32_t(bus.read8(addr)) << 24) |
-                             (uint32_t(bus.read8(addr + 2)) << 16) |
-                             (uint32_t(bus.read8(addr + 4)) << 8) |
-                             uint32_t(bus.read8(addr + 6));
+                uint32_t v = (uint32_t(busRead8(bus, addr)) << 24) |
+                             (uint32_t(busRead8(bus, addr + 2)) << 16) |
+                             (uint32_t(busRead8(bus, addr + 4)) << 8) |
+                             uint32_t(busRead8(bus, addr + 6));
                 d[dreg] = v;
                 return 24;
             }
             case 6: // MOVEP.W Dn, d(An)
-                bus.write8(addr,     static_cast<uint8_t>((d[dreg] >> 8) & 0xFFu));
-                bus.write8(addr + 2, static_cast<uint8_t>(d[dreg] & 0xFFu));
+                busWrite8(bus, addr,     static_cast<uint8_t>((d[dreg] >> 8) & 0xFFu));
+                busWrite8(bus, addr + 2, static_cast<uint8_t>(d[dreg] & 0xFFu));
                 return 16;
             case 7: // MOVEP.L Dn, d(An)
-                bus.write8(addr,     static_cast<uint8_t>((d[dreg] >> 24) & 0xFFu));
-                bus.write8(addr + 2, static_cast<uint8_t>((d[dreg] >> 16) & 0xFFu));
-                bus.write8(addr + 4, static_cast<uint8_t>((d[dreg] >> 8) & 0xFFu));
-                bus.write8(addr + 6, static_cast<uint8_t>(d[dreg] & 0xFFu));
+                busWrite8(bus, addr,     static_cast<uint8_t>((d[dreg] >> 24) & 0xFFu));
+                busWrite8(bus, addr + 2, static_cast<uint8_t>((d[dreg] >> 16) & 0xFFu));
+                busWrite8(bus, addr + 4, static_cast<uint8_t>((d[dreg] >> 8) & 0xFFu));
+                busWrite8(bus, addr + 6, static_cast<uint8_t>(d[dreg] & 0xFFu));
                 return 24;
         }
     }
@@ -723,39 +728,39 @@ int Cpu68331::execLine4(Bus68k& bus, uint16_t op) {
                     if (mask & (1u << i)) {
                         addr -= step;
                         uint32_t val = (i < 8) ? a[7 - i] : d[15 - i];
-                        if (sz == Size::Word) bus.write16(addr, static_cast<uint16_t>(val));
-                        else bus.write32(addr, val);
+                        if (sz == Size::Word) busWrite16(bus, addr, static_cast<uint16_t>(val));
+                        if (sz != Size::Word) busWrite32(bus, addr, val);
                     }
                 }
                 a[reg] = addr;
-            } else {
-                EA ea = resolveEA(bus, mode, reg, sz);
-                uint32_t addr = ea.addr;
-                for (int i = 0; i < 16; ++i) {
-                    if (mask & (1u << i)) {
-                        uint32_t val = (i < 8) ? d[i] : a[i - 8];
-                        if (sz == Size::Word) bus.write16(addr, static_cast<uint16_t>(val));
-                        else bus.write32(addr, val);
-                        addr += step;
-                    }
-                }
+                return 16;
             }
-        } else {
-            // Memory to register
-            EA ea = resolveEA(bus, mode, reg, sz, /*holdPredec=*/true);
+            EA ea = resolveEA(bus, mode, reg, sz);
             uint32_t addr = ea.addr;
             for (int i = 0; i < 16; ++i) {
                 if (mask & (1u << i)) {
-                    uint32_t val = (sz == Size::Word)
-                        ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(bus.read16(addr))))
-                        : bus.read32(addr);
-                    if (i < 8) d[i] = val;
-                    else a[i - 8] = val;
+                    uint32_t val = (i < 8) ? d[i] : a[i - 8];
+                    if (sz == Size::Word) busWrite16(bus, addr, static_cast<uint16_t>(val));
+                    if (sz != Size::Word) busWrite32(bus, addr, val);
                     addr += step;
                 }
             }
-            if (mode == 3) a[reg] = addr;
+            return 16;
         }
+        // Memory to register
+        EA ea = resolveEA(bus, mode, reg, sz, true);
+        uint32_t addr = ea.addr;
+        for (int i = 0; i < 16; ++i) {
+            if (mask & (1u << i)) {
+                uint32_t val = (sz == Size::Word)
+                    ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(busRead16(bus, addr))))
+                    : busRead32(bus, addr);
+                if (i < 8) d[i] = val;
+                if (i >= 8) a[i - 8] = val;
+                addr += step;
+            }
+        }
+        if (mode == 3) a[reg] = addr;
         return 16;
     }
 
@@ -1006,11 +1011,12 @@ int Cpu68331::execLine8(Bus68k& bus, uint16_t op) {
         uint8_t src = 0, dst = 0;
         if (isMem) {
             a[reg] -= (reg == 7) ? 2u : 1u;
-            src = bus.read8(a[reg]);
+            src = busRead8(bus, a[reg]);
             a[dreg] -= (dreg == 7) ? 2u : 1u;
             dstAddr = a[dreg];
-            dst = bus.read8(dstAddr);
-        } else {
+            dst = busRead8(bus, dstAddr);
+        }
+        if (!isMem) {
             src = static_cast<uint8_t>(d[reg] & 0xFFu);
             dst = static_cast<uint8_t>(d[dreg] & 0xFFu);
         }
@@ -1021,8 +1027,8 @@ int Cpu68331::execLine8(Bus68k& bus, uint16_t op) {
         bool c = false;
         if (hi < 0) { hi += 10; c = true; }
         uint8_t res = static_cast<uint8_t>(((hi & 0x0F) << 4) | (lo & 0x0F));
-        if (isMem) bus.write8(dstAddr, res);
-        else d[dreg] = (d[dreg] & 0xFFFFFF00u) | res;
+        if (isMem) busWrite8(bus, dstAddr, res);
+        if (!isMem) d[dreg] = (d[dreg] & 0xFFFFFF00u) | res;
         if (c) sr |= (SR_C | SR_X); else sr &= static_cast<uint16_t>(~(SR_C | SR_X));
         if (res != 0) sr &= static_cast<uint16_t>(~SR_Z);
         return isMem ? 18 : 6;
@@ -1157,11 +1163,12 @@ int Cpu68331::execLineC(Bus68k& bus, uint16_t op) {
         uint8_t src = 0, dst = 0;
         if (isMem) {
             a[regY] -= (regY == 7) ? 2u : 1u;
-            src = bus.read8(a[regY]);
+            src = busRead8(bus, a[regY]);
             a[regX] -= (regX == 7) ? 2u : 1u;
             dstAddr = a[regX];
-            dst = bus.read8(dstAddr);
-        } else {
+            dst = busRead8(bus, dstAddr);
+        }
+        if (!isMem) {
             src = static_cast<uint8_t>(d[regY] & 0xFFu);
             dst = static_cast<uint8_t>(d[regX] & 0xFFu);
         }
@@ -1172,8 +1179,8 @@ int Cpu68331::execLineC(Bus68k& bus, uint16_t op) {
         bool c = false;
         if (hi > 9) { hi -= 10; c = true; }
         uint8_t res = static_cast<uint8_t>(((hi & 0x0F) << 4) | (lo & 0x0F));
-        if (isMem) bus.write8(dstAddr, res);
-        else d[regX] = (d[regX] & 0xFFFFFF00u) | res;
+        if (isMem) busWrite8(bus, dstAddr, res);
+        if (!isMem) d[regX] = (d[regX] & 0xFFFFFF00u) | res;
         if (c) sr |= (SR_C | SR_X); else sr &= static_cast<uint16_t>(~(SR_C | SR_X));
         if (res != 0) sr &= static_cast<uint16_t>(~SR_Z);
         return isMem ? 18 : 6;
@@ -1355,15 +1362,15 @@ int Cpu68331::step(Bus68k& bus) {
                     uint32_t base = ea.addr;
                     auto readElem = [&](uint32_t addr) -> int64_t {
                         if (sz == Size::Byte) {
-                            uint8_t v = bus.read8(addr);
+                            uint8_t v = busRead8(bus, addr);
                             return isSigned ? int64_t(int8_t(v)) : int64_t(v);
-                        } else if (sz == Size::Word) {
-                            uint16_t v = bus.read16(addr);
-                            return isSigned ? int64_t(int16_t(v)) : int64_t(v);
-                        } else {
-                            uint32_t v = bus.read32(addr);
-                            return isSigned ? int64_t(int32_t(v)) : int64_t(v);
                         }
+                        if (sz == Size::Word) {
+                            uint16_t v = busRead16(bus, addr);
+                            return isSigned ? int64_t(int16_t(v)) : int64_t(v);
+                        }
+                        uint32_t v = busRead32(bus, addr);
+                        return isSigned ? int64_t(int32_t(v)) : int64_t(v);
                     };
                     e0 = readElem(base + idx * b);
                     e1 = readElem(base + (idx + 1u) * b);
@@ -1411,6 +1418,19 @@ int Cpu68331::step(Bus68k& bus) {
 
     totalCycles += static_cast<uint64_t>(cyc);
     return cyc;
+}
+
+int Cpu68331::stepBatch(Bus68k& bus, int maxCycles) {
+    if (halted || stopped) {
+        const int cyc = (maxCycles > 4) ? ((maxCycles + 3) & ~3) : 4;
+        totalCycles += static_cast<uint64_t>(cyc);
+        return cyc;
+    }
+    int elapsed = 0;
+    while (elapsed < maxCycles && !halted && !stopped) {
+        elapsed += step(bus);
+    }
+    return elapsed;
 }
 
 } // namespace nl3

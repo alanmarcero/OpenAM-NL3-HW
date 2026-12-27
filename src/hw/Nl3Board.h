@@ -414,8 +414,10 @@ public:
 
     // Persistence of user Flash ($350000..$3FFFFF, 704 KB) and live SRAM ($100000..$13FFFF, 256 KB)
     std::vector<uint8_t> getUserFlash() const;
+    void copyUserFlashTo(std::vector<uint8_t>& dst) const noexcept;
     void setUserFlash(const std::vector<uint8_t>& data);
     std::vector<uint8_t> getSramSnapshot() const { return sram; }
+    void copySramTo(std::vector<uint8_t>& dst) const noexcept;
     void setSramSnapshot(const std::vector<uint8_t>& data);
 
     // Bus68k overrides
@@ -525,6 +527,9 @@ private:
 
     // Current native audio pair from DSP0 TX0..TX3 (4 channels x 2 samples)
     std::array<std::array<float, 4>, 2> nativePair{};
+    std::array<float, 4> dacDcIn{};
+    std::array<float, 4> dacDcOut{};
+    std::array<float, 4> dacLpf{};
     int nativePairReadIdx = 2; // 2 = need new pair from 6-DSP chain
     std::array<std::array<float, 4>, 4> hist{}; // 4-point Hermite history [ch][tap]
     struct Bq2 {
@@ -545,9 +550,7 @@ private:
 
     // Pipelined ESAI TDM double-buffer (matches hardware 1-pair serial shift register across DSP5->DSP0)
     std::array<std::array<std::array<int32_t, 4>, 2>, 6> tdmPrevTx{};
-    struct DspWorkerPool;
-    std::unique_ptr<DspWorkerPool> workerPool;
-    bool inAudioBlock = false;
+    bool hasPoolRef_ = false;
 
     // Live meters & oscilloscope
     std::array<float, 4>   dacMeters{};

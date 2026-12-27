@@ -7,8 +7,21 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#endif
 
 namespace {
+
+inline void rtSpinPause() noexcept {
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ volatile("yield" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
 
 constexpr auto& kSynthCcParams = OpenNl3Processor::kSynthCcParams;
 
@@ -214,7 +227,7 @@ OpenNl3Processor::OpenNl3Processor()
     (void)suite::StandaloneAudioBridge::instance();
     for (auto& a : btnDownAtomic_) a.store(false, std::memory_order_relaxed);
     for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
-        lastSynthCcVal_[i] = kSynthCcParams[i].defVal;
+        lastSynthCcVal_[i].store(kSynthCcParams[i].defVal, std::memory_order_relaxed);
         synthCcEntries_[i] = midiCc_.findEntry(apvts_.getRawParameterValue(kSynthCcParams[i].id));
     }
     ccMaster_ = midiCc_.findEntry(apvts_.getRawParameterValue("masterLevel"));
@@ -515,10 +528,10 @@ void OpenNl3Processor::syncSynthCcParamsFromFrameLocked(const uint8_t* src, bool
     for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
         const uint8_t* bytes = src + 43 + kSynthCcParams[i].programField;
         const int value = ((bytes[0] & 0x1F) << 2) | ((bytes[1] >> 5) & 0x03);
-        lastSynthCcVal_[i] = value;
+        lastSynthCcVal_[i].store(value, std::memory_order_relaxed);
         if (syncParams && !MidiCcMapping::isLockedEntry(synthCcEntries_[i])) {
             setParamSynced(apvts_, kSynthCcParams[i].id, static_cast<float>(value));
-            synthCcSentMask_ &= ~(1u << static_cast<uint32_t>(i));
+            synthCcSentMask_.fetch_and(~(1u << static_cast<uint32_t>(i)), std::memory_order_relaxed);
         }
     }
 }
@@ -1231,9 +1244,9 @@ void OpenNl3Processor::syncApvtsToBoardLocked() {
     const uint8_t ch = static_cast<uint8_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
     for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
         const int v = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
-        if (v != lastSynthCcVal_[i]) {
-            lastSynthCcVal_[i] = v;
-            synthCcSentMask_ |= (1u << static_cast<uint32_t>(i));
+        if (v != lastSynthCcVal_[i].load(std::memory_order_relaxed)) {
+            lastSynthCcVal_[i].store(v, std::memory_order_relaxed);
+            synthCcSentMask_.fetch_or(1u << static_cast<uint32_t>(i), std::memory_order_relaxed);
             const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch),
                                        static_cast<uint8_t>(kSynthCcParams[i].cc),
                                        static_cast<uint8_t>(v) };
@@ -1244,11 +1257,11 @@ void OpenNl3Processor::syncApvtsToBoardLocked() {
 }
 
 uint32_t OpenNl3Processor::currentSynthCcEditMaskLocked() const noexcept {
-    uint32_t mask = synthCcSentMask_;
+    uint32_t mask = synthCcSentMask_.load(std::memory_order_relaxed);
     size_t i = 0;
     while (i < kSynthCcParams.size()) {
         const int v = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
-        if (v != lastSynthCcVal_[i])
+        if (v != lastSynthCcVal_[i].load(std::memory_order_relaxed))
             mask |= (1u << static_cast<uint32_t>(i));
         ++i;
     }
@@ -1256,11 +1269,13 @@ uint32_t OpenNl3Processor::currentSynthCcEditMaskLocked() const noexcept {
 }
 
 void OpenNl3Processor::resetSynthCcTrackingToApvtsLocked() noexcept {
-    synthCcSentMask_ = 0;
+    synthCcSentMask_.store(0u, std::memory_order_relaxed);
     size_t i = 0;
     while (i < kSynthCcParams.size()) {
-        if (!MidiCcMapping::isLockedEntry(synthCcEntries_[i]))
-            lastSynthCcVal_[i] = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
+        if (!MidiCcMapping::isLockedEntry(synthCcEntries_[i])) {
+            const int curVal = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
+            lastSynthCcVal_[i].store(curVal, std::memory_order_relaxed);
+        }
         ++i;
     }
 }
@@ -1283,8 +1298,9 @@ void OpenNl3Processor::syncBoardToApvtsLocked() {
     lastApvtsSlot_   = activeSlot_.load(std::memory_order_relaxed);
 
     for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
-        lastSynthCcVal_[i] = std::clamp(
+        const int curVal = std::clamp(
             static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[i]))), 0, 127);
+        lastSynthCcVal_[i].store(curVal, std::memory_order_relaxed);
     }
 }
 
@@ -1348,8 +1364,14 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
 
     keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples, false);
 
-    // Lock-free audio path: try_to_lock avoids blocking if an offline ROM/state load holds boardMutex_
+    // Brief spin-retry absorbs transient message-thread state snapshots without dropping audio blocks.
     std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
+    for (int retry = 0; !lk.owns_lock() && retry < 8; ++retry) {
+        for (int spin = 0; spin < 64; ++spin)
+            rtSpinPause();
+        if (lk.try_lock())
+            break;
+    }
     if (!lk.owns_lock()) {
         // A lost note-off leaves the note on, so the next block plays this MIDI.
         for (const auto metadata : midiMessages) deferredMidi_.addEvent(metadata.data, metadata.numBytes, 0);
@@ -1584,8 +1606,8 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
         const int ccVal = meta.data[2] & 0x7F;
         for (size_t i = 0; i < kSynthCcParams.size(); ++i) {
             if (kSynthCcParams[i].cc != ccNum) continue;
-            lastSynthCcVal_[i] = ccVal;
-            synthCcSentMask_ |= (1u << static_cast<uint32_t>(i));
+            lastSynthCcVal_[i].store(ccVal, std::memory_order_relaxed);
+            synthCcSentMask_.fetch_or(1u << static_cast<uint32_t>(i), std::memory_order_relaxed);
             if (!MidiCcMapping::isLockedEntry(synthCcEntries_[i])) {
                 if (auto* p = apvts_.getParameter(kSynthCcParams[i].id)) {
                     const float norm = p->convertTo0to1(static_cast<float>(ccVal));
@@ -1721,8 +1743,8 @@ bool OpenNl3Processor::isPanelButtonDown(int hwBtnId) const {
 
 void OpenNl3Processor::getStateInformation(juce::MemoryBlock& destData) {
     juce::ValueTree state("OpenNL3State");
-    std::vector<uint8_t> userFlash;
-    std::vector<uint8_t> liveSram;
+    std::vector<uint8_t> userFlash(nl3::Nl3Board::kFlashSize - 0x50000u, 0xFFu);
+    std::vector<uint8_t> liveSram(nl3::Nl3Board::kSramSize, 0u);
     {
         std::lock_guard<std::mutex> lk(boardMutex_);
         state.setProperty("version", 3, nullptr);
@@ -1745,8 +1767,8 @@ void OpenNl3Processor::getStateInformation(juce::MemoryBlock& destData) {
         state.setProperty("activeSlot", savedSlot, nullptr);
         state.setProperty("editorWidth", savedEditorW_.load(std::memory_order_relaxed), nullptr);
         state.setProperty("editorHeight", savedEditorH_.load(std::memory_order_relaxed), nullptr);
-        userFlash = board_.getUserFlash();
-        liveSram = board_.getSramSnapshot();
+        board_.copyUserFlashTo(userFlash);
+        board_.copySramTo(liveSram);
     }
 
     auto compressBytes = [](const std::vector<uint8_t>& src) {
@@ -2517,8 +2539,8 @@ void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb, bool pr
         while (si < kSynthCcParams.size()) {
             const int v = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(synthCcEntries_[si]))), 0, 127);
             const uint32_t bit = (1u << static_cast<uint32_t>(si));
-            if (v != lastSynthCcVal_[si] || (hasMask && (savedMask & bit) != 0)) {
-                synthCcSentMask_ |= bit;
+            if (v != lastSynthCcVal_[si].load(std::memory_order_relaxed) || (hasMask && (savedMask & bit) != 0)) {
+                synthCcSentMask_.fetch_or(bit, std::memory_order_relaxed);
                 if (board_.rom.valid && board_.booted) {
                     const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch),
                                                static_cast<uint8_t>(kSynthCcParams[si].cc),
@@ -2527,7 +2549,7 @@ void OpenNl3Processor::applyPatchStateBlock(const juce::MemoryBlock& mb, bool pr
                     pushedAnyCc = true;
                 }
             }
-            lastSynthCcVal_[si] = v;
+            lastSynthCcVal_[si].store(v, std::memory_order_relaxed);
             ++si;
         }
         if (pushedAnyCc && board_.rom.valid && board_.booted)
