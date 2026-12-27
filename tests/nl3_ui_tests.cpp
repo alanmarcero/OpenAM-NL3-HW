@@ -1096,6 +1096,81 @@ void testStuckNotes() {
     }
 }
 
+void testHardwareCalibrationParity() {
+    std::cout << "\n=== Hardware Calibration Parity (Linear MIDI Bend & 18-Voice Stack Learn) ===\n";
+    OpenNl3Processor proc;
+    proc.setPlayConfigDetails(0, 2, 44100.0, 256);
+    proc.prepareToPlay(44100.0, 256);
+    if (!proc.getUiState().hw.romLoaded) {
+        std::cout << "[SKIP] ROM not loaded for hardware calibration parity check.\n";
+        return;
+    }
+
+    proc.triggerInitSound(false);
+    pumpAudio(proc, 25);
+
+    // 1. External MIDI Pitch Bend +50% (12288) on A4 (69) must give linear +100 cents (~466.16 Hz), not +59.7c QSPI stick
+    juce::MidiBuffer midi;
+    midi.addEvent(juce::MidiMessage::controllerEvent(1, 30, 64), 0); // Osc1 Wave = Sine (wave 3)
+    midi.addEvent(juce::MidiMessage::pitchWheel(1, 12288), 0);
+    midi.addEvent(juce::MidiMessage::noteOn(1, 69, juce::uint8(100)), 16);
+    juce::AudioBuffer<float> cap(2, 16384);
+    cap.clear();
+    proc.processBlock(cap, midi);
+    midi.clear();
+
+    const float* sig = cap.getReadPointer(0);
+    int crossings = 0;
+    int firstCross = -1;
+    int lastCross = -1;
+    int idx = 4096;
+    while (idx < 15800) {
+        if (sig[idx - 1] <= 0.0f && sig[idx] > 0.0f) {
+            if (firstCross < 0) firstCross = idx;
+            lastCross = idx;
+            ++crossings;
+        }
+        ++idx;
+    }
+    const double estHz = (crossings > 2 && lastCross > firstCross)
+        ? (44100.0 * static_cast<double>(crossings - 1) / static_cast<double>(lastCross - firstCross))
+        : 0.0;
+    double centsFrom440 = 0.0;
+    if (estHz > 100.0)
+        centsFrom440 = 1200.0 * std::log2(estHz / 440.0);
+    std::cout << "  MIDI PitchBend +50% on A4: " << estHz << " Hz (" << centsFrom440 << " cents)\n";
+    CHECK(std::abs(centsFrom440 - 100.0) < 6.0,
+          "External MIDI Pitch Bend +50% produces linear +100 cents via UART without QSPI stick skew");
+
+    midi.addEvent(juce::MidiMessage::noteOff(1, 69), 0);
+    midi.addEvent(juce::MidiMessage::pitchWheel(1, 8192), 0);
+    proc.processBlock(cap, midi);
+    midi.clear();
+
+    // 2. 261-byte SysEx setStateInformation with byte[38] = 18 triggers OS v1.20 18-voice Stack Learn across all 6 DSPs
+    const auto tmpSyx = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("nl3_cal_init.syx");
+    if (proc.exportSysexDump(tmpSyx)) {
+        juce::MemoryBlock mb;
+        if (tmpSyx.loadFileAsData(mb) && mb.getSize() == 261) {
+            auto* raw = static_cast<uint8_t*>(mb.getData());
+            raw[38] = 18u;
+            proc.setStateInformation(raw, 261);
+            midi.addEvent(juce::MidiMessage::noteOn(1, 60, juce::uint8(100)), 0);
+            cap.clear();
+            proc.processBlock(cap, midi);
+            midi.clear();
+            const auto ui = proc.getUiState();
+            const int activeDsps = static_cast<int>(std::count_if(
+                ui.hw.dspActivity.begin(), ui.hw.dspActivity.end(),
+                [](float a) { return a > 0.001f; }));
+            std::cout << "  18-Voice Stack Learn active DSP56362 chips: " << activeDsps << "/6\n";
+            CHECK(ui.hw.isLedOn(nl3::hw::LED_CHORD_MEM) && activeDsps >= 5,
+                  "261-byte SysEx byte[38]=18 activates OS v1.20 Chord/Stack across >=5 DSP56362 chips");
+        }
+        tmpSyx.deleteFile();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1110,6 +1185,7 @@ int main() {
     testMidDragDestructorAndSecondaryClickSafety();
     testEditorQwertyLifecycleAndAspect();
     testUiBashRegressions();
+    testHardwareCalibrationParity();
 
     std::cout << "\n=== UI Summary: " << (gFailures == 0 ? "ALL PASSED" : "FAILED")
               << " (" << gFailures << " failure(s)) ===\n";

@@ -1066,9 +1066,10 @@ void OpenNl3Processor::trackMidiMessage(const uint8_t* data, int len) {
         if (n < 64) activeNotesChLo_[ch] &= ~(1ULL << n);
         else activeNotesChHi_[ch] &= ~(1ULL << (n - 64));
     } else if (status == 0xB0u && len >= 3) {
+        // Incoming MIDI controllers stream into the MC68331 UART; leave front-panel QSPI ADCs untouched
+        // so external CC 1, Pitch Bend, and Aftertouch are not summed with physical wheel/stick ADCs.
         if (data[1] == 1) {
             modWheel_ = float(data[2]) / 127.0f;
-            board_.setModWheel(modWheel_);
         } else if (data[1] == 120 || data[1] == 123) {
             heldNotes_.fill(false);
         } else if (data[1] == 121) {
@@ -1083,9 +1084,6 @@ void OpenNl3Processor::trackMidiMessage(const uint8_t* data, int len) {
     } else if (status == 0xE0u && len >= 3) {
         const int val14 = int(data[1] & 0x7Fu) | (int(data[2] & 0x7Fu) << 7);
         pitchStick_ = float(val14 - 8192) / 8192.0f;
-        board_.setPitchStick(pitchStick_);
-    } else if (status == 0xD0u && len >= 2) {
-        board_.setAftertouch(float(data[1] & 0x7Fu) / 127.0f);
     }
 }
 
@@ -1401,6 +1399,12 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
         const int sz = msg.getRawDataSize();
         if (sz <= 0) return;
         if (msg.isSysEx()) {
+            if (isValidNl3PatchFrame(raw, static_cast<size_t>(sz))) {
+                activeBundledBank_.store(-1, std::memory_order_relaxed);
+                queueNl3FrameLocked(board_, raw, false);
+                syncSynthCcParamsFromFrameLocked(raw, true);
+                return;
+            }
             board_.pushMidiMessage(raw, static_cast<size_t>(sz));
             return;
         }
@@ -1796,6 +1800,49 @@ void OpenNl3Processor::getStateInformation(juce::MemoryBlock& destData) {
 void OpenNl3Processor::setStateInformation(const void* data, int sizeInBytes) {
     if (lastSession_.shouldIgnoreIncomingState())
         return;
+    if (data != nullptr && (sizeInBytes == static_cast<int>(kNl3SyxFrameSize)
+                            || sizeInBytes == static_cast<int>(kNl3SyxFrameSize) + 1)
+        && isValidNl3PatchFrame(static_cast<const uint8_t*>(data), kNl3SyxFrameSize)) {
+        auto suppress = lastSession_.suppressMarkingDirty();
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        if (board_.rom.valid && board_.booted) {
+            releaseTrackedNotesLocked(-1);
+            activeBundledBank_.store(-1, std::memory_order_relaxed);
+            std::array<uint8_t, kNl3SyxFrameSize> cleanFrame{};
+            std::memcpy(cleanFrame.data(), bytes, kNl3SyxFrameSize);
+            const uint8_t extStack = cleanFrame[38];
+            cleanFrame[38] = 0u;
+            queueNl3FrameLocked(board_, cleanFrame.data(), true);
+            syncSynthCcParamsFromFrameLocked(cleanFrame.data(), true);
+            if (extStack >= 16u && extStack <= 24u) {
+                // Native 261-byte Program SysEx only allocates 4 bits (0..15) for Chord_count, whereas OS v1.20
+                // SRAM ($133F6C + 218 * slot) supports 1..24 stacked voices via ROM tables $12F7F2 and $127546.
+                const uint32_t slot = static_cast<uint32_t>(activeSlot_.load(std::memory_order_relaxed) & 0x03);
+                const uint8_t chordOnMsg[3] = { static_cast<uint8_t>(0xB0u | slot), 112u, 127u };
+                board_.pushMidiMessage(chordOnMsg, 3);
+                board_.drainMidiIn(20, 15);
+                const uint32_t slotBase = 0x00133F6Cu + 218u * slot;
+                const int32_t detScale = static_cast<int32_t>(board_.read8(0x00134580u + slot)) + 5;
+                const uint32_t voiceGain = board_.read32(0x00127546u + 4u * (extStack - 1u));
+                board_.write8(slotBase, extStack);
+                uint32_t idx = 0;
+                while (idx < 24u) {
+                    board_.write8(slotBase + 1u + idx, 0u);
+                    int16_t baseDet = 0;
+                    if (idx < extStack)
+                        baseDet = static_cast<int16_t>(board_.read16(0x0012F7F2u + 2u * idx));
+                    const int16_t scaledDet = static_cast<int16_t>((static_cast<int32_t>(baseDet) * detScale) / 5);
+                    board_.write16(slotBase + 0x4Au + 2u * idx, static_cast<uint16_t>(baseDet));
+                    board_.write16(slotBase + 0x1Au + 2u * idx, static_cast<uint16_t>(scaledDet));
+                    board_.write32(slotBase + 0x7Au + 4u * idx, (idx < extStack) ? voiceGain : 0u);
+                    ++idx;
+                }
+            }
+        }
+        publishSnapshotLocked();
+        return;
+    }
     auto state = juce::ValueTree::readFromData(data, static_cast<size_t>(sizeInBytes));
     if (!state.isValid() || !state.hasType("OpenNL3State")) return;
     stateRestored_ = true;

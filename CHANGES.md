@@ -1,5 +1,9 @@
 # OpenAM-NL3-HW changes
 
+## 1.4.9
+- Hardware-calibrated incoming MIDI controller routing against physical Lead 3 OS v1.20 hardware so external `CC 1`, Pitch Bend, and Channel Aftertouch stream cleanly through the MC68331 UART without double-summing against front-panel QSPI wheel/stick ADCs.
+- Added direct 261-byte Program SysEx `setStateInformation` and live MIDI SysEx APVTS synchronization, including 16-24 voice `SlotChord` SRAM Stack Learn initialization from OS v1.20 ROM tables (`$12F7F2` / `$127546`).
+
 ## 1.4.8
 - Switched Windows builds to `ClangCL` (`/O2 /clang:-O3`), replaced the mutex-based per-instance worker pool with a lock-free process-wide work-stealing `SharedDspPool` across active `DSP56362` chips, added `preserve_most` cold helpers and fast dual-AGU / `MC68331` fast-memory paths, and eliminated UI/host lock contention on `boardMutex_`.
 
