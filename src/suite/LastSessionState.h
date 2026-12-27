@@ -239,7 +239,10 @@ public:
             || exeLower == "auvaltool"
             || exeLower.contains("pluginval")
             || exeLower.contains("vst3plugintesthost")
-            || exeLower.contains("opennl3shot");
+            || exeLower.contains("opennl3shot")
+            || exeLower == "python"
+            || exeLower.startsWith("python3")
+            || exeLower == "pythonw";
     }
 
 private:

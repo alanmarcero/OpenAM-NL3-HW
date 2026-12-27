@@ -1,5 +1,9 @@
 # OpenAM-NL3-HW changes
 
+## 1.4.7
+- Show the plugin version in the bottom-right corner of the hover info bar, clear of the resize grip and hover text.
+- Exclude Python host processes (`python`, `python3*`, `pythonw`) from writing last-session state.
+
 ## 1.4.6
 - Adjusted `ANALOG UNISON` button and knob vertical spacing so button LEDs clear the module header tab, and widened the `A>B` toolbar button.
 - Synchronized the 20 synthesis host parameters across `.syx` imports, live encoder edits, front-panel Slot A-D switches, Undo/Redo, and A/B Compare.
