@@ -4,11 +4,47 @@ Hardware-level emulator of the Lead 3 virtual-analog and FM performance synthesi
 
 Independent hardware preservation project: unaffiliated with or endorsed by any original hardware manufacturer.
 
-> **OpenAM-NL3-HW vs. OpenAM-NL3:** OpenAM-NL3-HW runs genuine Lead 3 OS v1.20 firmware on emulated MC68331 + 6x DSP56362 hardware and requires your own firmware ROM. Its sibling plugin `OpenAM-NL3` (see [alanmarcero.com/plugins](https://alanmarcero.com/plugins)) is a clean-room C++ synthesizer pre-loaded with Alan Marcero's 256-program banks and expanded 1-24 voice `UNISON STACK` that requires no ROMs.
+> **OpenAM-NL3-HW vs. OpenAM-NL3:** `OpenAM-NL3-HW` executes genuine Lead 3 OS v1.20 firmware on emulated MC68331 + 6x DSP56362 silicon for maximum hardware sound accuracy (requires your own OS v1.20 ROM), while its sibling [OpenAM-NL3](https://github.com/alanmarcero/OpenAM-NL3) ([downloads](https://github.com/alanmarcero/OpenAM-NL3-releases/releases/latest)) is a low-CPU clean-room C++ engine with a 576-voice polyphonic unison pool, 220 automatable parameters, and no ROM requirement. See [OpenAM-NL3-HW vs. OpenAM-NL3](#openam-nl3-hw-vs-openam-nl3) below for the full 778-case hardware benchmark and DAW performance breakdown.
 
 ![OpenAM-NL3-HW front panel](docs/screenshots/preview.png)
 
 [Install plugins with OpenVST Manager](https://github.com/alanmarcero/alan-m-OpenVSTManager-releases/releases/latest) | [All plugins at alanmarcero.com/plugins](https://alanmarcero.com/plugins)
+
+## OpenAM-NL3-HW vs. OpenAM-NL3
+
+Both plugins model the Lead 3 (OS v1.20) and ship with the same 256 programs (`Bank 1: NL3 rev3` and `Bank 2: NL2 for NL3`), but they make opposite engineering tradeoffs: **`OpenAM-NL3-HW` wins on hardware sound accuracy**, while **`OpenAM-NL3` wins on DAW CPU efficiency, polyphonic unison stacking, host automation, and zero-ROM convenience**.
+
+### Architecture, CPU, and DAW workflow
+
+| Dimension | `OpenAM-NL3-HW` (`v1.4.9`, Hardware Emulator) | `OpenAM-NL3` (`v0.3.8`, Clean-Room Engine) |
+|---|---|---|
+| Synthesis engine | Unmodified OS v1.20 firmware running on emulated `MC68331` (25.17 MHz) + 6x `DSP56362` (24-bit fixed-point / 56-bit MAC) + ESAI TDM + 18-bit DAC stage | Clean-room C++17 floating-point VA / 4-op FM engine (`Standard 1x` and `HQ 2x` oversampling), calibrated against physical OS v1.20 hardware |
+| Firmware ROM required | Yes (user-supplied `Lead 3 OS v1.20` image; silent until loaded) | No (all 256 Alan Marcero programs work out of the box) |
+| 64-sample ASIO CPU (48 kHz, 1.33 ms budget) | `67.1%` idle (`DSP0` + `MC68331` stay live for `HV=$3C` polling), `75.4%` mean / `90.0%` P99 at 24 voices via lock-free multi-core `SharedDspPool` | `< 0.1%` idle (`0.87 ms/s`), `~3.7%` 6-note Bank 1 average (`HQ 2x`), `~10.9%` (`1x`) / `~17.8%` (`HQ 2x`) at 24 voices |
+| Polyphony and Unison Stacking | 24 hardware voices across 6 DSPs (true voice stacking divides note polyphony, matching hardware) + optional post-DAC stereo Analog Unison | 576-voice pool (`24 logical notes x 24 stacked voices`) with zero polyphony loss, per-voice filter/FM/drive stacking, stereo `Spread`, and `ANALOG` Unison Model (`60%` / `Full` / `Classic` + Body/Vintage) |
+| Multitimbrality and outputs | 4-slot Performance architecture (`Slots A-D`), `Out A/B (Main)` + `Out C/D (Aux)` stereo buses, 704 KB Flash persistence | Single-slot Program architecture, single stereo output |
+| Host automation and visual editing | 37 host parameters (20 synthesis CCs streamed over emulated 31.25-kbps UART; deep editing via hardware encoders + HD44780 LCD, plus Silicon Hardware Inspector) | All 220 parameters (116 core + `4 x 26` Morph matrix) directly host-automatable with sample-accurate response across 3 visual `EDIT` views |
+
+### Physical hardware A/B benchmark (778 cases across 9 suites)
+
+Both plugins were measured against 44.1 kHz / 24-bit captures of a physical Lead 3 running OS v1.20 (`CC 16` front-panel Unison chorus forced off everywhere so deterministic synthesis and true `1-24` voice `Chord Memory / Stack` are compared cleanly). The `0-100` match score combines spectral RMSE, STFT log-spectral distance, amplitude envelope RMSE, relative level, spectral centroid, and pitch tracking (free-running oscillator and LFO phases across separate takes naturally bound multi-oscillator patch scores below `100`):
+
+| Hardware Benchmark Suite | Cases | `OpenAM-NL3-HW` (`v1.4.9`) Mean / Median (`>=70` / `<50`) | `OpenAM-NL3` (`v0.3.8`) Mean / Median (`>=70` / `<50`) | Key takeaway |
+|---|---:|---:|---:|---|
+| `nl3_filters` (all 12 modes, `Classic`, `Dist LP`, `Multi`, `KBT`) | 93 | **89.9 / 91.1** (`87` / `0`) | 48.4 / 46.3 (`25` / `53`) | `NL3-HW` matches every 24-bit fixed-point filter topology (`0.00-0.03 dB` band bias, `0` cases `< 50`); clean-room diverges at high-resonance self-oscillation, `Dist LP` high-Q drive, `Multi Notch`, and `KBT` extremes. |
+| `nl3_osc_sync_fm` (Hard Sync, Synced Noise, 2/4-op FM, 6 `OscMod` modes) | 86 | **82.4 / 89.1** (`68` / `8`) | 46.2 / 39.8 (`19` / `53`) | `NL3-HW` executes exact DSP56362 4-op FM feedback, Hard Sync harmonics, `OscMod DM`, `DIST`, and Filter FM; nonlinear/FM edge cases remain C++ approximations in clean-room. |
+| `nl3_lfo_morph_ctrl` (LFOs, `4x26` Morphs, Pitch Bend, Vibrato) | 49 | **91.9 / 95.9** (`45` / `1`) | 62.3 / 60.7 (`21` / `14`) | Near-1:1 controller, LFO, and Morph tracking on `NL3-HW`. |
+| `nl3_envs_amp` (Amp/Filter/Mod envelopes, level, linear pan) | 63 | **88.3 / 91.1** (`61` / `1`) | 68.5 / 79.6 (`41` / `11`) | Native `4096 Hz` PIT envelope curves on `NL3-HW`; clean-room degree-8 `-40 dB` ADSR closely tracks typical envelopes (`79.6` median). |
+| `nl3_osc_waves` (all 6 waveforms, `Shape`, `Partial`, `KBT Off`, `Mix`) | 115 | **81.6 / 90.6** (`83` / `8`) | 62.2 / 67.8 (`55` / `31`) | Native DSP56362 wavetables and noise filters on `NL3-HW`; solid core waveform parity on clean-room. |
+| `nl3_voice_glide_arp` (Mono/Poly Legato, Glide, Sub-Arp, 16-step Mask) | 41 | **79.5 / 83.3** (`34` / `3`) | 61.9 / 64.9 (`17` / `13`) | Firmware-exact voice allocation and Arp timing on `NL3-HW`; calibrated exponential Glide/Arp curves and LSB-first Mask on clean-room. |
+| `nl3_true_stack` (true `1-24` voice `Chord Memory / Stack`, `CC 16 = 0`) | 55 | **62.1 / 62.2** (`10` / `6`) | 58.5 / 58.2 (`7` / `9`) | Closest suite: cross-take multi-voice phase beating limits raw waveform correlation on both, and `16-24` stacked voice levels match within `+/-0.23 dB`. |
+| `Bank 1: NL3 rev3` (all 128 programs) | 128 | **68.7 / 68.7** (`59` / `12`) | 53.5 / 53.8 (`22` / `50`) | Complex 4-op FM, `Dist LP`, `Multi Peak/Notch`, Hard Sync, and Morph showcase patches strongly favor `NL3-HW`. |
+| `Bank 2: NL2 for NL3` (all 128 programs) | 128 | **71.4 / 73.2** (`76` / `10`) | 61.5 / 62.9 (`40` / `29`) | Subtractive virtual-analog, trance, and acid patches play much closer on clean-room while `NL3-HW` retains a ~10-point lead. |
+
+### Which plugin to choose
+
+- **Use `OpenAM-NL3-HW` when sound accuracy comes first:** If you have the Lead 3 OS v1.20 ROM and want the exact 24-bit fixed-point character of the hardware (especially 4-op Dual Sine FM, Hard Sync, `Dist LP`, `Multi Peak/Notch` vocal/phaser filters, complex Morph patches, or 4-slot Performance layering), `OpenAM-NL3-HW` is effectively a physical Lead 3 inside your DAW. In low-latency 64-sample projects, run 1-2 live instances or freeze/bounce tracks (or use `>= 128`-sample buffers) to accommodate its `67-75%` real-time DSP load.
+- **Use [OpenAM-NL3](https://github.com/alanmarcero/OpenAM-NL3) when DAW performance, polyphonic unison, and automation come first:** When you want a dozen live instances idling near `0%` CPU (`~11-18%` at 24 voices), huge 8-24x `UNISON STACK` supersaw chords across 576 voices without losing note polyphony, direct host automation across all 220 parameters and 3 dedicated `EDIT` pages, or turnkey installation with no ROM files.
 
 ## Bring your own ROM
 
