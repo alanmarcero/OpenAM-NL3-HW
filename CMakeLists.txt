@@ -154,6 +154,7 @@ if(OPENNL3_BUILD_PLUGIN)
             JUCE_REPORT_APP_USAGE=0
             JUCE_STANDALONE_APPLICATION=1
             JucePlugin_Build_Standalone=0
+            JucePlugin_VersionString="${PLUGIN_VERSION}"
             JUCE_MODAL_LOOPS_PERMITTED=1)
         target_link_libraries(OpenNL3Shot PRIVATE
             nl3_core
@@ -162,6 +163,9 @@ if(OPENNL3_BUILD_PLUGIN)
             juce::juce_audio_utils
             juce::juce_gui_extra
             juce::juce_recommended_config_flags)
+        if(MSVC)
+            target_link_options(OpenNL3Shot PRIVATE /STACK:8388608)
+        endif()
         add_test(NAME nl3_suite_checks COMMAND OpenNL3Shot --verify-ui)
     endif()
 
@@ -175,7 +179,8 @@ if(OPENNL3_BUILD_PLUGIN)
             JUCE_DISPLAY_SPLASH_SCREEN=0
             JUCE_REPORT_APP_USAGE=0
             JUCE_STANDALONE_APPLICATION=1
-            JucePlugin_Build_Standalone=0)
+            JucePlugin_Build_Standalone=0
+            JucePlugin_VersionString="${PLUGIN_VERSION}")
         target_link_libraries(nl3_ui_tests PRIVATE
             nl3_core
             OpenNL3Fonts
@@ -183,6 +188,9 @@ if(OPENNL3_BUILD_PLUGIN)
             juce::juce_audio_utils
             juce::juce_gui_extra
             juce::juce_recommended_config_flags)
+        if(MSVC)
+            target_link_options(nl3_ui_tests PRIVATE /STACK:8388608)
+        endif()
         add_test(NAME nl3_ui_tests COMMAND nl3_ui_tests)
     endif()
 endif()

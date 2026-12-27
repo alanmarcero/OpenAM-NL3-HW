@@ -245,6 +245,23 @@ int runAutomatedChecks() {
         check(p.getBusCount(false) == 2, "Main Out A/B + Aux Out C/D buses exposed");
         std::unique_ptr<OpenNl3Editor> ed(static_cast<OpenNl3Editor*>(p.createEditor()));
         check(ed != nullptr, "Editor instantiated");
+        {
+            const auto children = ed->getChildren();
+            const auto match = std::find_if(children.begin(), children.end(), [](juce::Component* child) {
+                return dynamic_cast<suite::HoverInfoBar*>(child) != nullptr;
+            });
+            suite::HoverInfoBar* hoverBar = nullptr;
+            if (match != children.end())
+                hoverBar = dynamic_cast<suite::HoverInfoBar*>(*match);
+            check(hoverBar != nullptr && hoverBar->versionText() == juce::String("v" JucePlugin_VersionString),
+                  "HoverInfoBar defaults to v<JucePlugin_VersionString>");
+            if (hoverBar != nullptr) {
+                const auto defaultVersion = hoverBar->versionText();
+                hoverBar->setVersionText("v9.9.9");
+                check(hoverBar->versionText() == "v9.9.9", "HoverInfoBar::setVersionText updates versionText()");
+                hoverBar->setVersionText(defaultVersion);
+            }
+        }
         check(!ed->getWantsKeyboardFocus(), "QWERTY capture OFF by default in plugin");
         ed->setBrowserOverlayVisible(true);
         ed->setSettingsOverlayVisible(true);
@@ -349,13 +366,17 @@ int runAutomatedChecks() {
         if (hadSettings) settingsFile.replaceWithData(savedSettings.getData(), savedSettings.getSize());
     }
 
-    // auval, pluginval and the VST3 test host do not write the last-session file.
+    // auval, pluginval, the VST3 test host and Python do not write the last-session file.
     check(suite::LastSessionState::isPluginHelperProcessName("auval")
               && suite::LastSessionState::isPluginHelperProcessName("auvaltool")
               && suite::LastSessionState::isPluginHelperProcessName("pluginval")
               && suite::LastSessionState::isPluginHelperProcessName("vst3plugintesthost")
+              && suite::LastSessionState::isPluginHelperProcessName("python")
+              && suite::LastSessionState::isPluginHelperProcessName("python3")
+              && suite::LastSessionState::isPluginHelperProcessName("python3.12")
+              && suite::LastSessionState::isPluginHelperProcessName("pythonw")
               && !suite::LastSessionState::isPluginHelperProcessName("reaper"),
-          "auval, pluginval and the VST3 test host do not write the last-session file");
+          "auval, pluginval, VST3 test host and Python do not write the last-session file");
 
     // 7. A restored state snaps a bool parameter that holds a raw value such as 0.6.
     {
