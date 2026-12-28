@@ -8,7 +8,7 @@ Independent hardware preservation project: unaffiliated with or endorsed by any 
 
 ![OpenAM-NL3-HW front panel](docs/screenshots/preview.png)
 
-[Install plugins with OpenVST Manager](https://github.com/alanmarcero/alan-m-OpenVSTManager-releases/releases/latest) | [All plugins at alanmarcero.com/plugins](https://alanmarcero.com/plugins)
+[Install plugins with OpenVST Manager](https://github.com/alanmarcero/alan-m-OpenVSTManager/releases/latest) | [All plugins at alanmarcero.com/plugins](https://alanmarcero.com/plugins)
 
 ## OpenAM-NL3-HW vs. OpenAM-NL3
 
