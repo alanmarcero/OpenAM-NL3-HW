@@ -419,16 +419,14 @@ Nl3Board::Nl3Board() {
     cpu.setFastMemory(sram.data(), flash.data(), &flashState.mode);
     for (int i = 0; i < 6; ++i) dsps[size_t(i)].reset(i);
     lcd.reset();
-    // Neutral ADC defaults: Pitch Stick centered (0x80), Mod Wheel = 0, Aftertouch = 0
+    // Neutral ADC defaults: Pitch Stick centered (0x80), active-low Aftertouch released (0xFF), Mod Wheel = 0
     qsm.qspiRx.fill(0);
     qsm.qspiRx[0] = 0x0080u;
-    qsm.qspiRx[1] = 0x0080u;
-    qsm.qspiRx[2] = 0x0080u;
-    qsm.qspiRx[3] = 0x0080u;
-    qsm.qspiRx[4] = 0x0080u;
-    qsm.qspiRx[5] = 0x0080u;
-    qsm.qspiRx[6] = 0x0080u;
-    qsm.qspiRx[7] = 0x0080u;
+    qsm.qspiRx[1] = 0x00E8u;
+    qsm.qspiRx[2] = 0x0060u;
+    qsm.qspiRx[3] = 0x0028u;
+    qsm.qspiRx[4] = 0x0040u;
+    qsm.qspiRx[5] = 0x00FFu;
     updateReconFilter();
 }
 
@@ -486,21 +484,22 @@ void Nl3Board::reset(bool formatEmptyFlash) {
     gpt = GptRegs{};
     flashState = FlashState{};
 
-    // QSPI ADC channels (exact ring mapping from $1222DA / $10B88A / $128316):
-    //   slot 0 (ch 7) = Pitch Stick (0x0080 center)
-    //   slot 1 (ch 0) = Master Level potentiometer (0x00E8 = ~90% volume)
-    //   slot 2 (ch 1) = ARP Rate analog pot
-    //   slot 3 (ch 2) = Glide Rate analog pot
-    //   slot 4 (ch 3) = Unison Amt analog pot
-    //   slot 5 (ch 4) = Mod Wheel
-    //   slot 6 (ch 5) = Control Pedal
-    //   slot 7 (ch 6) = Aftertouch
+    // QSPI ADC channels (verified via OS v1.20 $1222DA / $10B88A / $12830E & MIDI UART TX):
+    //   slot 0 = Pitch Stick (0x0080 center)
+    //   slot 1 = Master Level potentiometer (0x00E8 = ~90% volume)
+    //   slot 2 = ARP Rate analog pot
+    //   slot 3 = Glide Rate analog pot
+    //   slot 4 = Unison Amt analog pot
+    //   slot 5 = Channel Aftertouch (active-LOW FSR: 0x00FF = released, 0x0040 = full pressure)
+    //   slot 6 = Control Pedal (gated by SIM Port E bit 3 plug-detect)
+    //   slot 7 = Stone Mod Wheel (0x0000..0x00FF -> CC 1 0..127)
     qsm.qspiRx.fill(0);
     qsm.qspiRx[0] = 0x0080u; // Pitch Stick centered
     qsm.qspiRx[1] = 0x00E8u; // Master Level ~90%
     qsm.qspiRx[2] = 0x0060u; // ARP Rate mid
     qsm.qspiRx[3] = 0x0028u; // Glide Rate subtle
     qsm.qspiRx[4] = 0x0040u; // Unison Amt moderate
+    qsm.qspiRx[5] = 0x00FFu; // Active-low Aftertouch released
 
     panelEncMux = 0;
     panelBtnMux8 = 0;
@@ -513,6 +512,9 @@ void Nl3Board::reset(bool formatEmptyFlash) {
     encPending.fill(0);
     dialPhase = 0;
     dialPending = 0;
+    dialCentered = false;
+    encStepDivider = 0;
+    dialStepDivider = 0;
     buttonPressed.fill(false);
     midiInFifo.clear();
     midiOutFifo.clear();
@@ -912,47 +914,62 @@ uint8_t Nl3Board::readButtonByte() const {
     //   0xB0 -> $13B83A = buttons 56..63 (bits 7..1)
     //   0xD0 -> $13B83B = buttons 48..55 (bits 7..1)
     //   0xE0 -> $13B83C = buttons 72..79 (bits 7..1)
-    static constexpr uint8_t kGrayCw[4] = { 0, 2, 3, 1 };
+    // Clockwise Master Rotary Dial Gray sequence on $0FF0F7 bits 1..0 ($1011B2 / $121D4C)
+    static constexpr uint8_t kDialGrayCw[4] = { 0, 1, 3, 2 };
     uint8_t out = 0xFFu; // active-LOW buttons: 1 = released
     uint8_t mux = panelBtnMux9 & 0xF0u;
 
     int base = -1;
-    if (mux == 0x70u)      base = 32;
-    else if (mux == 0xB0u) base = 56;
-    else if (mux == 0xD0u) base = 48;
-    else if (mux == 0xE0u) base = 72;
+    if (mux == 0x70u) base = 32;
+    if (mux == 0xB0u) base = 56;
+    if (mux == 0xD0u) base = 48;
+    if (mux == 0xE0u) base = 72;
 
     if (base >= 0) {
-        for (int b = 0; b < 8; ++b) {
+        int b = 0;
+        while (b < 8) {
             if (buttonPressed[size_t(base + b)]) out &= static_cast<uint8_t>(~(1u << b));
+            ++b;
         }
     }
     // Always place Master Rotary Dial quadrature bits in bits 1..0 when read by $1011B2 (after Pass 5, mux == 0x70)
     if (mux == 0x70u) {
-        out = static_cast<uint8_t>((out & 0xFCu) | (kGrayCw[dialPhase & 3u] & 0x03u));
+        out = static_cast<uint8_t>((out & 0xFCu) | (kDialGrayCw[dialPhase & 3u] & 0x03u));
     }
     return out;
 }
 
 void Nl3Board::advanceEncodersOnPit() {
-    // Advance one quadrature step every 2 PIT ticks (~2048 Hz) so the OS encoder decoder
-    // ($12204A) sees crisp 1-step Gray transitions without ever hitting the 0x80 skipped-step error!
+    // Pace Master Rotary Dial at 12 PIT ticks (~2.9 ms/transition) so single detents do not trigger
+    // OS v1.20 high-speed dial acceleration ($121DC0).
+    if (++dialStepDivider >= 12u) {
+        dialStepDivider = 0;
+        const int32_t pending = dialPending;
+        if (pending > 0) {
+            dialPhase = static_cast<uint8_t>((dialPhase + 1u) & 3u);
+            --dialPending;
+        }
+        if (pending < 0) {
+            dialPhase = static_cast<uint8_t>((dialPhase - 1u) & 3u);
+            ++dialPending;
+        }
+    }
+    // Advance one encoder quadrature step every 2 PIT ticks (~2048 Hz) so the OS encoder decoder
+    // ($12204A) sees crisp 1-step Gray transitions without ever hitting the 0x80 skipped-step error.
     if ((++encStepDivider & 1u) != 0) return;
-    for (size_t i = 0; i < encPending.size(); ++i) {
+    size_t i = 0;
+    while (i < encPending.size()) {
         if (encPending[i] > 0) {
             encPhase[i] = static_cast<uint8_t>((encPhase[i] + 1u) & 3u);
             --encPending[i];
-        } else if (encPending[i] < 0) {
+            ++i;
+            continue;
+        }
+        if (encPending[i] < 0) {
             encPhase[i] = static_cast<uint8_t>((encPhase[i] - 1u) & 3u);
             ++encPending[i];
         }
-    }
-    if (dialPending > 0) {
-        dialPhase = static_cast<uint8_t>((dialPhase + 1u) & 3u);
-        --dialPending;
-    } else if (dialPending < 0) {
-        dialPhase = static_cast<uint8_t>((dialPhase - 1u) & 3u);
-        ++dialPending;
+        ++i;
     }
 }
 
@@ -970,7 +987,11 @@ void Nl3Board::turnEncoder(int encoderIndex, int steps) {
 }
 
 void Nl3Board::turnDial(int steps) {
-    dialPending += steps;
+    if (steps == 0) return;
+    // OS v1.20 Master Dial ($121DC0) uses 4 Gray transitions per detent, with +2 centering offset from boot 0.
+    const int centerOffset = dialCentered ? 0 : 2;
+    dialCentered = true;
+    dialPending += steps * 4 + centerOffset;
 }
 
 void Nl3Board::setPitchStick(float normMinus1To1) {
@@ -1000,7 +1021,7 @@ void Nl3Board::setUnisonAmt(float norm0To1) {
 
 void Nl3Board::setModWheel(float norm0To1) {
     float c = std::clamp(norm0To1, 0.0f, 1.0f);
-    qsm.qspiRx[5] = static_cast<uint16_t>(std::lround(c * 255.0f));
+    qsm.qspiRx[7] = static_cast<uint16_t>(std::lround(c * 255.0f));
 }
 
 void Nl3Board::setControlPedal(float norm0To1) {
@@ -1011,7 +1032,8 @@ void Nl3Board::setControlPedal(float norm0To1) {
 
 void Nl3Board::setAftertouch(float norm0To1) {
     float c = std::clamp(norm0To1, 0.0f, 1.0f);
-    qsm.qspiRx[7] = static_cast<uint16_t>(std::lround(c * 255.0f));
+    // Hardware keybed FSR aftertouch strip on slot 5 is active-LOW (0xFF = released, 0x40 = full pressure).
+    qsm.qspiRx[5] = static_cast<uint16_t>(std::lround(255.0f - c * 191.0f));
 }
 
 void Nl3Board::setSustainPedal(bool pressed) {
@@ -1821,13 +1843,22 @@ void Nl3Board::captureSnapshotPod(UiSnapshotPod& snap) const noexcept {
         std::snprintf(snap.romVersion, sizeof(snap.romVersion), "OS v%d.%02d",
                       rom.versionMajor, rom.versionMinor);
     }
-    for (int i = 0; i < 16; ++i) {
+    static constexpr char kCustomCgram[8] = { 'g', 'p', 'q', 'y', 'j', ' ', ' ', ' ' };
+    int i = 0;
+    while (i < 16) {
         const uint8_t c0 = lcd.ddram[size_t(i)];
         const uint8_t c1 = lcd.ddram[size_t(40 + i)];
         snap.lcdRaw0[size_t(i)] = c0;
         snap.lcdRaw1[size_t(i)] = c1;
-        snap.lcdRow0[i] = (c0 >= 0x20 && c0 < 0x7F) ? static_cast<char>(c0) : ' ';
-        snap.lcdRow1[i] = (c1 >= 0x20 && c1 < 0x7F) ? static_cast<char>(c1) : ' ';
+        char ch0 = ' ';
+        if (c0 >= 0x20u && c0 < 0x7Fu) ch0 = static_cast<char>(c0);
+        if (c0 < 16u) ch0 = kCustomCgram[c0 & 7u];
+        char ch1 = ' ';
+        if (c1 >= 0x20u && c1 < 0x7Fu) ch1 = static_cast<char>(c1);
+        if (c1 < 16u) ch1 = kCustomCgram[c1 & 7u];
+        snap.lcdRow0[i] = ch0;
+        snap.lcdRow1[i] = ch1;
+        ++i;
     }
     snap.lcdRow0[16] = '\0';
     snap.lcdRow1[16] = '\0';
@@ -1879,6 +1910,136 @@ void Nl3Board::captureSnapshotPod(UiSnapshotPod& snap) const noexcept {
         snap.scopeL[i] = scopeL[idx];
         snap.scopeR[i] = scopeR[idx];
     }
+}
+
+bool Nl3Board::isUserFlashEmpty() const noexcept {
+    if (flash.size() < kFlashSize) return true;
+    return std::all_of(flash.begin() + 0x50000, flash.end(),
+                       [](uint8_t b) { return b == 0xFFu; });
+}
+
+namespace {
+
+constexpr size_t kNl3FlashUserOffset = 0x50000u;
+constexpr size_t kNl3FlashPageSize   = 256u;
+constexpr size_t kNl3SysexFrameBytes = 261u;
+
+const uint8_t* findNl3FlashRecordPage(const std::vector<uint8_t>& flash, uint16_t recId) noexcept {
+    if (flash.size() < Nl3Board::kFlashSize) return nullptr;
+    const uint8_t hi = static_cast<uint8_t>((recId >> 8) & 0xFFu);
+    const uint8_t lo = static_cast<uint8_t>(recId & 0xFFu);
+    size_t off = kNl3FlashUserOffset;
+    while (off + kNl3FlashPageSize <= flash.size()) {
+        if (flash[off] == hi && flash[off + 1] == lo && flash[off + 2] == 0x00u && flash[off + 3] == 0x00u)
+            return flash.data() + off;
+        off += kNl3FlashPageSize;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+bool Nl3Board::encodeFlashProgramRecord(int bank0to7, int prog0to127, const uint8_t* syx261, uint8_t out256[256]) noexcept {
+    if (syx261 == nullptr || bank0to7 < 0 || bank0to7 > 7 || prog0to127 < 0 || prog0to127 > 127)
+        return false;
+    if (syx261[0] != 0xF0u || syx261[1] != 0x33u || syx261[3] != 0x09u || syx261[260] != 0xF7u)
+        return false;
+
+    const uint16_t recId = static_cast<uint16_t>(1 + bank0to7 * 128 + prog0to127);
+    std::memset(out256, 0xFF, kNl3FlashPageSize);
+    std::memset(out256, 0x00, 28);
+    out256[0] = static_cast<uint8_t>((recId >> 8) & 0xFFu);
+    out256[1] = static_cast<uint8_t>(recId & 0xFFu);
+
+    int ni = 0;
+    while (ni < 16 && syx261[7 + ni] != 0u) {
+        out256[4 + ni] = syx261[7 + ni];
+        ++ni;
+    }
+
+    out256[24] = 0x00u;
+    out256[25] = 0xBFu;
+    out256[26] = 0x00u;
+    out256[27] = 0x01u;
+    std::memset(out256 + 28, 0x00, 190);
+
+    // Pack 190 8-bit payload bytes (1520 bits) MSB-first from 7-bit SysEx bytes syx261[41..258] ($11E9F4).
+    int bit = 0;
+    while (bit < 190 * 8) {
+        const int srcByte = 41 + (bit / 7);
+        const int srcBit  = 6 - (bit % 7);
+        if ((syx261[srcByte] >> srcBit) & 1u)
+            out256[28 + (bit >> 3)] |= static_cast<uint8_t>(1u << (7 - (bit & 7)));
+        ++bit;
+    }
+
+    uint8_t csum = 0;
+    int ci = 28;
+    while (ci < 218) {
+        csum = static_cast<uint8_t>(csum + out256[ci]);
+        ++ci;
+    }
+    out256[218] = csum;
+    return true;
+}
+
+bool Nl3Board::installFlashProgramBank(int bank0to7, const uint8_t* syxFrames, size_t byteSize) {
+    if (flash.size() < kFlashSize || syxFrames == nullptr || bank0to7 < 0 || bank0to7 > 7)
+        return false;
+    const size_t numFrames = std::min<size_t>(128u, byteSize / kNl3SysexFrameBytes);
+    if (numFrames == 0) return false;
+
+    size_t freeScanOff = kNl3FlashUserOffset;
+    bool wroteAny = false;
+    size_t p = 0;
+    while (p < numFrames) {
+        uint8_t rec[kNl3FlashPageSize];
+        if (encodeFlashProgramRecord(bank0to7, static_cast<int>(p), syxFrames + p * kNl3SysexFrameBytes, rec)) {
+            const uint16_t recId = static_cast<uint16_t>(1 + bank0to7 * 128 + static_cast<int>(p));
+            uint8_t* dst = const_cast<uint8_t*>(findNl3FlashRecordPage(flash, recId));
+            while (dst == nullptr && freeScanOff + kNl3FlashPageSize <= flash.size()) {
+                const bool emptyPage = std::all_of(
+                    flash.begin() + static_cast<std::ptrdiff_t>(freeScanOff),
+                    flash.begin() + static_cast<std::ptrdiff_t>(freeScanOff + kNl3FlashPageSize),
+                    [](uint8_t b) { return b == 0xFFu; });
+                if (emptyPage)
+                    dst = flash.data() + freeScanOff;
+                freeScanOff += kNl3FlashPageSize;
+            }
+            if (dst != nullptr) {
+                std::memcpy(dst, rec, kNl3FlashPageSize);
+                wroteAny = true;
+            }
+        }
+        ++p;
+    }
+    return wroteAny;
+}
+
+bool Nl3Board::matchesFlashProgramSyx(int bank0to7, int prog0to127, const uint8_t* syx261) const noexcept {
+    uint8_t expected[kNl3FlashPageSize];
+    if (!encodeFlashProgramRecord(bank0to7, prog0to127, syx261, expected))
+        return false;
+    const uint16_t recId = static_cast<uint16_t>(1 + bank0to7 * 128 + prog0to127);
+    const uint8_t* page = findNl3FlashRecordPage(flash, recId);
+    return page != nullptr && std::memcmp(page, expected, kNl3FlashPageSize) == 0;
+}
+
+std::string Nl3Board::readFlashProgramName(int bank0to7, int prog0to127) const {
+    if (bank0to7 < 0 || bank0to7 > 7 || prog0to127 < 0 || prog0to127 > 127)
+        return {};
+    const uint16_t recId = static_cast<uint16_t>(1 + bank0to7 * 128 + prog0to127);
+    const uint8_t* page = findNl3FlashRecordPage(flash, recId);
+    if (page == nullptr) return {};
+    std::string out;
+    int i = 0;
+    while (i < 16 && page[4 + i] != 0u) {
+        const uint8_t ch = page[4 + i];
+        out.push_back((ch >= 0x20u && ch <= 0x7Eu) ? static_cast<char>(ch) : ' ');
+        ++i;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
 }
 
 std::vector<uint8_t> Nl3Board::getUserFlash() const {

@@ -414,6 +414,11 @@ public:
     void captureSnapshotPod(UiSnapshotPod& snap) const noexcept;
 
     // Persistence of user Flash ($350000..$3FFFFF, 704 KB) and live SRAM ($100000..$13FFFF, 256 KB)
+    static bool encodeFlashProgramRecord(int bank0to7, int prog0to127, const uint8_t* syx261, uint8_t out256[256]) noexcept;
+    bool isUserFlashEmpty() const noexcept;
+    bool installFlashProgramBank(int bank0to7, const uint8_t* syxFrames, size_t byteSize);
+    bool matchesFlashProgramSyx(int bank0to7, int prog0to127, const uint8_t* syx261) const noexcept;
+    std::string readFlashProgramName(int bank0to7, int prog0to127) const;
     std::vector<uint8_t> getUserFlash() const;
     void copyUserFlashTo(std::vector<uint8_t>& dst) const noexcept;
     void setUserFlash(const std::vector<uint8_t>& data);
@@ -488,7 +493,9 @@ private:
     std::array<int32_t, 32> encPending{};
     uint8_t  dialPhase = 0;
     int32_t  dialPending = 0;
+    bool     dialCentered = false;
     uint32_t encStepDivider = 0;
+    uint32_t dialStepDivider = 0;
 
     // Button press bitmap (9 bytes = 72 hardware switch positions, active-LOW in matrix!)
     std::array<bool, 80> buttonPressed{};

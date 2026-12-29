@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <juce_core/juce_core.h>
+#include "Nl3Presets.h"
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
 
@@ -1171,6 +1173,204 @@ void testHardwareCalibrationParity() {
     }
 }
 
+struct ParamGestureSpy final : juce::AudioProcessorParameter::Listener {
+    int begins = 0;
+    int ends = 0;
+    void parameterValueChanged(int, float) override {}
+    void parameterGestureChanged(int, bool gestureIsStarting) override {
+        if (gestureIsStarting) {
+            ++begins;
+            return;
+        }
+        ++ends;
+    }
+};
+
+void testModWheelAndFrontPanelNavigator() {
+    std::cout << "\n=== UI Mod Wheel QSPI Routing & Front-Panel Patch Navigator / Dial Sync ===\n";
+    uint8_t flashRec[256]{};
+    const auto* bank0Bytes = reinterpret_cast<const uint8_t*>(nl3presets::Alan_M_NL3_rev3_syx);
+    CHECK(nl3::Nl3Board::encodeFlashProgramRecord(0, 0, bank0Bytes, flashRec)
+              && flashRec[0] == 0x00u && flashRec[1] == 0x01u
+              && flashRec[24] == 0x00u && flashRec[25] == 0xBFu
+              && !nl3::Nl3Board::encodeFlashProgramRecord(8, 0, bank0Bytes, flashRec),
+          "Nl3Board::encodeFlashProgramRecord packs 256-byte OS v1.20 Flash page and rejects out-of-range bank");
+
+    OpenNl3Processor proc;
+    proc.setPlayConfigDetails(0, 2, 48000.0, 256);
+    proc.prepareToPlay(48000.0, 256);
+    if (!proc.getUiState().hw.romLoaded) {
+        std::cout << "[SKIP] ROM not loaded for Mod Wheel & Navigator hardware test.\n";
+        return;
+    }
+
+    nl3ui::Nl3Panel panel(proc);
+    panel.setBounds(0, 0, nl3ui::Nl3Panel::kLogicalW, nl3ui::Nl3Panel::kLogicalHBase);
+    const auto leftMods = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+
+    auto measureHfAndCollectMidi = [&](int numBlocks, bool& sawCc1Max, bool& sawAftertouch) {
+        juce::AudioBuffer<float> buf(2, 256);
+        double diffSq = 0.0;
+        int totalSamples = 0;
+        int blk = 0;
+        while (blk < numBlocks) {
+            buf.clear();
+            juce::MidiBuffer midiOut;
+            proc.processBlock(buf, midiOut);
+            std::for_each(midiOut.begin(), midiOut.end(), [&](const auto& meta) {
+                const auto msg = meta.getMessage();
+                if (msg.isController() && msg.getControllerNumber() == 1 && msg.getControllerValue() >= 125)
+                    sawCc1Max = true;
+                if (msg.isChannelPressure())
+                    sawAftertouch = true;
+            });
+            if (blk >= numBlocks / 2) {
+                const float* ch0 = buf.getReadPointer(0);
+                int s = 1;
+                while (s < 256) {
+                    const double d = static_cast<double>(ch0[s]) - static_cast<double>(ch0[s - 1]);
+                    diffSq += d * d;
+                    ++totalSamples;
+                    ++s;
+                }
+            }
+            ++blk;
+        }
+        if (totalSamples <= 0) return 0.0;
+        return std::sqrt(diffSq / static_cast<double>(totalSamples));
+    };
+
+    // 1. Dragging the UI Stone Mod Wheel drives QSPI slot 7 (CC 1 + BA Andy Moor Wheel Morph), not Aftertouch
+    ParamGestureSpy modSpy;
+    auto* modParam = proc.apvts().getParameter("modWheel");
+    if (modParam != nullptr) modParam->addListener(&modSpy);
+
+    juce::MidiBuffer noteMidi;
+    noteMidi.addEvent(juce::MidiMessage::noteOn(1, 36, juce::uint8(100)), 0);
+    juce::AudioBuffer<float> warmBuf(2, 256);
+    warmBuf.clear();
+    proc.processBlock(warmBuf, noteMidi);
+
+    bool sawCc1 = false;
+    bool sawAt = false;
+    const double hfWheelDown = measureHfAndCollectMidi(24, sawCc1, sawAt);
+
+    const juce::Point<float> modBottomPos{ 202.0f, 905.0f };
+    const juce::Point<float> modTopPos{ 202.0f, 811.0f };
+    panel.mouseDown(makeMouseEvent(panel, modBottomPos, leftMods));
+    panel.mouseDrag(makeMouseEvent(panel, modTopPos, leftMods));
+    panel.mouseUp(makeMouseEvent(panel, modTopPos, leftMods));
+
+    sawCc1 = false;
+    sawAt = false;
+    const double hfWheelUp = measureHfAndCollectMidi(24, sawCc1, sawAt);
+
+    panel.mouseDown(makeMouseEvent(panel, modBottomPos, leftMods));
+    panel.mouseUp(makeMouseEvent(panel, modBottomPos, leftMods));
+    bool dummyCc1 = false;
+    bool dummyAt = false;
+    const double hfWheelReturned = measureHfAndCollectMidi(24, dummyCc1, dummyAt);
+
+    if (modParam != nullptr) modParam->removeListener(&modSpy);
+
+    noteMidi.clear();
+    noteMidi.addEvent(juce::MidiMessage::noteOff(1, 36), 0);
+    warmBuf.clear();
+    proc.processBlock(warmBuf, noteMidi);
+
+    CHECK(modSpy.begins == 2 && modSpy.ends == 2,
+          "Nl3Panel Stone Mod Wheel drag pairs beginChangeGesture / endChangeGesture 1:1");
+    CHECK(sawCc1 && !sawAt,
+          "Nl3Panel Stone Mod Wheel drag emits CC 1 = 127 on MIDI Out without spurious Channel Aftertouch");
+    CHECK(hfWheelDown > 1e-4 && hfWheelUp > hfWheelDown * 3.0 && hfWheelReturned < hfWheelDown * 1.35,
+          "Nl3Panel Stone Mod Wheel drag opens and closes BA Andy Moor DSP56362 filter morph (>3x HF)");
+
+    // 2. Front-panel 4-way Navigator (<, >, ^, v) and Master Dial load real programs from Flash & sync wrapper
+    auto clickHwButton = [&](int hwBtnId) {
+        const auto rect = panel.buttonBoundsForHwId(hwBtnId);
+        const auto center = rect.getCentre();
+        panel.mouseDown(makeMouseEvent(panel, center, leftMods));
+        pumpAudio(proc, 8);
+        panel.mouseUp(makeMouseEvent(panel, center, leftMods));
+        pumpAudio(proc, 68);
+    };
+
+    clickHwButton(nl3::hw::BTN_NAV_RIGHT);
+    const auto stNavRight = proc.getUiState();
+    const juce::String lcdAfterRight(stNavRight.hw.lcdRow1);
+    CHECK(!lcdAfterRight.containsIgnoreCase("Empty")
+              && lcdAfterRight.contains("Anjunadeep 1")
+              && proc.getCurrentProgram() == 1
+              && proc.getProgramName(proc.getCurrentProgram()) == "BA Anjunadeep 1",
+          "Front-panel Navigator '>' advances 1:1 -> 1:2 'BA Anjunadeep 1' and syncs wrapper program");
+
+    // Master Dial mouse-wheel +1 CW -> 1:3 'BA Anjunadeep 2', then -1 CCW -> 1:2 'BA Anjunadeep 1'
+    juce::MouseWheelDetails wheelUp{};
+    wheelUp.deltaY = 0.25f;
+    panel.mouseWheelMove(makeMouseEvent(panel, { 1142.0f, 215.0f }), wheelUp);
+    pumpAudio(proc, 68);
+    const auto stDialCw = proc.getUiState();
+    CHECK(juce::String(stDialCw.hw.lcdRow1).contains("Anjunadeep 2")
+              && proc.getCurrentProgram() == 2
+              && proc.getProgramName(proc.getCurrentProgram()) == "BA Anjunadeep 2",
+          "Master Program Dial CW scroll advances 1:2 -> 1:3 'BA Anjunadeep 2' and syncs wrapper");
+
+    juce::MouseWheelDetails wheelDown{};
+    wheelDown.deltaY = -0.25f;
+    panel.mouseWheelMove(makeMouseEvent(panel, { 1142.0f, 215.0f }), wheelDown);
+    pumpAudio(proc, 68);
+    CHECK(juce::String(proc.getUiState().hw.lcdRow1).contains("Anjunadeep 1")
+              && proc.getCurrentProgram() == 1,
+          "Master Program Dial CCW scroll steps 1:3 -> 1:2 'BA Anjunadeep 1' in 1:1 parity");
+
+    // Navigator '^' switches Bank 1 -> Bank 2 ('Alan M: NL2 for NL3') and syncs wrapper bank/program
+    clickHwButton(nl3::hw::BTN_NAV_UP);
+    const auto stBank2 = proc.getUiState();
+    CHECK(juce::String(stBank2.hw.lcdRow0).startsWith("2:")
+              && juce::String(stBank2.hw.lcdRow1).contains("BA Bass")
+              && proc.getProgramName(proc.getCurrentProgram()).startsWith("BA Bass"),
+          "Front-panel Navigator '^' switches to Bank 2 ('Alan M: NL2 for NL3') and syncs wrapper");
+
+    // Navigator 'v' returns Bank 2 -> Bank 1, then wrapper setCurrentProgram(5) syncs hardware LCD pointer to 1:6
+    clickHwButton(nl3::hw::BTN_NAV_DOWN);
+    proc.setCurrentProgram(5);
+    pumpAudio(proc, 24);
+    CHECK(juce::String(proc.getUiState().hw.lcdRow0).startsWith("1:6")
+              && juce::String(proc.getUiState().hw.lcdRow1).contains("BA DysonX"),
+          "Wrapper setCurrentProgram(5) moves hardware LCD pointer to 1:6 'BA DysonX'");
+
+    clickHwButton(nl3::hw::BTN_NAV_RIGHT);
+    CHECK(juce::String(proc.getUiState().hw.lcdRow0).startsWith("1:7")
+              && proc.getCurrentProgram() == 6
+              && proc.getProgramName(proc.getCurrentProgram()) == "BA Eat Bass",
+          "Front-panel Navigator '>' continues from wrapper-selected 1:6 -> 1:7 'BA Eat Bass'");
+
+    // 3. Restoring a v1.5.0 state blob whose userFlashGz was all 0xFF preserves populated Flash for Navigator
+    juce::MemoryBlock curState;
+    proc.setCurrentProgram(0);
+    pumpAudio(proc, 24);
+    proc.getStateInformation(curState);
+    auto v150Tree = juce::ValueTree::readFromData(curState.getData(), curState.getSize());
+    juce::MemoryOutputStream emptyFlashGz;
+    {
+        std::vector<uint8_t> erased(nl3::Nl3Board::kFlashSize - 0x50000u, 0xFFu);
+        juce::GZIPCompressorOutputStream gz(emptyFlashGz, 5);
+        gz.write(erased.data(), erased.size());
+    }
+    v150Tree.setProperty("userFlashGz", juce::var(emptyFlashGz.getData(), emptyFlashGz.getDataSize()), nullptr);
+    juce::MemoryBlock v150Blob;
+    {
+        juce::MemoryOutputStream mos(v150Blob, false);
+        v150Tree.writeToStream(mos);
+    }
+    proc.setStateInformation(v150Blob.getData(), static_cast<int>(v150Blob.getSize()));
+    pumpAudio(proc, 16);
+    clickHwButton(nl3::hw::BTN_NAV_RIGHT);
+    CHECK(juce::String(proc.getUiState().hw.lcdRow1).contains("Anjunadeep 1")
+              && proc.getCurrentProgram() == 1,
+          "Restoring legacy v1.5.0 all-0xFF userFlashGz preserves populated Flash for front-panel Navigator");
+}
+
 } // namespace
 
 int main() {
@@ -1186,6 +1386,7 @@ int main() {
     testEditorQwertyLifecycleAndAspect();
     testUiBashRegressions();
     testHardwareCalibrationParity();
+    testModWheelAndFrontPanelNavigator();
 
     std::cout << "\n=== UI Summary: " << (gFailures == 0 ? "ALL PASSED" : "FAILED")
               << " (" << gFailures << " failure(s)) ===\n";

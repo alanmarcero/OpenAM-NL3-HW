@@ -314,6 +314,7 @@ private:
     std::array<bool, 128> heldNotes_{};
     std::array<uint64_t, 16> activeNotesChLo_{};
     std::array<uint64_t, 16> activeNotesChHi_{};
+    std::array<uint8_t, 16>  midiOutBank_{};
     std::array<int, 80>   buttonHoldSamples_{};
     std::array<bool, 80>  buttonPendingRelease_{};
     double hostSampleRate_ = 48000.0;
@@ -367,6 +368,7 @@ private:
     std::atomic<int> currentProgram_{ 0 };
     std::atomic<int> activeSlot_{ 0 };
     std::atomic<bool> patchDirty_{ false };
+    std::atomic<bool> hostProgramNotifyPending_{ false };
     std::atomic<int> savedEditorW_{ 0 };
     std::atomic<int> savedEditorH_{ 0 };
     bool stateRestored_ = false;

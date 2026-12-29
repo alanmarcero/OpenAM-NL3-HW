@@ -42,9 +42,9 @@ Logical ADC channels are rotated by 1 slot inside QSPI RX RAM (`$1222DA`):
 | `qspiRx[2]` (`$FFFD04`) | Ch 1 | ARP Rate potentiometer |
 | `qspiRx[3]` (`$FFFD06`) | Ch 2 | Glide Rate potentiometer |
 | `qspiRx[4]` (`$FFFD08`) | Ch 3 | Unison Amount potentiometer |
-| `qspiRx[5]` (`$FFFD0A`) | Ch 4 | Stone Mod Wheel |
+| `qspiRx[5]` (`$FFFD0A`) | Ch 4 | Channel Aftertouch (active-LOW FSR: `0x00FF` released, `0x0040` full pressure) |
 | `qspiRx[6]` (`$FFFD0C`) | Ch 5 | Control Pedal (gated by SIM Port E `$FFFA11` bit 3 plug-detect) |
-| `qspiRx[7]` (`$FFFD0E`) | Ch 6 | Channel Aftertouch |
+| `qspiRx[7]` (`$FFFD0E`) | Ch 6 | Stone Mod Wheel (`0x0000–0x00FF` → `CC 1`) |
 
 ## 4. ROM Packaging Format (`Lead 3 OS v1.20`)
 

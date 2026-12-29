@@ -1,5 +1,9 @@
 # OpenAM-NL3-HW changes
 
+## 1.5.1
+- Fixed QSPI ADC channel routing between the front-panel Stone Mod Wheel (`qspiRx[7]` -> `CC 1`) and the active-low keybed Aftertouch sensor (`qspiRx[5]`), and paired host automation gestures on UI Mod Wheel drags and scroll events.
+- Pre-populated blank emulated Intel 28F008 user Flash (`$350000`) with the 256 bundled programs across Hardware Banks 1 and 2 (`Alan M: NL3 rev3` at `1:1-1:128` and `Alan M: NL2 for NL3` at `2:1-2:128`), calibrated the Master Program / Data Dial quadrature direction and PIT detent pacing, and added bidirectional Bank/Program synchronization between the front-panel Navigator/Dial and the plugin wrapper.
+
 ## 1.5.0
 - Added a whole-program `x86_64` native JIT compiler for all six `DSP56362` chips (`P:$0000-$1FFF`) with a process-wide refcounted W^X executable cache, compile-time `M0-M7` linear/modulo AGU specialization, dead `SR_L` and CCR liveness elimination, and `DSP0` idle-loop skipping.
 - Added causal block-batched 5-worker `SharedDspPool` TDM wavefront scheduling with Windows MMCSS `"Pro Audio"` worker priority and direct-SRAM `MC68331` batch stepping, cutting 64-sample / 48 kHz ASIO CPU load from `68-125%` down to `~13.1%` idle and `~15.6-16.8%` median across `1-24` voices with `0` samples of added latency and 100% bit-exact float32 audio output.

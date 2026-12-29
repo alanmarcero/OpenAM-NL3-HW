@@ -16,7 +16,7 @@ Both plugins model the Lead 3 (OS v1.20) and ship with the same 256 programs (`B
 
 ### Architecture, CPU, and DAW workflow
 
-| Dimension | `OpenAM-NL3-HW` (`v1.5.0`, Hardware Emulator) | `OpenAM-NL3` (`v0.3.8`, Clean-Room Engine) |
+| Dimension | `OpenAM-NL3-HW` (`v1.5.1`, Hardware Emulator) | `OpenAM-NL3` (`v0.3.8`, Clean-Room Engine) |
 |---|---|---|
 | Synthesis engine | Unmodified OS v1.20 firmware running on emulated `MC68331` (25.17 MHz) + 6x `DSP56362` (24-bit fixed-point / 56-bit MAC) + ESAI TDM + 18-bit DAC stage | Clean-room C++17 floating-point VA / 4-op FM engine (`Standard 1x` and `HQ 2x` oversampling), calibrated against physical OS v1.20 hardware |
 | Firmware ROM required | Yes (user-supplied `Lead 3 OS v1.20` image; silent until loaded) | No (all 256 Alan Marcero programs work out of the box) |
@@ -39,7 +39,7 @@ Both plugins model the Lead 3 (OS v1.20) and ship with the same 256 programs (`B
 
 Both plugins were measured against 44.1 kHz / 24-bit captures of a physical Lead 3 running OS v1.20 (`CC 16` front-panel Unison chorus forced off everywhere so deterministic synthesis and true `1-24` voice `Chord Memory / Stack` are compared cleanly). The `0-100` match score combines spectral RMSE, STFT log-spectral distance, amplitude envelope RMSE, relative level, spectral centroid, and pitch tracking (free-running oscillator and LFO phases across separate takes naturally bound multi-oscillator patch scores below `100`):
 
-| Hardware Benchmark Suite | Cases | `OpenAM-NL3-HW` (`v1.5.0`) Mean / Median (`>=70` / `<50`) | `OpenAM-NL3` (`v0.3.8`) Mean / Median (`>=70` / `<50`) | Key takeaway |
+| Hardware Benchmark Suite | Cases | `OpenAM-NL3-HW` (`v1.5.1`) Mean / Median (`>=70` / `<50`) | `OpenAM-NL3` (`v0.3.8`) Mean / Median (`>=70` / `<50`) | Key takeaway |
 |---|---:|---:|---:|---|
 | `nl3_filters` (all 12 modes, `Classic`, `Dist LP`, `Multi`, `KBT`) | 93 | **89.9 / 91.1** (`87` / `0`) | 48.4 / 46.3 (`25` / `53`) | `NL3-HW` matches every 24-bit fixed-point filter topology (`0.00-0.03 dB` band bias, `0` cases `< 50`); clean-room diverges at high-resonance self-oscillation, `Dist LP` high-Q drive, `Multi Notch`, and `KBT` extremes. |
 | `nl3_osc_sync_fm` (Hard Sync, Synced Noise, 2/4-op FM, 6 `OscMod` modes) | 86 | **82.4 / 89.1** (`68` / `8`) | 46.2 / 39.8 (`19` / `53`) | `NL3-HW` executes exact DSP56362 4-op FM feedback, Hard Sync harmonics, `OscMod DM`, `DIST`, and Filter FM; nonlinear/FM edge cases remain C++ approximations in clean-room. |
@@ -77,7 +77,7 @@ You can also click **Load ROM** in the top bar or drag and drop a `.zip`, `.exe`
 
 ## Bundled patch banks
 
-OpenAM-NL3-HW embeds two read-only native Lead 3 SysEx banks authored by Alan Marcero (256 programs total) at the top of the Patch Browser — **Alan M: NL3 rev3** (128 programs) and **Alan M: NL2 for NL3** (128 programs). **Alan M: NL3 rev3** is selected as the primary startup bank (slot 1, `BA Andy Moor`); once your Lead 3 OS v1.20 ROM is loaded, startup and patch selection stream the 261-byte dump into the active slot edit buffer without overwriting user Flash banks. See [presets/README.md](presets/README.md) for file sizes and SHA-256 checksums.
+OpenAM-NL3-HW embeds two read-only native Lead 3 SysEx banks authored by Alan Marcero (256 programs total) at the top of the Patch Browser — **Alan M: NL3 rev3** (128 programs) and **Alan M: NL2 for NL3** (128 programs). When user Flash (`$350000`) is blank, these two banks also pre-populate Hardware Flash Banks 1 and 2 (`1:1-1:128` and `2:1-2:128`) so the front-panel 4-way **Navigator**, **Program / Data Dial**, and wrapper patch selector stay synchronized in both directions, starting on `1:1 BA Andy Moor`. Custom user Flash backups remain intact. See [presets/README.md](presets/README.md) for file sizes and SHA-256 checksums.
 
 ## Emulated hardware architecture
 
@@ -101,7 +101,7 @@ Click **Silicon** in the top bar to open the collapsible Silicon Hardware Inspec
 
 - Drag vertically or scroll over any of the 26 infinite encoders (hold `Shift` for fine resolution) and the Master Program Dial; double-click analog pots or the Mod Wheel to reset.
 - Click on-panel **SHIFT** to latch (or use top-bar **Init Sound** / **Init FM** buttons) for hardware secondary functions (`Init`, `FM Init`, `Edit`, `Stack`, `Panic`, `Sync`, `KBT Off`, `Osc2Byp`, `Filt.Env`, `Clear`, `Paste`), and click any **MORPH ASSIGN** button (`VEL`, `KBD`, `A.T.`, `WHL`) to latch hardware morph mapping while dragging encoders.
-- On a fresh startup once booted, Slot A initializes and loads `BA Andy Moor` from **Alan M: NL3 rev3** into the active edit buffer (leaving hardware Flash banks untouched; press **Init Sound** or `Shift + Sound` anytime for a plain initialized sawtooth). Play via MIDI, the velocity-sensitive 49-key keybed (`C2-C6`), QWERTY (`Z-M` = C3-B3, `Q-I` = C4-C5), or the **Audition** chord toggle. Press `Esc` or **Panic** for All Notes Off.
+- On a fresh startup once booted, Hardware Flash Banks 1 and 2 hold **Alan M: NL3 rev3** (`1:1-1:128`) and **Alan M: NL2 for NL3** (`2:1-2:128`) with Slot A selected on `1:1 BA Andy Moor` (press **Init Sound** or `Shift + Sound` anytime for a plain initialized sawtooth). Play via MIDI, the velocity-sensitive 49-key keybed (`C2-C6`), QWERTY (`Z-M` = C3-B3, `Q-I` = C4-C5), or the **Audition** chord toggle. Press `Esc` or **Panic** for All Notes Off.
 - Click **Import .syx** (or drag and drop a `.syx` patch/bank) to load Lead 3 programs through the MC68331 MIDI UART.
 
 ## Building from source

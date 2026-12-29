@@ -847,6 +847,8 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
 
     if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
         dragKind_ = DragKind::ModWheel;
+        activeGestureParamId_ = "modWheel";
+        processor_.uiBeginParamGesture(activeGestureParamId_);
         const float norm = 1.0f - std::clamp((p.y - modWheelRect_.getY() - 16.0f) / (modWheelRect_.getHeight() - 32.0f), 0.0f, 1.0f);
         processor_.setModWheel(norm);
         state_.modWheel = norm;
@@ -946,16 +948,13 @@ void Nl3Panel::mouseDrag(const juce::MouseEvent& e) {
     }
 
     if (dragKind_ == DragKind::Dial) {
-        const float pxPerStep = fine ? 7.0f : 3.2f;
+        const float pxPerStep = fine ? 14.0f : 7.0f;
         dragAccum_ += (dy + dx * 0.5f);
         const int steps = static_cast<int>(std::trunc(dragAccum_ / pxPerStep));
         if (steps == 0) return;
         dragAccum_ -= float(steps) * pxPerStep;
-        const int stepDir = (steps > 0) ? 1 : -1;
-        const int transitions = steps + ((dialLastDir_ != 0 && stepDir != dialLastDir_) ? stepDir : 0);
-        dialLastDir_ = stepDir;
         dialAngle_ += float(steps) * 0.22f;
-        processor_.turnDial(transitions);
+        processor_.turnDial(steps);
         repaint();
         return;
     }
@@ -1020,10 +1019,8 @@ void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelD
         return;
     }
     if (p.getDistanceFrom(dialCenter_) <= kDialR + 6.0f) {
-        const int transitions = dir + ((dialLastDir_ != 0 && dir != dialLastDir_) ? dir : 0);
-        dialLastDir_ = dir;
         dialAngle_ += float(dir) * 0.30f;
-        processor_.turnDial(transitions);
+        processor_.turnDial(dir);
         repaint();
         return;
     }
@@ -1036,7 +1033,9 @@ void Nl3Panel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelD
     }
     if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
         const float next = std::clamp(state_.modWheel + float(dir) * 0.05f, 0.0f, 1.0f);
+        processor_.uiBeginParamGesture("modWheel");
         processor_.setModWheel(next);
+        processor_.uiEndParamGesture("modWheel");
         state_.modWheel = next;
         repaint();
     }
