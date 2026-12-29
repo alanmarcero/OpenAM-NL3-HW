@@ -4,7 +4,7 @@ Hardware-level emulator of the Lead 3 virtual-analog and FM performance synthesi
 
 Independent hardware preservation project: unaffiliated with or endorsed by any original hardware manufacturer.
 
-> **OpenAM-NL3-HW vs. OpenAM-NL3:** `OpenAM-NL3-HW` executes genuine Lead 3 OS v1.20 firmware on emulated MC68331 + 6x DSP56362 silicon for maximum hardware sound accuracy (requires your own OS v1.20 ROM), while its sibling [OpenAM-NL3](https://github.com/alanmarcero/OpenAM-NL3) ([downloads](https://github.com/alanmarcero/OpenAM-NL3-releases/releases/latest)) is a low-CPU clean-room C++ engine with a 576-voice polyphonic unison pool, 220 automatable parameters, and no ROM requirement. See [OpenAM-NL3-HW vs. OpenAM-NL3](#openam-nl3-hw-vs-openam-nl3) below for the full 778-case hardware benchmark and DAW performance breakdown.
+> **OpenAM-NL3-HW vs. OpenAM-NL3:** `OpenAM-NL3-HW` executes genuine Lead 3 OS v1.20 firmware on emulated MC68331 + 6x DSP56362 silicon for maximum hardware sound accuracy (requires your own OS v1.20 ROM), while its sibling [OpenAM-NL3](https://github.com/alanmarcero/OpenAM-NL3) ([downloads](https://github.com/alanmarcero/OpenAM-NL3/releases/latest)) is a low-CPU clean-room C++ engine with a 576-voice polyphonic unison pool, 220 automatable parameters, and no ROM requirement. See [OpenAM-NL3-HW vs. OpenAM-NL3](#openam-nl3-hw-vs-openam-nl3) below for the full 778-case hardware benchmark and DAW performance breakdown.
 
 ![OpenAM-NL3-HW front panel](docs/screenshots/preview.png)
 
