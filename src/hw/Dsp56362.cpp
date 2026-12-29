@@ -1,4 +1,5 @@
 #include "hw/Dsp56362.h"
+#include "hw/Dsp56362JitX64.h"
 
 #include <algorithm>
 #include <cmath>
@@ -90,10 +91,15 @@ inline int64_t roundAcc56(int64_t acc, uint32_t srFlags) {
 } // namespace
 
 Dsp56362::Dsp56362()
-    : pMem(kMemSize, 0), xMem(kMemSize, 0), yMem(kMemSize, 0), pCache(kMemSize) {
+    : pMem(kMemSize, 0), xMem(kMemSize, 0), yMem(kMemSize, 0), pCache(kMemSize),
+      jit_(std::make_unique<Dsp56362JitX64>()) {
     initSineRom();
     reset(0);
 }
+
+Dsp56362::~Dsp56362() = default;
+Dsp56362::Dsp56362(Dsp56362&&) noexcept = default;
+Dsp56362& Dsp56362::operator=(Dsp56362&&) noexcept = default;
 
 void Dsp56362::initSineRom() {
     constexpr double kTwoPi = 6.283185307179586476925286766559;
@@ -114,6 +120,8 @@ void Dsp56362::reset(int id) {
     r.fill(0);
     n.fill(0);
     m.fill(0xFFFFFFu); // Linear addressing on reset
+    mBaseMask.fill(0xFFFFFFFFu);
+    mModVal.fill(0u);
     pc  = 0;
     sr  = 0x000300u;
     omr = 0x000000u;
@@ -132,6 +140,7 @@ void Dsp56362::reset(int id) {
     xMem.assign(kMemSize, 0);
     yMem.assign(kMemSize, 0);
     pCache.assign(kMemSize, DecodedOp{});
+    if (jit_) jit_->invalidate();
     pCacheAnalyzed = false;
     pHandlersBound = false;
 
@@ -145,6 +154,7 @@ void Dsp56362::reset(int id) {
     lastUnknownOp = 0;
     runningMainLoop = false;
     waitingForFrame = false;
+    voiceSeenSinceSleep = true;
 }
 
 uint32_t Dsp56362::readP(uint32_t addr) const {
@@ -156,6 +166,7 @@ void Dsp56362::writeP(uint32_t addr, uint32_t val) {
     pMem[idx] = val & kMask24;
     pCache[idx].kind = DecKind::Uncompiled;
     pCache[idx].handler = nullptr;
+    if (jit_) jit_->invalidate();
     pCacheAnalyzed = false;
     pHandlersBound = false;
 }
@@ -532,7 +543,9 @@ NL3_COLD_ABI void Dsp56362::writeReg(uint8_t idx, uint32_t val) {
             n[idx - REG_N0] = val; break;
         case REG_M0: case REG_M1: case REG_M2: case REG_M3:
         case REG_M4: case REG_M5: case REG_M6: case REG_M7:
-            m[idx - REG_M0] = val; break;
+            m[idx - REG_M0] = val;
+            updateModCache(static_cast<uint8_t>(idx - REG_M0));
+            break;
         case REG_EP:  ep  = val; break;
         case REG_VBA: vba = val & 0xFFFF00u; break;
         case REG_SZ:  sz  = val; break;
@@ -2438,9 +2451,19 @@ NL3_COLD_ABI void Dsp56362::decodeSlot(uint32_t addr) {
             dec.aluMeta = dIdx;
             return;
         }
-        if (jjj == 1 && (kkk == 0 || kkk == 4)) {
+        if ((jjj == 1 && (kkk == 0 || kkk == 4)) || (jjj == 0 && kkk == 5)) {
             dec.aluKind = AluKind::AddSubAcc;
-            dec.aluMeta = static_cast<uint8_t>(dIdx | ((kkk == 4) ? 2u : 0u));
+            dec.aluMeta = static_cast<uint8_t>(dIdx | ((kkk != 0) ? 2u : 0u) | ((kkk == 5) ? 8u : 0u));
+            return;
+        }
+        if (jjj == 0 && kkk == 7) {
+            dec.aluKind = AluKind::Cmpm;
+            dec.aluMeta = dIdx;
+            return;
+        }
+        if (aluByte == 0x1Du || aluByte == 0x15u) {
+            dec.aluKind = AluKind::Maxm;
+            dec.aluMeta = (aluByte == 0x15u) ? 1u : 0u;
             return;
         }
         if (jjj == 1 && kkk == 1) {
@@ -2453,10 +2476,27 @@ NL3_COLD_ABI void Dsp56362::decodeSlot(uint32_t addr) {
             dec.aluMeta = dIdx;
             return;
         }
-        if ((jjj == 2 || jjj == 3) && kkk == 2) {
-            dec.aluKind = AluKind::Shift1;
-            dec.aluMeta = static_cast<uint8_t>(dIdx | ((jjj == 3) ? 2u : 0u)); // bit1: 1=ASL, 0=ASR
-            return;
+        if (jjj == 2 || jjj == 3) {
+            if (kkk == 0 || kkk == 4) {
+                dec.aluKind = AluKind::AddSubPair;
+                dec.aluMeta = static_cast<uint8_t>(dIdx | ((kkk == 4) ? 2u : 0u) | ((jjj == 3) ? 16u : 0u));
+                return;
+            }
+            if (kkk == 2) {
+                dec.aluKind = AluKind::Shift1;
+                dec.aluMeta = static_cast<uint8_t>(dIdx | ((jjj == 3) ? 2u : 0u));
+                return;
+            }
+            if (kkk == 3) {
+                dec.aluKind = AluKind::LsrLsl1;
+                dec.aluMeta = static_cast<uint8_t>(dIdx | ((jjj == 3) ? 2u : 0u));
+                return;
+            }
+            if (kkk == 6) {
+                dec.aluKind = AluKind::AbsNeg;
+                dec.aluMeta = static_cast<uint8_t>(dIdx | ((jjj == 3) ? 2u : 0u));
+                return;
+            }
         }
         if (jjj >= 4) {
             static constexpr uint8_t kJjXy[4] = { 0, 2, 1, 3 }; // X0, Y0, X1, Y1
@@ -2471,6 +2511,11 @@ NL3_COLD_ABI void Dsp56362::decodeSlot(uint32_t addr) {
                 uint8_t isSub = (kkk != 0) ? 2u : 0u;
                 uint8_t isCmp = (kkk == 5) ? 8u : 0u;
                 dec.aluMeta = static_cast<uint8_t>(dIdx | isSub | isCmp | (xy << 4));
+                return;
+            }
+            if (kkk == 7) {
+                dec.aluKind = AluKind::Cmpm;
+                dec.aluMeta = static_cast<uint8_t>(dIdx | 4u | (xy << 4));
                 return;
             }
         }
@@ -2542,8 +2587,9 @@ NL3_COLD_ABI void Dsp56362::decodeSlot(uint32_t addr) {
         }
     } else if ((op & 0xFE4000u) == 0x080000u) {
         decodeAlu(static_cast<uint8_t>(op & 0xFFu));
-        dec.kind = DecKind::ParGeneric;
-        dec.a = 0;
+        dec.kind = DecKind::ParPm0;
+        dec.a = static_cast<uint8_t>((op >> 8) & 0x3Fu);
+        dec.b = static_cast<uint8_t>(((op >> 15) & 1u) | (((op >> 16) & 1u) << 1));
     } else {
         if (op == 0x000000u) {
             dec.kind = DecKind::Nop;
@@ -2561,6 +2607,11 @@ NL3_COLD_ABI void Dsp56362::decodeSlot(uint32_t addr) {
         } else if ((op & 0xFF0C20u) == 0x050400u) {
             dec.kind = DecKind::BccShort;
             dec.a = static_cast<uint8_t>((op >> 12) & 0xFu);
+        } else if ((op & 0xFFFFF0u) == 0x0D1040u) {
+            dec.kind = DecKind::BccLong;
+            dec.a = static_cast<uint8_t>(op & 0xFu);
+        } else if (op == 0x0D10C0u) {
+            dec.kind = DecKind::BraLong;
         } else if ((op & 0xFFC000u) == 0x040000u) {
             // LUA (Rn+aa), D
             dec.kind = DecKind::LuaOff7;
@@ -2610,6 +2661,85 @@ NL3_COLD_ABI void Dsp56362::decodeSlot(uint32_t addr) {
             dec.kind = DecKind::Mpyi;
             dec.a = kJjXy[(op >> 4) & 3u];
             dec.b = static_cast<uint8_t>(op & 0x0Fu); // bit3=dIdx, bit2=neg, bits1..0=kind
+        } else if ((op & 0xFEF880u) == 0x0A7080u) {
+            dec.kind = DecKind::MoveLongDisp;
+            dec.a = static_cast<uint8_t>((op >> 8) & 7u);
+            dec.b = static_cast<uint8_t>(op & 0x3Fu);
+            dec.c = static_cast<uint8_t>(((op >> 6) & 1u) | ((((op >> 16) & 0xFu) == 0xBu) ? 2u : 0u));
+        } else if ((op & 0xFFFE80u) == 0x012480u || (op & 0xFFFE80u) == 0x012680u) {
+            const bool isDmac = ((op & 0xFFFE80u) == 0x012480u);
+            const uint8_t qq = static_cast<uint8_t>(op & 0xFu);
+            const uint8_t xy1 = static_cast<uint8_t>(kQqqqMpy[qq][0] - REG_X0);
+            const uint8_t xy2 = static_cast<uint8_t>(kQqqqMpy[qq][1] - REG_X0);
+            const uint8_t b8 = static_cast<uint8_t>((op >> 8) & 1u);
+            const uint8_t b6 = static_cast<uint8_t>((op >> 6) & 1u);
+            const uint8_t dIdx = static_cast<uint8_t>((op >> 5) & 1u);
+            const uint8_t neg = static_cast<uint8_t>((op >> 4) & 1u);
+            const uint8_t ss = static_cast<uint8_t>((b8 << 1) | b6);
+            const uint8_t v1U = isDmac ? ((ss == 3u) ? 1u : 0u) : b6;
+            const uint8_t v2U = isDmac ? ((ss != 0u) ? 1u : 0u) : 1u;
+            const uint8_t accMode = isDmac ? 2u : (b8 ? 0u : 1u);
+            dec.kind = DecKind::DmacMulti;
+            dec.a = static_cast<uint8_t>(xy1 | (xy2 << 2));
+            dec.b = static_cast<uint8_t>(v1U | (v2U << 1) | (neg << 2) | (dIdx << 3) | (accMode << 4));
+        } else if ((op & 0xFFFFFCu) == 0x0C1E00u) {
+            dec.kind = DecKind::Clb;
+            dec.a = static_cast<uint8_t>((op >> 1) & 1u);
+            dec.b = static_cast<uint8_t>(op & 1u);
+        } else if ((op & 0xFF00E0u) == 0x0500A0u) {
+            dec.kind = DecKind::MovecImm;
+            dec.a = static_cast<uint8_t>(op & 0x3Fu);
+            dec.b = static_cast<uint8_t>((op >> 8) & 0xFFu);
+        } else if ((op & 0xFF40A0u) == 0x050020u) {
+            dec.kind = DecKind::MovecAa;
+            dec.a = static_cast<uint8_t>(op & 0x3Fu);
+            dec.b = static_cast<uint8_t>((op >> 8) & 0x3Fu);
+            dec.c = static_cast<uint8_t>(((op >> 15) & 1u) | (((op >> 6) & 1u) << 1));
+        } else if ((op & 0xFF00FCu) == 0x0000B8u || (op & 0xFF00FCu) == 0x0000F8u) {
+            dec.kind = DecKind::AndiOri;
+            dec.a = static_cast<uint8_t>((op >> 8) & 0xFFu);
+            dec.b = static_cast<uint8_t>(op & 3u);
+            dec.c = ((op & 0x000040u) != 0u) ? 1u : 0u; // 1 = ORI, 0 = ANDI
+        } else if ((op & 0xFFC0F0u) == 0x014080u || (op & 0xFFFFF0u) == 0x0140C0u) {
+            dec.kind = DecKind::ImmAlu;
+            dec.a = static_cast<uint8_t>(op & 7u);          // opCode3
+            dec.b = static_cast<uint8_t>((op >> 3) & 1u);   // dIdx
+            dec.c = static_cast<uint8_t>((op >> 8) & 0x3Fu);// imm6 (when d==0)
+            dec.d = ((op & 0xFFFFF0u) == 0x0140C0u) ? 1u : 0u; // 1 = 24-bit ext word
+        } else if (op == 0x04B30Du && pMem[(idx + 1u) & (kMemSize - 1u)] == 0x000000u) {
+            dec.kind = DecKind::FrameSyncBrclr;
+        } else if ((op & 0xFEFF80u) == 0x08F480u) {
+            dec.kind = DecKind::MovepImmPp;
+            dec.a = static_cast<uint8_t>(0x40u + (op & 0x3Fu));
+        } else if (((op & 0xFEC080u) == 0x0A0000u || (op & 0xFEC080u) == 0x0A8000u || (op & 0xFF8080u) == 0x010000u) &&
+                   (op & 0x1Fu) < 24u) {
+            const bool isQq = ((op & 0xFF8080u) == 0x010000u);
+            const bool isPp = (!isQq) && ((op & 0xFEC080u) == 0x0A8000u);
+            const uint8_t hiBit = isQq ? static_cast<uint8_t>((op >> 14) & 1u)
+                                       : static_cast<uint8_t>((((op >> 16) & 0xFu) == 0xBu) ? 1u : 0u);
+            const uint8_t loBit = static_cast<uint8_t>((op >> 5) & 1u);
+            const uint8_t opKind = static_cast<uint8_t>((hiBit << 1) | loBit);
+            const uint8_t addr6 = static_cast<uint8_t>((op >> 8) & 0x3Fu);
+            dec.kind = DecKind::BitOpConstAddr;
+            dec.a = static_cast<uint8_t>((op & 0x1Fu) | (opKind << 5));
+            dec.b = isQq ? static_cast<uint8_t>(0x80u + addr6)
+                  : isPp ? static_cast<uint8_t>(0xC0u + addr6)
+                  : addr6;
+            dec.c = static_cast<uint8_t>((op >> 6) & 1u);
+        } else if ((op & 0xFEC080u) == 0x0A4000u && (op & 0x1Fu) < 24u && (((op >> 8) & 0x3Cu) != 0x34u)) {
+            const uint8_t hiBit = static_cast<uint8_t>((((op >> 16) & 0xFu) == 0xBu) ? 1u : 0u);
+            const uint8_t loBit = static_cast<uint8_t>((op >> 5) & 1u);
+            dec.kind = DecKind::BitOpEa;
+            dec.a = static_cast<uint8_t>((op & 0x1Fu) | (((hiBit << 1) | loBit) << 5));
+            dec.b = static_cast<uint8_t>((op >> 8) & 0x3Fu);
+            dec.c = static_cast<uint8_t>((op >> 6) & 1u);
+        } else if ((op & 0xFF40A0u) == 0x044080u || (op & 0xFF40A0u) == 0x044020u || (op & 0xFE40C0u) == 0x084000u) {
+            dec.kind = DecKind::MovepReg;
+            dec.a = static_cast<uint8_t>((op >> 8) & 0x3Fu);
+            dec.b = ((op & 0xFE40C0u) == 0x084000u)
+                ? static_cast<uint8_t>(0x40u + (op & 0x3Fu))
+                : static_cast<uint8_t>(((op >> 1) & 0x20u) | (op & 0x1Fu));
+            dec.c = static_cast<uint8_t>((op >> 15) & 1u);
         } else if ((op & 0xFFFFE0u) == 0x0C1A80u) {
             // EXTRACTU S1, S2, D
             dec.kind = DecKind::Extractu;
@@ -2634,25 +2764,109 @@ NL3_COLD_ABI void Dsp56362::decodeSlot(uint32_t addr) {
 }
 
 void Dsp56362::analyzeProgramCache() {
-    // Runs once after P-memory bootload (~0.1 ms). Computes provably-exact dead-CCR liveness,
-    // trailing NOP fusion (never crossing DO loop-end LA or REP targets), and promotes
-    // top-6 combined opcodes to zero-nested-switch Fast* kinds.
+    // Runs once after P-memory bootload. Computes exact multi-word instruction lengths,
+    // 3-bit per-flag dead-CCR liveness (bit0=NZV, bit1=EU, bit2=C), trailing NOP fusion,
+    // Fast* opcode specialization, and x86_64 native machine-code JIT compilation.
     constexpr uint32_t kScanMax = 0x2000u; // NL3 DSP P-memory uses $0000..$1FFF
     std::vector<uint8_t> isLoopEnd(kMemSize, 0);
+    std::vector<uint8_t> isLoopCheckPc(kMemSize, 0);
+    std::vector<uint16_t> loopStartHint(kMemSize, 0xFFFFu);
     std::vector<uint8_t> isRepBody(kMemSize, 0);
+    std::vector<uint8_t> wordLen(kScanMax, 1);
+
+    auto eaExt = [](uint32_t ea) noexcept -> uint8_t {
+        return (((ea >> 3) & 7u) == 6u) ? 1u : 0u;
+    };
+    auto opcodeWordLen = [&](uint32_t op) noexcept -> uint8_t {
+        if (op >= 0x100000u) {
+            const uint8_t hi = static_cast<uint8_t>((op >> 20) & 0xFu);
+            if (hi == 1u) return static_cast<uint8_t>(1u + eaExt((op >> 8) & 0x3Fu));
+            if (hi >= 4u && hi <= 7u) return static_cast<uint8_t>(1u + (((op >> 14) & 1u) ? eaExt((op >> 8) & 0x3Fu) : 0u));
+            return 1u;
+        }
+        if ((op & 0xFE4000u) == 0x080000u) return static_cast<uint8_t>(1u + eaExt((op >> 8) & 0x3Fu));
+        if (op == 0x000203u || op == 0x000202u) return 2u;
+        const uint8_t pfx = static_cast<uint8_t>((op >> 16) & 0xFu);
+        switch (pfx) {
+            case 0x1:
+                if ((op & 0xFFFFF0u) == 0x0140C0u || (op & 0xFFFFC0u) == 0x0141C0u || (op & 0xFF8080u) == 0x018080u) return 2u;
+                return 1u;
+            case 0x4:
+                if ((op & 0xFFFFE0u) == 0x044040u || (op & 0xFFC000u) == 0x048000u) return 2u;
+                return 1u;
+            case 0x5:
+                if ((op & 0xFF40A0u) == 0x054020u) return static_cast<uint8_t>(1u + eaExt((op >> 8) & 0x3Fu));
+                return 1u;
+            case 0x6:
+                if ((op & 0xFF00E0u) == 0x060080u || (op & 0xFFC0EFu) == 0x06C000u) return 2u;
+                if ((op & 0xFF80AFu) == 0x060000u) return static_cast<uint8_t>(2u + (((op & 0x004000u) != 0u) ? eaExt((op >> 8) & 0x3Fu) : 0u));
+                return 1u;
+            case 0x7:
+                if ((op & 0xFF4080u) == 0x074000u || (op & 0xFF40C0u) == 0x074080u) return static_cast<uint8_t>(1u + eaExt((op >> 8) & 0x3Fu));
+                return 1u;
+            case 0x8: case 0x9:
+                if ((op & 0xFE4080u) == 0x084080u || (op & 0xFE40C0u) == 0x084040u) return static_cast<uint8_t>(1u + eaExt((op >> 8) & 0x3Fu));
+                return 1u;
+            case 0xA: case 0xB:
+                if ((op & 0xFEF880u) == 0x0A7080u || (op & 0xFEC0C0u) == 0x0AC000u ||
+                    (op & 0xFEC080u) == 0x0A8080u || (op & 0xFEC080u) == 0x0A0080u) return 2u;
+                if ((op & 0xFEC080u) == 0x0A4080u) return static_cast<uint8_t>(2u + eaExt((op >> 8) & 0x3Fu));
+                if ((op & 0xFFC0FFu) == 0x0AC080u || (op & 0xFFC0FFu) == 0x0BC080u ||
+                    (op & 0xFFC0F0u) == 0x0AC0A0u || (op & 0xFFC0F0u) == 0x0BC0A0u ||
+                    (op & 0xFEC080u) == 0x0A4000u) return static_cast<uint8_t>(1u + eaExt((op >> 8) & 0x3Fu));
+                return 1u;
+            case 0xC:
+                if ((op & 0xFFC0C0u) == 0x0CC080u || (op & 0xFFC080u) == 0x0CC000u) return 2u;
+                if ((op & 0xFFC000u) == 0x0C8000u) return static_cast<uint8_t>(2u + ((((op >> 7) & 1u) == 0u) ? eaExt((op >> 8) & 0x3Fu) : 0u));
+                return 1u;
+            case 0xD:
+                if ((op & 0xFFFFF0u) == 0x0D1040u || op == 0x0D10C0u || op == 0x0D1080u || (op & 0xFFFFF0u) == 0x0D1000u ||
+                    (op & 0xFFC0C0u) == 0x0DC080u || (op & 0xFFC080u) == 0x0DC000u) return 2u;
+                if ((op & 0xFFC000u) == 0x0D8000u) return static_cast<uint8_t>(2u + ((((op >> 7) & 1u) == 0u) ? eaExt((op >> 8) & 0x3Fu) : 0u));
+                return 1u;
+            default:
+                return 1u;
+        }
+    };
+
+    bool hasDynamicLa = false;
+    bool hasDynamicSsh = false;
+    auto recordLoop = [&](uint32_t endAddr, uint32_t startPc) noexcept {
+        isLoopEnd[endAddr] = 1;
+        const uint32_t checkPc = (endAddr + 1u) & (kMemSize - 1u);
+        if (!isLoopCheckPc[checkPc]) {
+            isLoopCheckPc[checkPc] = 1;
+            loopStartHint[checkPc] = (startPc < kScanMax) ? static_cast<uint16_t>(startPc) : 0xFFFFu;
+        } else if (loopStartHint[checkPc] != startPc) {
+            loopStartHint[checkPc] = 0xFFFFu;
+        }
+    };
 
     for (uint32_t a = 0; a < kScanMax; ++a) {
-        if (pCache[a].kind == DecKind::Uncompiled) decodeSlot(a);
+        if (pCache[a].kind == DecKind::Uncompiled ||
+            (pCache[a].kind == DecKind::FrameSyncBrclr && pMem[(a + 1u) & (kMemSize - 1u)] != 0u)) {
+            decodeSlot(a);
+        }
         uint32_t op = pMem[a];
-        // Mark DO / DO FOREVER / DOR loop end addresses
+        const uint8_t len = opcodeWordLen(op);
+        wordLen[a] = len;
+        if (op < 0x100000u && ((op & 0x3Fu) == REG_LA || (op & 0x3Fu) == REG_SSH)) {
+            if ((op & 0xFF40A0u) == 0x054020u || (op & 0xFF40A0u) == 0x050020u ||
+                (op & 0xFF00E0u) == 0x0500A0u || (op & 0xFF40E0u) == 0x0440A0u ||
+                (op & 0xFF40C0u) == 0x074080u || (op & 0xFF40C0u) == 0x070080u) {
+                if ((op & 0x3Fu) == REG_LA) hasDynamicLa = true;
+                if ((op & 0x3Fu) == REG_SSH) hasDynamicSsh = true;
+            }
+        }
+        // Mark DO / DO FOREVER / DOR loop end addresses and (endAddr + 1) loop-check PCs
         if (op == 0x000203u || (op & 0xFF00F0u) == 0x060080u || (op & 0xFFC0FFu) == 0x06C000u) {
             uint32_t endAddr = pMem[(a + 1) & (kMemSize - 1)] & (kMemSize - 1);
-            isLoopEnd[endAddr] = 1;
-            isRepBody[(a + 1) & (kMemSize - 1)] = 1; // ext word
+            recordLoop(endAddr, (a + len) & (kMemSize - 1));
+            isRepBody[(a + 1) & (kMemSize - 1)] = 1;
         } else if (op == 0x000202u || (op & 0xFF00F0u) == 0x060090u || (op & 0xFFC0FFu) == 0x06C010u) {
             int32_t rel = signExt24(pMem[(a + 1) & (kMemSize - 1)]);
             uint32_t endAddr = static_cast<uint32_t>(static_cast<int32_t>(a) + rel) & (kMemSize - 1);
-            isLoopEnd[endAddr] = 1;
+            recordLoop(endAddr, (a + len) & (kMemSize - 1));
             isRepBody[(a + 1) & (kMemSize - 1)] = 1;
         } else if ((op & 0xFF80AFu) == 0x060000u) {
             const bool isRel = ((op >> 4) & 1u) != 0;
@@ -2661,7 +2875,7 @@ void Dsp56362::analyzeProgramCache() {
             uint32_t w = pMem[wIdx];
             uint32_t endAddr = isRel ? (static_cast<uint32_t>(static_cast<int32_t>(a) + signExt24(w)) & (kMemSize - 1))
                                      : (w & (kMemSize - 1));
-            isLoopEnd[endAddr] = 1;
+            recordLoop(endAddr, (a + len) & (kMemSize - 1));
             isRepBody[(a + 1) & (kMemSize - 1)] = 1;
             if (hasEaExt) isRepBody[wIdx] = 1;
         } else if ((op & 0xFF00F0u) == 0x0600A0u || (op & 0xFFC0FFu) == 0x06C020u) {
@@ -2669,84 +2883,205 @@ void Dsp56362::analyzeProgramCache() {
         }
     }
 
-    auto usesExtWord = [](const DecodedOp& d) -> bool {
-        if (d.kind == DecKind::ParPm4Single || d.kind == DecKind::ParLMove) {
-            if ((d.c & 1u) && (((d.b >> 3) & 7u) == 6u)) return true;
+    auto touchesCtrlReg = [](const DecodedOp& d) noexcept -> bool {
+        switch (d.kind) {
+            case DecKind::ParPm4Single: case DecKind::ParPm2Imm:
+            case DecKind::MovecImm: case DecKind::MovecAa: case DecKind::MovepReg:
+                return d.a > REG_M7;
+            case DecKind::ParPm2Reg:
+                return d.a > REG_M7 || d.b > REG_M7;
+            case DecKind::MoveRnDisp: case DecKind::MoveLongDisp:
+                return d.b > REG_M7;
+            case DecKind::AndiOri:
+                return d.b <= 1u;
+            default:
+                return false;
         }
-        if (d.kind == DecKind::JsrEa && (((d.a >> 3) & 7u) == 6u)) return true;
-        if (d.kind == DecKind::ParPm1 || d.kind == DecKind::ParGeneric ||
-            d.kind == DecKind::DoImm || d.kind == DecKind::Mpyi ||
-            d.kind == DecKind::NonParFallback) return true;
-        return false;
     };
-    auto isStraightLine = [](const DecodedOp& d) -> bool {
+    auto isStraightLine = [](const DecodedOp& d) noexcept -> bool {
         switch (d.kind) {
             case DecKind::ParNone: case DecKind::ParPm4Single: case DecKind::ParPm8Dual:
             case DecKind::ParPm1: case DecKind::ParPm2Reg: case DecKind::ParPm2Imm:
-            case DecKind::ParPm2Ea: case DecKind::ParLMove:
-            case DecKind::Nop: case DecKind::LuaOff7: case DecKind::MulShift:
-            case DecKind::MoveRnDisp: case DecKind::AslAsrImm: case DecKind::Normf:
+            case DecKind::ParPm2Ea: case DecKind::ParIfcc: case DecKind::ParLMove:
+            case DecKind::ParPm0: case DecKind::Nop: case DecKind::LuaOff7:
+            case DecKind::MulShift: case DecKind::MoveRnDisp: case DecKind::MoveLongDisp:
+            case DecKind::Tcc: case DecKind::AslAsrImm: case DecKind::Normf:
+            case DecKind::Mpyi: case DecKind::DmacMulti: case DecKind::Extractu:
+            case DecKind::Clb: case DecKind::MovecImm: case DecKind::MovecAa:
+            case DecKind::MovepReg: case DecKind::ImmAlu: case DecKind::AndiOri:
+            case DecKind::BitOpConstAddr: case DecKind::BitOpEa: case DecKind::MovepImmPp:
             case DecKind::Div:
                 return true;
             default:
                 return false;
         }
     };
-    auto readsCcr = [](const DecodedOp& d) -> bool {
-        if (d.kind == DecKind::ParIfcc || d.kind == DecKind::Tcc ||
-            d.kind == DecKind::Jcc12 || d.kind == DecKind::BccShort ||
-            d.kind == DecKind::NonParFallback || d.kind == DecKind::ParGeneric ||
-            d.kind == DecKind::Rts || d.kind == DecKind::Jsr12 ||
-            d.kind == DecKind::JsrEa || d.kind == DecKind::Div) return true;
-        if (d.aluKind == AluKind::Generic) return true;
-        return false;
+    auto ccReadMask = [](uint8_t cc) noexcept -> uint8_t {
+        switch (cc & 0xFu) {
+            case 0x0: case 0x8: return 0x4u; // CC, CS -> C
+            case 0x6: case 0xE: return 0x0u; // LC, LS -> sticky L (always maintained)
+            case 0x4: case 0xC: case 0x5: case 0xD: return 0x3u; // NN, NR, EC, ES -> NZV | EU
+            default: return 0x1u; // EQ, NE, PL, MI, GE, LT, GT, LE -> NZV
+        }
     };
-    // Returns: 0 = doesn't overwrite CCR, 1 = overwrites N/Z/E/U/V (not C), 2 = overwrites N/Z/E/U/V/C
-    auto ccrWriteClass = [](const DecodedOp& d) -> int {
-        if (d.kind == DecKind::MulShift) return 1;
-        if (d.kind == DecKind::AslAsrImm || d.kind == DecKind::Normf) return 2;
-        if (d.kind >= DecKind::ParNone && d.kind <= DecKind::ParLMove && d.kind != DecKind::ParIfcc) {
+    auto ccrReadMask = [&](const DecodedOp& d) noexcept -> uint8_t {
+        if (touchesCtrlReg(d)) return 0x7u;
+        if (d.aluKind == AluKind::Generic) return 0x7u;
+        switch (d.kind) {
+            case DecKind::ParIfcc: case DecKind::Tcc:
+            case DecKind::Jcc12:   case DecKind::BccShort: case DecKind::BccLong:
+                return ccReadMask(d.a);
+            case DecKind::Div:
+                return 0x4u; // DIV reads SR_C
+            case DecKind::JsrEa:
+                return (((d.a >> 3) & 7u) == 6u) ? 0x0u : 0x7u;
+            case DecKind::NonParFallback: case DecKind::ParGeneric: case DecKind::Uncompiled:
+                return 0x7u;
+            default:
+                return 0x0u;
+        }
+    };
+    // Unconditional CCR overwrite mask: bit0=NZV, bit1=EU, bit2=C
+    auto ccrKillMask = [&](const DecodedOp& d) noexcept -> uint8_t {
+        if (touchesCtrlReg(d)) return 0x0u;
+        if (d.kind == DecKind::MulShift || d.kind == DecKind::Mpyi || d.kind == DecKind::DmacMulti) return 0x3u;
+        if (d.kind == DecKind::Clb) return 0x1u;
+        if (d.kind == DecKind::ImmAlu) {
+            if (d.a == 0u || d.a == 4u || d.a == 5u) return 0x7u;
+            if (d.a == 2u || d.a == 3u || d.a == 6u) return 0x1u;
+            return 0x0u;
+        }
+        if (d.kind == DecKind::AslAsrImm || d.kind == DecKind::Normf || d.kind == DecKind::Extractu) return 0x7u;
+        if (d.kind == DecKind::Div || d.kind == DecKind::BitOpConstAddr || d.kind == DecKind::BitOpEa) return 0x4u;
+        if (d.kind >= DecKind::ParNone && d.kind <= DecKind::ParPm0 && d.kind != DecKind::ParIfcc) {
             switch (d.aluKind) {
-                case AluKind::Mpy: case AluKind::Clr: case AluKind::Tst: case AluKind::Rnd: return 1;
-                case AluKind::AddSubAcc: case AluKind::AddSubXy: case AluKind::Shift1: return 2;
-                default: return 0;
+                case AluKind::Mpy: case AluKind::Clr: case AluKind::Tst:
+                case AluKind::Rnd: case AluKind::AbsNeg: return 0x3u;
+                case AluKind::AddSubAcc: case AluKind::AddSubXy: case AluKind::AddSubPair:
+                case AluKind::Shift1: case AluKind::Cmpm: return 0x7u;
+                case AluKind::LsrLsl1: return 0x5u;
+                case AluKind::Maxm: return 0x4u;
+                default: return 0x0u;
             }
         }
-        return 0;
+        return 0x0u;
     };
 
-    // Pass 1: Dead-CCR liveness + trailing NOP fusion
+    // Pass 1: Whole-program backward CFG dataflow fixed-point for 3-bit Dead-CCR liveness
+    std::vector<uint8_t> liveIn(kScanMax, 0u);
+    std::vector<uint8_t> liveOut(kScanMax, 0u);
+    auto shortRelTarget = [&](uint32_t base, uint32_t raw) noexcept -> uint32_t {
+        int32_t rel = static_cast<int32_t>(((raw >> 1) & 0x1E0u) | (raw & 0x1Fu));
+        if (rel & 0x100) rel |= ~0x1FF;
+        return static_cast<uint32_t>(static_cast<int32_t>(base) + rel) & (kMemSize - 1u);
+    };
+    auto liveAt = [&](uint32_t t) noexcept -> uint8_t {
+        if (t >= kScanMax) return 0x7u;
+        uint8_t m = liveIn[t];
+        if (isLoopCheckPc[t]) {
+            if (hasDynamicLa || loopStartHint[t] >= kScanMax) m = 0x7u;
+            else m |= liveIn[loopStartHint[t]];
+        }
+        return m;
+    };
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        uint8_t rtsLive = hasDynamicSsh ? 0x7u : 0u;
+        if (!hasDynamicSsh) {
+            for (uint32_t a = 0; a < kScanMax; ++a) {
+                const auto k = pCache[a].kind;
+                if (k == DecKind::Jsr12 || k == DecKind::JsrEa || k == DecKind::NonParFallback) {
+                    rtsLive |= liveAt(a + wordLen[a]);
+                }
+            }
+        }
+        for (int idx = static_cast<int>(kScanMax) - 1; idx >= 0; --idx) {
+            const uint32_t a = static_cast<uint32_t>(idx);
+            const DecodedOp& d = pCache[a];
+            const uint32_t next = a + wordLen[a];
+            uint8_t out = 0x7u;
+            if (isStraightLine(d)) {
+                out = liveAt(next);
+            } else {
+                switch (d.kind) {
+                    case DecKind::Jmp12: {
+                        const uint32_t tgt = d.raw & 0xFFFu;
+                        out = (tgt == a) ? 0x7u : liveAt(tgt);
+                        break;
+                    }
+                    case DecKind::BraShort: {
+                        const uint32_t tgt = shortRelTarget(a, d.raw);
+                        out = (tgt == a) ? 0x7u : liveAt(tgt);
+                        break;
+                    }
+                    case DecKind::BraLong: {
+                        const int32_t rel = signExt24(pMem[(a + 1u) & (kMemSize - 1u)]);
+                        const uint32_t tgt = static_cast<uint32_t>(static_cast<int32_t>(a) + rel) & (kMemSize - 1u);
+                        out = (tgt == a) ? 0x7u : liveAt(tgt);
+                        break;
+                    }
+                    case DecKind::Jcc12:
+                        out = static_cast<uint8_t>(liveAt(next) | liveAt(d.raw & 0xFFFu));
+                        break;
+                    case DecKind::BccShort:
+                        out = static_cast<uint8_t>(liveAt(next) | liveAt(shortRelTarget(a, d.raw)));
+                        break;
+                    case DecKind::BccLong: {
+                        const int32_t rel = signExt24(pMem[(a + 1u) & (kMemSize - 1u)]);
+                        out = static_cast<uint8_t>(liveAt(next) | liveAt(static_cast<uint32_t>(static_cast<int32_t>(a) + rel) & (kMemSize - 1u)));
+                        break;
+                    }
+                    case DecKind::DoImm: {
+                        const uint32_t endAddr = pMem[(a + 1u) & (kMemSize - 1u)] & (kMemSize - 1u);
+                        out = static_cast<uint8_t>(liveAt(next) | liveAt((endAddr + 1u) & (kMemSize - 1u)));
+                        break;
+                    }
+                    case DecKind::Jsr12:
+                        out = static_cast<uint8_t>(liveAt(d.raw & 0xFFFu) | liveAt(next));
+                        break;
+                    case DecKind::JsrEa:
+                        if (((d.a >> 3) & 7u) == 6u) {
+                            const uint32_t tgt = pMem[(a + 1u) & (kMemSize - 1u)] & (kMemSize - 1u);
+                            out = static_cast<uint8_t>(liveAt(tgt) | liveAt(next));
+                        }
+                        break;
+                    case DecKind::Rts:
+                        out = rtsLive;
+                        break;
+                    case DecKind::FrameSyncBrclr:
+                        out = 0x7u;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            if (isRepBody[a]) out |= liveIn[a];
+            const uint8_t in = static_cast<uint8_t>(ccrReadMask(d) | (out & ~ccrKillMask(d)));
+            if (out != liveOut[a] || in != liveIn[a]) {
+                liveOut[a] = out;
+                liveIn[a] = in;
+                changed = true;
+            }
+        }
+    }
+
     for (uint32_t a = 0; a < kScanMax; ++a) {
         DecodedOp& cur = pCache[a];
+        const uint8_t myWrites = (cur.kind == DecKind::ParIfcc) ? (cur.b ? 0x7u : 0x0u)
+                               : (cur.aluKind == AluKind::Generic) ? 0x7u
+                               : ccrKillMask(cur);
+        cur.needCcr = static_cast<uint8_t>(myWrites & liveOut[a]);
         cur.stepPc = 1;
-        cur.needCcr = 1;
-
-        if (!isLoopEnd[a] && isStraightLine(cur) && !usesExtWord(cur)) {
-            // Check if CCR written by `cur` is provably dead before any reader
-            int myClass = ccrWriteClass(cur);
-            if (myClass > 0) {
-                bool dead = false;
-                uint32_t p = a + 1;
-                for (int look = 0; look < 8 && p < kScanMax; ++look, ++p) {
-                    const DecodedOp& nxt = pCache[p];
-                    if (readsCcr(nxt)) break;
-                    int nxtClass = ccrWriteClass(nxt);
-                    if (nxtClass >= myClass) { dead = true; break; }
-                    if (isLoopEnd[p] || !isStraightLine(nxt) || usesExtWord(nxt)) break;
-                }
-                if (dead) cur.needCcr = 0;
+        if (!isLoopEnd[a] && !isRepBody[a] && isStraightLine(cur) && wordLen[a] == 1u && cur.kind != DecKind::Nop) {
+            uint8_t step = 1;
+            while (step < 8 && (a + step) < kScanMax &&
+                   pMem[a + step] == 0x000000u &&
+                   !isLoopEnd[a + step] && !isRepBody[a + step]) {
+                ++step;
             }
-
-            // Fuse trailing NOPs (never skipping an instruction that is a loop end or REP body)
-            if (!isRepBody[a] && cur.kind != DecKind::Nop) {
-                uint8_t step = 1;
-                while (step < 8 && (a + step) < kScanMax &&
-                       pMem[a + step] == 0x000000u &&
-                       !isLoopEnd[a + step] && !isRepBody[a + step]) {
-                    ++step;
-                }
-                cur.stepPc = step;
-            }
+            cur.stepPc = step;
         }
     }
 
@@ -2774,6 +3109,9 @@ void Dsp56362::analyzeProgramCache() {
 
     pCacheAnalyzed = true;
     pHandlersBound = false;
+    if (jit_) {
+        jit_->compile(*this, isLoopCheckPc.data(), loopStartHint.data());
+    }
 }
 
 NL3_COLD_ABI const Dsp56362::DecodedOp& Dsp56362::getDecoded(uint32_t addr) {
@@ -2815,13 +3153,16 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
             uint8_t meta = dec.aluMeta;
             int dIdx = meta & 1;
             bool isSub = (meta & 2u) != 0;
+            bool isCmp = (meta & 8u) != 0;
             int64_t dst = (dIdx == 0) ? a : b;
             int64_t src = (dIdx == 0) ? b : a;
             int64_t res = isSub ? (dst - src) : (dst + src);
             int64_t res56 = signExt56(res);
-            if (dIdx == 0) { aOut = res56; wA = true; }
-            else           { bOut = res56; wB = true; }
-            if (dec.needCcr) {
+            if (!isCmp) {
+                if (dIdx == 0) { aOut = res56; wA = true; }
+                else           { bOut = res56; wB = true; }
+            }
+            if (dec.needCcr || isCmp) {
                 uint64_t uD = static_cast<uint64_t>(dst) & 0x00FFFFFFFFFFFFFFULL;
                 uint64_t uS = static_cast<uint64_t>(src) & 0x00FFFFFFFFFFFFFFULL;
                 uint64_t uR = isSub ? (uD - uS) : (uD + uS);
@@ -2914,6 +3255,11 @@ inline void Dsp56362::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& 
             if (res != res56) sr |= (SR_V | SR_L);
             return;
         }
+        case AluKind::AddSubPair:
+        case AluKind::LsrLsl1:
+        case AluKind::AbsNeg:
+        case AluKind::Cmpm:
+        case AluKind::Maxm:
         case AluKind::Generic:
             aOut = a; bOut = b;
             execParallelAlu(dec.aluByte, aOut, bOut, wA, wB, true);
@@ -3356,6 +3702,9 @@ NL3_COLD_ABI void Dsp56362::execDecoded(const DecodedOp& dec) {
             if (ovf)   sr |= (SR_V | SR_L);
             return;
         }
+        case DecKind::ParPm0:
+            execParallel(dec.raw, 0);
+            return;
         case DecKind::ParPm1:
         case DecKind::ParGeneric:
             execParallel(dec.raw, dec.a);
@@ -3392,9 +3741,23 @@ NL3_COLD_ABI void Dsp56362::execDecoded(const DecodedOp& dec) {
             }
             return;
         }
+        case DecKind::BccLong:
+        case DecKind::BraLong:
+        case DecKind::MoveLongDisp:
         case DecKind::DoImm:
         case DecKind::Mpyi:
+        case DecKind::DmacMulti:
         case DecKind::Extractu:
+        case DecKind::Clb:
+        case DecKind::MovecImm:
+        case DecKind::MovecAa:
+        case DecKind::MovepReg:
+        case DecKind::ImmAlu:
+        case DecKind::AndiOri:
+        case DecKind::BitOpConstAddr:
+        case DecKind::BitOpEa:
+        case DecKind::MovepImmPp:
+        case DecKind::FrameSyncBrclr:
         case DecKind::JsrEa:
         case DecKind::Div:
         case DecKind::NonParFallback:
@@ -3469,8 +3832,16 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
     waitingForFrame     = false;
     audio.tfsPulse      = true;
 
-    DecodedOp* __restrict const cache = pCache.data();
     int executed = 0;
+    if (jit_ && jit_->isCompiled() && !inRep && (pc & (kMemSize - 1u)) < Dsp56362JitX64::kJitMaxPc) {
+        executed += jit_->run(*this, maxInsns);
+        if (waitingForFrame || executed >= maxInsns) {
+            totalInsns += 4000u;
+            return;
+        }
+    }
+
+    DecodedOp* __restrict const cache = pCache.data();
 
 #if defined(__clang__) || defined(__GNUC__)
     static void* const kDispatch[] = {
@@ -3494,6 +3865,7 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
         &&L_ParIfcc,
         &&L_ParLMove,
         &&L_ParGeneric,
+        &&L_ParGeneric,
         &&L_Nop,
         &&L_Rts,
         &&L_Jmp12,
@@ -3501,19 +3873,35 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
         &&L_Jcc12,
         &&L_BraShort,
         &&L_BccShort,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
         &&L_LuaOff7,
         &&L_MulShift,
         &&L_Tcc,
         &&L_AslAsrImm,
         &&L_Normf,
         &&L_MoveRnDisp,
+        &&L_NonParFallback,
         &&L_DoImm,
         &&L_Mpyi,
+        &&L_NonParFallback,
         &&L_Extractu,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
+        &&L_NonParFallback,
         &&L_JsrEa,
         &&L_Div,
         &&L_NonParFallback
     };
+    static_assert(sizeof(kDispatch) / sizeof(kDispatch[0]) == static_cast<size_t>(DecKind::NonParFallback) + 1u,
+                  "kDispatch must match DecKind");
 
     // Bind handler pointers whenever cache was reset, modified via writeP, or re-analyzed
     if (__builtin_expect(!pHandlersBound, 0)) {
@@ -3737,12 +4125,13 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
                 uint8_t meta = d->aluMeta;
                 int dIdx = meta & 1;
                 bool isSub = (meta & 2u) != 0;
+                bool isCmp = (meta & 8u) != 0;
                 int64_t dst = (dIdx == 0) ? rA : rB;
                 int64_t src = (dIdx == 0) ? rB : rA;
                 int64_t res = isSub ? (dst - src) : (dst + src);
                 int64_t res56 = signExt56(res);
-                if (dIdx == 0) { aOut = res56; wA = true; } else { bOut = res56; wB = true; }
-                if (allowCcr && d->needCcr) {
+                if (!isCmp) { if (dIdx == 0) { aOut = res56; wA = true; } else { bOut = res56; wB = true; } }
+                if (allowCcr && (d->needCcr || isCmp)) {
                     uint64_t uD = static_cast<uint64_t>(dst) & 0x00FFFFFFFFFFFFFFULL;
                     uint64_t uS = static_cast<uint64_t>(src) & 0x00FFFFFFFFFFFFFFULL;
                     uint64_t uR = isSub ? (uD - uS) : (uD + uS);
@@ -3822,6 +4211,11 @@ void Dsp56362::runOneAudioPair(int maxInsns) {
                 else if (allowCcr && res != res56) rSr |= SR_L;
                 return;
             }
+            case AluKind::AddSubPair:
+            case AluKind::LsrLsl1:
+            case AluKind::AbsNeg:
+            case AluKind::Cmpm:
+            case AluKind::Maxm:
             case AluKind::Generic:
                 syncOut();
                 aOut = a; bOut = b;

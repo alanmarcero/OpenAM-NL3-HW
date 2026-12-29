@@ -31,11 +31,15 @@ set(NL3_HW_SOURCES
     src/hw/Nl3RomLoader.cpp
     src/hw/Cpu68331.cpp
     src/hw/Dsp56362.cpp
+    src/hw/Dsp56362JitX64.cpp
     src/hw/Nl3Board.cpp
 )
 add_library(nl3_core STATIC ${NL3_HW_SOURCES})
 set_target_properties(nl3_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nl3_core PUBLIC src)
+if(WIN32)
+    target_link_libraries(nl3_core PUBLIC avrt)
+endif()
 if(MSVC)
     target_compile_definitions(nl3_core PRIVATE _CRT_SECURE_NO_WARNINGS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")

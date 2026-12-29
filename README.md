@@ -16,11 +16,11 @@ Both plugins model the Lead 3 (OS v1.20) and ship with the same 256 programs (`B
 
 ### Architecture, CPU, and DAW workflow
 
-| Dimension | `OpenAM-NL3-HW` (`v1.4.9`, Hardware Emulator) | `OpenAM-NL3` (`v0.3.8`, Clean-Room Engine) |
+| Dimension | `OpenAM-NL3-HW` (`v1.5.0`, Hardware Emulator) | `OpenAM-NL3` (`v0.3.8`, Clean-Room Engine) |
 |---|---|---|
 | Synthesis engine | Unmodified OS v1.20 firmware running on emulated `MC68331` (25.17 MHz) + 6x `DSP56362` (24-bit fixed-point / 56-bit MAC) + ESAI TDM + 18-bit DAC stage | Clean-room C++17 floating-point VA / 4-op FM engine (`Standard 1x` and `HQ 2x` oversampling), calibrated against physical OS v1.20 hardware |
 | Firmware ROM required | Yes (user-supplied `Lead 3 OS v1.20` image; silent until loaded) | No (all 256 Alan Marcero programs work out of the box) |
-| 64-sample ASIO CPU (48 kHz, 1.33 ms budget) | `67.1%` idle (`DSP0` + `MC68331` stay live for `HV=$3C` polling), `75.4%` mean / `90.0%` P99 at 24 voices via lock-free multi-core `SharedDspPool` | `< 0.1%` idle (`0.87 ms/s`), `~3.7%` 6-note Bank 1 average (`HQ 2x`), `~10.9%` (`1x`) / `~17.8%` (`HQ 2x`) at 24 voices |
+| 64-sample ASIO CPU (48 kHz, 1.33 ms budget) | `13.1%` idle (`DSP0` + `MC68331` stay live for `HV=$3C` polling), `15.6-16.8%` median / `21.1-27.6%` P99 across 1-24 voices via whole-program `x86_64` `DSP56362` JIT + block-batched multi-core `SharedDspPool` (`0`-sample latency) | `< 0.1%` idle (`0.87 ms/s`), `~3.7%` 6-note Bank 1 average (`HQ 2x`), `~10.9%` (`1x`) / `~17.8%` (`HQ 2x`) at 24 voices |
 | Polyphony and Unison Stacking | 24 hardware voices across 6 DSPs (true voice stacking divides note polyphony, matching hardware) + optional post-DAC stereo Analog Unison | 576-voice pool (`24 logical notes x 24 stacked voices`) with zero polyphony loss, per-voice filter/FM/drive stacking, stereo `Spread`, and `ANALOG` Unison Model (`60%` / `Full` / `Classic` + Body/Vintage) |
 | Multitimbrality and outputs | 4-slot Performance architecture (`Slots A-D`), `Out A/B (Main)` + `Out C/D (Aux)` stereo buses, 704 KB Flash persistence | Single-slot Program architecture, single stereo output |
 | Host automation and visual editing | 37 host parameters (20 synthesis CCs streamed over emulated 31.25-kbps UART; deep editing via hardware encoders + HD44780 LCD, plus Silicon Hardware Inspector) | All 220 parameters (116 core + `4 x 26` Morph matrix) directly host-automatable with sample-accurate response across 3 visual `EDIT` views |
@@ -39,7 +39,7 @@ Both plugins model the Lead 3 (OS v1.20) and ship with the same 256 programs (`B
 
 Both plugins were measured against 44.1 kHz / 24-bit captures of a physical Lead 3 running OS v1.20 (`CC 16` front-panel Unison chorus forced off everywhere so deterministic synthesis and true `1-24` voice `Chord Memory / Stack` are compared cleanly). The `0-100` match score combines spectral RMSE, STFT log-spectral distance, amplitude envelope RMSE, relative level, spectral centroid, and pitch tracking (free-running oscillator and LFO phases across separate takes naturally bound multi-oscillator patch scores below `100`):
 
-| Hardware Benchmark Suite | Cases | `OpenAM-NL3-HW` (`v1.4.9`) Mean / Median (`>=70` / `<50`) | `OpenAM-NL3` (`v0.3.8`) Mean / Median (`>=70` / `<50`) | Key takeaway |
+| Hardware Benchmark Suite | Cases | `OpenAM-NL3-HW` (`v1.5.0`) Mean / Median (`>=70` / `<50`) | `OpenAM-NL3` (`v0.3.8`) Mean / Median (`>=70` / `<50`) | Key takeaway |
 |---|---:|---:|---:|---|
 | `nl3_filters` (all 12 modes, `Classic`, `Dist LP`, `Multi`, `KBT`) | 93 | **89.9 / 91.1** (`87` / `0`) | 48.4 / 46.3 (`25` / `53`) | `NL3-HW` matches every 24-bit fixed-point filter topology (`0.00-0.03 dB` band bias, `0` cases `< 50`); clean-room diverges at high-resonance self-oscillation, `Dist LP` high-Q drive, `Multi Notch`, and `KBT` extremes. |
 | `nl3_osc_sync_fm` (Hard Sync, Synced Noise, 2/4-op FM, 6 `OscMod` modes) | 86 | **82.4 / 89.1** (`68` / `8`) | 46.2 / 39.8 (`19` / `53`) | `NL3-HW` executes exact DSP56362 4-op FM feedback, Hard Sync harmonics, `OscMod DM`, `DIST`, and Filter FM; nonlinear/FM edge cases remain C++ approximations in clean-room. |
@@ -53,7 +53,7 @@ Both plugins were measured against 44.1 kHz / 24-bit captures of a physical Lead
 
 ### Which plugin to choose
 
-- **Use `OpenAM-NL3-HW` when sound accuracy comes first:** If you have the Lead 3 OS v1.20 ROM and want the exact 24-bit fixed-point character of the hardware (especially 4-op Dual Sine FM, Hard Sync, `Dist LP`, `Multi Peak/Notch` vocal/phaser filters, complex Morph patches, or 4-slot Performance layering), `OpenAM-NL3-HW` is effectively a physical Lead 3 inside your DAW. In low-latency 64-sample projects, run 1-2 live instances or freeze/bounce tracks (or use `>= 128`-sample buffers) to accommodate its `67-75%` real-time DSP load.
+- **Use `OpenAM-NL3-HW` when sound accuracy comes first:** If you have the Lead 3 OS v1.20 ROM and want the exact 24-bit fixed-point character of the hardware (especially 4-op Dual Sine FM, Hard Sync, `Dist LP`, `Multi Peak/Notch` vocal/phaser filters, complex Morph patches, or 4-slot Performance layering), `OpenAM-NL3-HW` is effectively a physical Lead 3 inside your DAW. In low-latency 64-sample projects, whole-program `x86_64` `DSP56362` native JIT compilation and 5-worker block-batched TDM wavefront scheduling keep real-time ASIO load around `13%` idle and `16-17%` across 1-24 voices with zero added latency.
 - **Use [OpenAM-NL3](https://github.com/alanmarcero/OpenAM-NL3) when DAW performance, polyphonic unison, and automation come first:** When you want a dozen live instances idling near `0%` CPU (`~11-18%` at 24 voices), huge 8-24x `UNISON STACK` supersaw chords across 576 voices without losing note polyphony, direct host automation across all 220 parameters and 3 dedicated `EDIT` pages, or turnkey installation with no ROM files.
 
 ## Bring your own ROM
@@ -84,7 +84,7 @@ OpenAM-NL3-HW embeds two read-only native Lead 3 SysEx banks authored by Alan Ma
 | Silicon component | Emulation details |
 |---|---|
 | Main CPU | Motorola MC68331 (CPU32 @ 25.166 MHz, `src/hw/Cpu68331.h/.cpp`): 32-bit ISA including `MULS.L`/`MULU.L`/`DIVS.L`/`DIVU.L`, `EXTB.L`, `MOVEC VBR`, Format `$0` exception frames, and Line-F `TBLU`/`TBLS`/`TBLUN`/`TBLSN` table-interpolation instructions (0 illegal ops across boot and runtime). |
-| Synthesis DSPs | 6x Motorola DSP56362 (24-bit fixed-point / 56-bit MAC, `src/hw/Dsp56362.h/.cpp`): complete ISA with direct-threaded pre-decoded execution cache, dead-CCR liveness, parallel multi-core TDM execution, and HI08 bootstrap ROM (0 unknown ops). |
+| Synthesis DSPs | 6x Motorola DSP56362 (24-bit fixed-point / 56-bit MAC, `src/hw/Dsp56362.h/.cpp`, `src/hw/Dsp56362JitX64.h/.cpp`): complete ISA with whole-program `x86_64` native JIT (shared L1i program cache, compile-time `M0-M7` AGU specialization, dead-CCR liveness), causal block-batched multi-core TDM wavefront execution, and HI08 bootstrap ROM (0 unknown ops). |
 | Audio routing | ESAI + DMA0/DMA1 4-channel TDM daisy chain (`DSP5 -> DSP4 -> DSP3 -> DSP2 -> DSP1 -> DSP0 -> 4x 18-bit DACs`) at native 44.1 kHz (2x oversampled 88.2 kHz internal voice synthesis with 12-tap FIR decimation and DAC offset calibration; MIDI A4 = `439.92 Hz`, within 0.3 cents). |
 | Lock-step sync | MC68331 <-> DSP0 `HF3` (`HCR` bit 4) per-sample-pair synchronization and 4,096 Hz SIM Periodic Interrupt Timer (`PITR = 2`). |
 | Memory | 256 KB SRAM (`$100000-$13FFFF`) + 1 MB Intel 28F008 Flash (`$300000-$3FFFFF`), with the 704 KB user filesystem at `$350000` persisted automatically inside DAW project state. |

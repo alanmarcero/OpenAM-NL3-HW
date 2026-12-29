@@ -17,6 +17,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <avrt.h>
+#pragma comment(lib, "avrt.lib")
 #endif
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -148,6 +150,17 @@ void runDspPairTask(void* ctx) noexcept {
     static_cast<Dsp56362*>(ctx)->runOneAudioPair();
 }
 
+struct SlaveWaveTask {
+    Nl3Board* board = nullptr;
+    int dspIdx = 0;
+    int numPairs = 0;
+    int upActive = 6;
+    int gap = 1;
+    uint8_t hi08InitMask = 0;
+    const std::array<std::array<std::array<int32_t, 4>, 2>, 6>* initPrevTx = nullptr;
+    uint8_t* ranFlags = nullptr;
+};
+
 // Process-wide refcounted work-stealing pool for slave DSPs 1..5.
 // Audio-thread dispatch and completion are 100% mutex-free; workers spin briefly across active
 // blocks and park on OS events when idle, while work-stealing prevents scheduler wakeup stalls.
@@ -164,13 +177,26 @@ public:
             return;
         stop_.store(false, std::memory_order_release);
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        const unsigned cap = (hw > 2u) ? std::min(5u, hw - 1u) : ((hw == 2u) ? 1u : 0u);
+        const unsigned cap = (hw > 1u) ? std::min(static_cast<unsigned>(kMaxWorkers), hw - 1u) : 0u;
         numWorkers_ = static_cast<int>(cap);
         for (int i = 0; i < numWorkers_; ++i) {
             slots_[size_t(i)].initWake();
             slots_[size_t(i)].state.store(Slot::kIdle, std::memory_order_relaxed);
             slots_[size_t(i)].awake.store(true, std::memory_order_relaxed);
+            slots_[size_t(i)].usedInBlock.store(false, std::memory_order_relaxed);
             threads_[size_t(i)] = std::thread([this, i]() { workerLoop(i); });
+        }
+    }
+
+    void beginAudioBlock() noexcept {
+        activeBlocks_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void endAudioBlock() noexcept {
+        if (activeBlocks_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            for (int i = 0; i < numWorkers_; ++i) {
+                slots_[size_t(i)].usedInBlock.store(false, std::memory_order_release);
+            }
         }
     }
 
@@ -206,6 +232,7 @@ public:
                 continue;
             slot.fn = fn;
             slot.ctx = ctx;
+            slot.usedInBlock.store(true, std::memory_order_relaxed);
             slot.state.store(Slot::kQueued, std::memory_order_seq_cst);
             if (!slot.awake.load(std::memory_order_seq_cst))
                 slot.signalWake();
@@ -214,7 +241,23 @@ public:
         return -1;
     }
 
+    bool tryStealQueued(int slotIdx, void (*fn)(void*) noexcept, void* ctx) noexcept {
+        if (slotIdx < 0) return false;
+        auto& slot = slots_[size_t(slotIdx)];
+        int expected = Slot::kQueued;
+        if (slot.state.compare_exchange_strong(expected, Slot::kPreparing,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            slot.state.store(Slot::kIdle, std::memory_order_release);
+            fn(ctx);
+            return true;
+        }
+        return false;
+    }
+
     void completeOrSteal(int slotIdx, void (*fn)(void*) noexcept, void* ctx) noexcept {
+        if (slotIdx == -2)
+            return;
         if (slotIdx < 0) {
             fn(ctx);
             return;
@@ -228,13 +271,8 @@ public:
             fn(ctx);
             return;
         }
-        uint32_t spins = 0;
         while (slot.state.load(std::memory_order_acquire) != Slot::kDone) {
             nl3CpuPause();
-            if (++spins == 8192u) {
-                std::this_thread::yield();
-                spins = 0;
-            }
         }
         slot.state.store(Slot::kIdle, std::memory_order_release);
     }
@@ -264,6 +302,7 @@ private:
         enum State : int { kIdle = 0, kPreparing = 1, kQueued = 2, kRunning = 3, kDone = 4 };
         std::atomic<int> state{ kIdle };
         std::atomic<bool> awake{ false };
+        std::atomic<bool> usedInBlock{ false };
         void (*fn)(void*) noexcept = nullptr;
         void* ctx = nullptr;
 #if defined(_WIN32)
@@ -309,10 +348,19 @@ private:
 
     void workerLoop(int idx) {
 #if defined(_WIN32)
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned stride = (hw >= 12u) ? 2u : 1u;
+        SetThreadIdealProcessor(GetCurrentThread(), static_cast<DWORD>(((unsigned(idx) + 1u) * stride) % hw));
+        DWORD mmcssIdx = 0;
+        HANDLE hMmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssIdx);
+        if (hMmcss != nullptr) {
+            AvSetMmThreadPriority(hMmcss, AVRT_PRIORITY_CRITICAL);
+        } else {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
 #endif
         auto& slot = slots_[size_t(idx)];
-        auto hotUntil = std::chrono::steady_clock::now();
+        int postBlockGrace = 0;
         while (!stop_.load(std::memory_order_acquire)) {
             if (slot.state.load(std::memory_order_acquire) == Slot::kQueued) {
                 int expected = Slot::kQueued;
@@ -321,35 +369,41 @@ private:
                                                        std::memory_order_relaxed)) {
                     slot.fn(slot.ctx);
                     slot.state.store(Slot::kDone, std::memory_order_release);
-                    hotUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+                    postBlockGrace = 3;
                     continue;
                 }
             }
-            for (int spin = 0; spin < 128; ++spin) {
-                if (slot.state.load(std::memory_order_relaxed) == Slot::kQueued
-                    || stop_.load(std::memory_order_relaxed))
-                    break;
-                nl3CpuPause();
+            if ((activeBlocks_.load(std::memory_order_acquire) > 0 &&
+                 slot.usedInBlock.load(std::memory_order_relaxed)) ||
+                postBlockGrace > 0) {
+                if (activeBlocks_.load(std::memory_order_relaxed) == 0 && postBlockGrace > 0)
+                    --postBlockGrace;
+                for (int spin = 0; spin < 32; ++spin) {
+                    if (slot.state.load(std::memory_order_relaxed) == Slot::kQueued
+                        || stop_.load(std::memory_order_relaxed))
+                        break;
+                    nl3CpuPause();
+                }
+                continue;
             }
-            if (slot.state.load(std::memory_order_acquire) == Slot::kQueued
-                || stop_.load(std::memory_order_acquire))
-                continue;
-            if (std::chrono::steady_clock::now() < hotUntil)
-                continue;
             slot.awake.store(false, std::memory_order_seq_cst);
             if (slot.state.load(std::memory_order_seq_cst) != Slot::kQueued
                 && !stop_.load(std::memory_order_acquire)) {
                 slot.waitWake();
             }
             slot.awake.store(true, std::memory_order_release);
-            hotUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
         }
+#if defined(_WIN32)
+        if (hMmcss != nullptr)
+            AvRevertMmThreadCharacteristics(hMmcss);
+#endif
     }
 
     std::mutex lifecycleMutex_;
     int refCount_ = 0;
     int numWorkers_ = 0;
     std::atomic<bool> stop_{ false };
+    std::atomic<int> activeBlocks_{ 0 };
     std::array<Slot, kMaxWorkers> slots_{};
     std::array<std::thread, kMaxWorkers> threads_{};
 };
@@ -474,6 +528,10 @@ void Nl3Board::reset(bool formatEmptyFlash) {
     hist          = {};
     for (int ch = 0; ch < 4; ++ch) { recon[ch][0].reset(); recon[ch][1].reset(); }
     tdmPrevTx     = {};
+    pendingAudioPairs_ = 0;
+    batchOutReadPair_ = 0;
+    batchOutTotalPairs_ = 0;
+    for (auto& p : dspBatchProgress_) p.store(0, std::memory_order_relaxed);
     dacMeters.fill(0.0f);
     dspActivity.fill(0.0f);
     scopeL.fill(0.0f);
@@ -554,6 +612,7 @@ uint8_t Nl3Board::read8(uint32_t addr) {
 
     // 3. Six DSP56362 HI08 Host Interfaces ($0FF800..$0FF9FF)
     if (addr >= 0x000FF800u && addr <= 0x000FF9FFu) {
+        if (pendingAudioPairs_ > 0) flushPendingAudioPairs();
         uint8_t reg = static_cast<uint8_t>(addr & 7u);
         for (int i = 0; i < 6; ++i) {
             if ((addr & (1u << (3 + i))) == 0) {
@@ -633,6 +692,7 @@ uint32_t Nl3Board::read32(uint32_t addr) {
                (uint32_t(sram[o + 2]) << 8) | uint32_t(sram[o + 3]);
     }
     if (addr >= 0x000FF800u && addr <= 0x000FF9FFu && (addr & 7u) == 4u) {
+        if (pendingAudioPairs_ > 0) flushPendingAudioPairs();
         for (int i = 0; i < 6; ++i) {
             if ((addr & (1u << (3 + i))) == 0) {
                 return dsps[size_t(i)].hostRead32Data();
@@ -694,6 +754,7 @@ void Nl3Board::write8(uint32_t addr, uint8_t val) {
 
     // 3. Six DSP56362 HI08 Host Interfaces ($0FF800..$0FF9FF)
     if (addr >= 0x000FF800u && addr <= 0x000FF9FFu) {
+        if (pendingAudioPairs_ > 0) flushPendingAudioPairs();
         uint8_t reg = static_cast<uint8_t>(addr & 7u);
         for (int i = 0; i < 6; ++i) {
             if ((addr & (1u << (3 + i))) == 0) {
@@ -744,6 +805,7 @@ void Nl3Board::write8(uint32_t addr, uint8_t val) {
                 ++midiTxCount;
                 break;
             case 0x00FFFC15u: {
+                if (pendingAudioPairs_ > 0) flushPendingAudioPairs();
                 // Bit 6 (0x40) = Active-LOW DSP Reset!
                 bool oldRst = (qsm.portQs & 0x40u) == 0;
                 bool newRst = (val & 0x40u) == 0;
@@ -786,6 +848,7 @@ void Nl3Board::write32(uint32_t addr, uint32_t val) {
     }
     // Fast 32-bit HI08 TX word write (used by $123b60, $123bf6, $123c2c, $123c56!)
     if (addr >= 0x000FF800u && addr <= 0x000FF9FFu && (addr & 7u) == 4u) {
+        if (pendingAudioPairs_ > 0) flushPendingAudioPairs();
         for (int i = 0; i < 6; ++i) {
             if ((addr & (1u << (3 + i))) == 0) {
                 dsps[size_t(i)].hostWrite32Data(val);
@@ -1096,11 +1159,14 @@ void Nl3Board::stepNativeSamplePair() {
     // All active DSPs execute concurrently in parallel across CPU cores!
     // Idle slave DSPs (DSP1..5 with zero voice output X:$14..$17 for >=512 pairs and no HI08 writes)
     // perform bit-exact TDM passthrough (txFrames = rxFrames).
-    static constexpr uint32_t kIdleThresholdPairs = Dsp56362::kIdleThresholdPairs;
     static constexpr std::array<std::array<int32_t, 4>, 2> kZeroFrames{};
+    static constexpr std::array<int32_t, 4> kIdleDacFrame{ -341, -341, -341, -341 };
 
     uint8_t activeMask = 0;
     uint8_t hi08PendingMask = 0;
+    if (dsps[0].hi08.hrxFull || dsps[0].hi08.htxFull) {
+        hi08PendingMask |= 1u;
+    }
     // Load each DSP's upstream RX frames from the previous ESAI TDM shift stage
     dsps[5].audio.rxFrames = kZeroFrames;
     for (int i = 4; i >= 0; --i) {
@@ -1120,7 +1186,33 @@ void Nl3Board::stepNativeSamplePair() {
     }
 
     if (activeMask == 0) {
-        dsps[0].runOneAudioPair();
+        Dsp56362& d0 = dsps[0];
+        const bool rx0Zero = (tdmPrevTx[1] == kZeroFrames);
+        if (rx0Zero && d0.canIdleSkip()) {
+            d0.audio.dacFrames[0] = kIdleDacFrame;
+            d0.audio.dacFrames[1] = kIdleDacFrame;
+        } else {
+            d0.runOneAudioPair();
+            const uint32_t vOr0 = d0.xMem[0x14] | d0.xMem[0x15] | d0.xMem[0x16] | d0.xMem[0x17];
+            const bool hasV0 = (vOr0 != 0u) || d0.hasActiveSynthVoice();
+            if (hasV0) d0.voiceSeenSinceSleep = true;
+            const bool busy0 = !d0.runningMainLoop || hasV0 || !rx0Zero ||
+                               (hi08PendingMask & 1u) != 0u ||
+                               d0.hi08.hrxFull || d0.hi08.htxFull;
+            if (busy0) {
+                d0.silentPairs = 0;
+            } else if (d0.silentPairs < Dsp56362::kIdleThresholdPairs) {
+                ++d0.silentPairs;
+                if (!d0.voiceSeenSinceSleep && d0.silentPairs >= 16u) {
+                    d0.silentPairs = Dsp56362::kIdleThresholdPairs;
+                } else if (d0.silentPairs >= Dsp56362::kIdleThresholdPairs) {
+                    d0.voiceSeenSinceSleep = false;
+                }
+            }
+        }
+    } else {
+        dsps[0].silentPairs = 0;
+        dsps[0].voiceSeenSinceSleep = true;
     }
     if (activeMask != 0 && !multicoreEnabled) {
         for (int i = 5; i >= 1; --i) {
@@ -1142,13 +1234,20 @@ void Nl3Board::stepNativeSamplePair() {
             if ((activeMask & (1u << i)) == 0) continue;
             Dsp56362& d = dsps[size_t(i)];
             const uint32_t voiceOr = d.xMem[0x14] | d.xMem[0x15] | d.xMem[0x16] | d.xMem[0x17];
-            const bool busy = !d.runningMainLoop || voiceOr != 0 ||
+            const bool hasVoice = (voiceOr != 0u) || d.hasActiveSynthVoice();
+            if (hasVoice) d.voiceSeenSinceSleep = true;
+            const bool busy = !d.runningMainLoop || hasVoice ||
                               (hi08PendingMask & (1u << i)) != 0 ||
-                              d.hi08.hrxFull || d.hi08.htxFull || d.hasActiveSynthVoice();
+                              d.hi08.hrxFull || d.hi08.htxFull;
             if (busy) {
                 d.silentPairs = 0;
-            } else if (d.silentPairs < kIdleThresholdPairs) {
+            } else if (d.silentPairs < Dsp56362::kIdleThresholdPairs) {
                 ++d.silentPairs;
+                if (!d.voiceSeenSinceSleep && d.silentPairs >= 16u) {
+                    d.silentPairs = Dsp56362::kIdleThresholdPairs;
+                } else if (d.silentPairs >= Dsp56362::kIdleThresholdPairs) {
+                    d.voiceSeenSinceSleep = false;
+                }
             }
         }
     }
@@ -1203,6 +1302,274 @@ void Nl3Board::stepNativeSamplePair() {
     nativePairReadIdx = 0;
 }
 
+void Nl3Board::flushPendingAudioPairs() {
+    const int n = pendingAudioPairs_;
+    if (n <= 0) return;
+    pendingAudioPairs_ = 0;
+    runAudioPairsBatch(n);
+}
+
+void Nl3Board::runAudioPairsBatch(int numPairs) {
+    if (numPairs <= 0) return;
+    const int baseOut = batchOutTotalPairs_;
+    if (!multicoreEnabled) {
+        for (int t = 0; t < numPairs; ++t) {
+            stepNativeSamplePair();
+            batchNativePairs_[size_t(baseOut + t)] = nativePair;
+        }
+        batchOutTotalPairs_ = baseOut + numPairs;
+        return;
+    }
+
+    if ((dsps[0].hi08.icr & 0x08u) == 0) {
+        for (int t = 0; t < numPairs; ++t) {
+            batchNativePairs_[size_t(baseOut + t)][0].fill(0.0f);
+            batchNativePairs_[size_t(baseOut + t)][1].fill(0.0f);
+        }
+        nativePair[0].fill(0.0f);
+        nativePair[1].fill(0.0f);
+        nativePairReadIdx = 0;
+        batchOutTotalPairs_ = baseOut + numPairs;
+        return;
+    }
+
+    uint8_t activeSlaveMask = 0;
+    uint8_t hi08InitMask = 0;
+    if (dsps[0].hi08.hrxFull || dsps[0].hi08.htxFull)
+        hi08InitMask |= 1u;
+    for (int i = 1; i < 6; ++i) {
+        Dsp56362& d = dsps[size_t(i)];
+        if (d.hi08.hrxFull || d.hi08.htxFull)
+            hi08InitMask |= static_cast<uint8_t>(1u << i);
+        if (!d.canIdleSkip())
+            activeSlaveMask |= static_cast<uint8_t>(1u << i);
+    }
+
+    if (activeSlaveMask == 0) {
+        for (int t = 0; t < numPairs; ++t) {
+            stepNativeSamplePair();
+            batchNativePairs_[size_t(baseOut + t)] = nativePair;
+        }
+        batchOutTotalPairs_ = baseOut + numPairs;
+        return;
+    }
+
+    if (!hasPoolRef_) {
+        SharedDspPool::instance().acquire();
+        hasPoolRef_ = true;
+    }
+    auto& pool = SharedDspPool::instance();
+
+    static constexpr std::array<std::array<int32_t, 4>, 2> kZeroFrames{};
+    constexpr float kScale18 = 1.0f / 131072.0f;
+    constexpr float kScale24 = 1.0f / 8388608.0f;
+    constexpr int32_t kDacDcBias = 341;
+    constexpr float kDcPole = 0.9987186f;
+    constexpr float kDacLpfAlpha = 0.8820269f;
+
+    const auto initPrevTx = tdmPrevTx;
+    std::array<std::array<uint8_t, kMaxBatchPairs>, 6> slaveRan{};
+    for (int i = 1; i < 6; ++i) {
+        dspBatchProgress_[size_t(i)].store(0, std::memory_order_relaxed);
+    }
+
+    auto runSlaveWavefn = [](void* rawCtx) noexcept {
+        static constexpr std::array<std::array<int32_t, 4>, 2> kZero{};
+        constexpr float kSc24 = 1.0f / 8388608.0f;
+        auto& task = *static_cast<SlaveWaveTask*>(rawCtx);
+        Nl3Board& b = *task.board;
+        const int i = task.dspIdx;
+        Dsp56362& d = b.dsps[size_t(i)];
+        for (int t = 0; t < task.numPairs; ++t) {
+            if (t < task.gap) {
+                const int srcIdx = i + 1 + t;
+                d.audio.rxFrames = (srcIdx <= 5) ? (*task.initPrevTx)[size_t(srcIdx)] : kZero;
+            } else if (task.upActive > 5) {
+                d.audio.rxFrames = kZero;
+            } else {
+                const int srcPair = t - task.gap;
+                while (b.dspBatchProgress_[size_t(task.upActive)].load(std::memory_order_acquire) <= srcPair) {
+                    nl3CpuPause();
+                }
+                d.audio.rxFrames = b.tdmBatchFrames_[size_t(task.upActive)][size_t(srcPair)];
+            }
+
+            if (t > 0 && d.canIdleSkip()) {
+                d.audio.txFrames = d.audio.rxFrames;
+                task.ranFlags[t] = 0u;
+                b.batchVoicePeaks_[size_t(i)][size_t(t)] = 0.0f;
+            } else {
+                task.ranFlags[t] = 1u;
+                d.runOneAudioPair();
+                const uint32_t voiceOr = d.xMem[0x14] | d.xMem[0x15] | d.xMem[0x16] | d.xMem[0x17];
+                const bool hasVoice = (voiceOr != 0u) || d.hasActiveSynthVoice();
+                if (hasVoice) d.voiceSeenSinceSleep = true;
+                const bool preHi08 = (t == 0) && ((task.hi08InitMask & (1u << i)) != 0u);
+                const bool busy = !d.runningMainLoop || hasVoice || preHi08 ||
+                                  d.hi08.hrxFull || d.hi08.htxFull;
+                if (busy) {
+                    d.silentPairs = 0;
+                } else if (d.silentPairs < Dsp56362::kIdleThresholdPairs) {
+                    ++d.silentPairs;
+                    if (!d.voiceSeenSinceSleep && d.silentPairs >= 16u) {
+                        d.silentPairs = Dsp56362::kIdleThresholdPairs;
+                    } else if (d.silentPairs >= Dsp56362::kIdleThresholdPairs) {
+                        d.voiceSeenSinceSleep = false;
+                    }
+                }
+                float peak = 0.0f;
+                for (int ch = 0; ch < 4; ++ch) {
+                    int32_t v = static_cast<int32_t>((d.xMem[0x14 + ch] & 0xFFFFFFu) << 8) >> 8;
+                    peak = std::max(peak, std::fabs(float(v) * kSc24));
+                }
+                b.batchVoicePeaks_[size_t(i)][size_t(t)] = peak;
+            }
+            b.tdmBatchFrames_[size_t(i)][size_t(t)] = d.audio.txFrames;
+            b.dspBatchProgress_[size_t(i)].store(t + 1, std::memory_order_release);
+        }
+    };
+
+    std::array<SlaveWaveTask, 6> tasks{};
+    std::array<int, 6> slotIds{ -2, -2, -2, -2, -2, -2 };
+    for (int i = 5; i >= 1; --i) {
+        if ((activeSlaveMask & (1u << i)) == 0u) continue;
+        int up = i + 1;
+        while (up <= 5 && (activeSlaveMask & (1u << up)) == 0u) ++up;
+        tasks[size_t(i)] = SlaveWaveTask{
+            this, i, numPairs, up, up - i, hi08InitMask, &initPrevTx, slaveRan[size_t(i)].data()
+        };
+        slotIds[size_t(i)] = pool.tryDispatch(+runSlaveWavefn, &tasks[size_t(i)]);
+    }
+
+    // Any overflow task (on <6-thread CPUs) executes in upstream-first topological order
+    for (int i = 5; i >= 1; --i) {
+        if (slotIds[size_t(i)] == -1) {
+            (+runSlaveWavefn)(&tasks[size_t(i)]);
+            slotIds[size_t(i)] = -2;
+        }
+    }
+
+    int up0 = 1;
+    while (up0 <= 5 && (activeSlaveMask & (1u << up0)) == 0u) ++up0;
+    const int gap0 = up0;
+    Dsp56362& d0 = dsps[0];
+    for (int t = 0; t < numPairs; ++t) {
+        if (t < gap0) {
+            const int srcIdx = 1 + t;
+            d0.audio.rxFrames = (srcIdx <= 5) ? initPrevTx[size_t(srcIdx)] : kZeroFrames;
+        } else {
+            const int srcPair = t - gap0;
+            while (dspBatchProgress_[size_t(up0)].load(std::memory_order_acquire) <= srcPair) {
+                for (int v = 5; v >= 1; --v) {
+                    if (slotIds[size_t(v)] >= 0 &&
+                        pool.tryStealQueued(slotIds[size_t(v)], +runSlaveWavefn, &tasks[size_t(v)])) {
+                        slotIds[size_t(v)] = -2;
+                        break;
+                    }
+                }
+                nl3CpuPause();
+            }
+            d0.audio.rxFrames = tdmBatchFrames_[size_t(up0)][size_t(srcPair)];
+        }
+        d0.runOneAudioPair();
+        dacBatchFrames_[size_t(t)] = d0.audio.dacFrames;
+        float peak0 = 0.0f;
+        for (int ch = 0; ch < 4; ++ch) {
+            int32_t v = static_cast<int32_t>((d0.xMem[0x14 + ch] & 0xFFFFFFu) << 8) >> 8;
+            peak0 = std::max(peak0, std::fabs(float(v) * kScale24));
+        }
+        batchVoicePeaks_[0][size_t(t)] = peak0;
+    }
+
+    for (int i = 5; i >= 1; --i) {
+        if ((activeSlaveMask & (1u << i)) != 0u) {
+            pool.completeOrSteal(slotIds[size_t(i)], +runSlaveWavefn, &tasks[size_t(i)]);
+        }
+    }
+
+    auto getTxAt = [&](int m, int t) -> const std::array<std::array<int32_t, 4>, 2>& {
+        while (m <= 5 && (activeSlaveMask & (1u << m)) == 0u) {
+            if (t == 0) return (m + 1 <= 5) ? initPrevTx[size_t(m + 1)] : kZeroFrames;
+            --t;
+            ++m;
+        }
+        if (m > 5) return kZeroFrames;
+        return tdmBatchFrames_[size_t(m)][size_t(t)];
+    };
+
+    for (int i = 1; i < 6; ++i) {
+        tdmPrevTx[size_t(i)] = getTxAt(i, numPairs - 1);
+        dsps[size_t(i)].audio.txFrames = tdmPrevTx[size_t(i)];
+        if ((activeSlaveMask & (1u << i)) == 0u) {
+            dsps[size_t(i)].audio.rxFrames = tdmPrevTx[size_t(i)];
+            for (int t = 0; t < numPairs; ++t) batchVoicePeaks_[size_t(i)][size_t(t)] = 0.0f;
+        }
+    }
+
+    for (int t = 0; t < numPairs; ++t) {
+        uint8_t ranMask = 0;
+        for (int i = 1; i < 6; ++i) {
+            if (slaveRan[size_t(i)][size_t(t)]) ranMask |= static_cast<uint8_t>(1u << i);
+        }
+        if (ranMask != 0u) {
+            d0.silentPairs = 0;
+            d0.voiceSeenSinceSleep = true;
+        } else {
+            const bool rx0Zero = ((t == 0) ? initPrevTx[1] : getTxAt(1, t - 1)) == kZeroFrames;
+            const bool hasV0 = (batchVoicePeaks_[0][size_t(t)] > 0.0f) || d0.hasActiveSynthVoice();
+            if (hasV0) d0.voiceSeenSinceSleep = true;
+            const bool preHi0 = (t == 0) && ((hi08InitMask & 1u) != 0u);
+            const bool busy0 = !d0.runningMainLoop || hasV0 || !rx0Zero || preHi0 ||
+                               d0.hi08.hrxFull || d0.hi08.htxFull;
+            if (busy0) {
+                d0.silentPairs = 0;
+            } else if (d0.silentPairs < Dsp56362::kIdleThresholdPairs) {
+                ++d0.silentPairs;
+                if (!d0.voiceSeenSinceSleep && d0.silentPairs >= 16u) {
+                    d0.silentPairs = Dsp56362::kIdleThresholdPairs;
+                } else if (d0.silentPairs >= Dsp56362::kIdleThresholdPairs) {
+                    d0.voiceSeenSinceSleep = false;
+                }
+            }
+        }
+
+        auto& outPair = batchNativePairs_[size_t(baseOut + t)];
+        for (int f = 0; f < 2; ++f) {
+            for (int ch = 0; ch < 4; ++ch) {
+                int32_t raw = dacBatchFrames_[size_t(t)][size_t(f)][size_t(ch)] + kDacDcBias;
+                float rawF = static_cast<float>(raw) * kScale18;
+                float hp = rawF - dacDcIn[size_t(ch)] + kDcPole * dacDcOut[size_t(ch)];
+                if (hp > -1e-20f && hp < 1e-20f) hp = 0.0f;
+                dacDcIn[size_t(ch)] = rawF;
+                dacDcOut[size_t(ch)] = hp;
+                float s = dacLpf[size_t(ch)] + kDacLpfAlpha * (hp - dacLpf[size_t(ch)]);
+                if (s > -1e-20f && s < 1e-20f) s = 0.0f;
+                dacLpf[size_t(ch)] = s;
+                outPair[size_t(f)][size_t(ch)] = s;
+                float a = std::fabs(s);
+                if (a > dacMeters[size_t(ch)]) dacMeters[size_t(ch)] = a;
+                else {
+                    float dm = dacMeters[size_t(ch)] * 0.9992f;
+                    dacMeters[size_t(ch)] = (dm < 1e-20f) ? 0.0f : dm;
+                }
+            }
+        }
+
+        for (int i = 0; i < 6; ++i) {
+            const float peak = batchVoicePeaks_[size_t(i)][size_t(t)];
+            if (peak > dspActivity[size_t(i)]) dspActivity[size_t(i)] = peak;
+            else {
+                float dm = dspActivity[size_t(i)] * 0.995f;
+                dspActivity[size_t(i)] = (dm < 1e-20f) ? 0.0f : dm;
+            }
+        }
+    }
+
+    nativePair = batchNativePairs_[size_t(baseOut + numPairs - 1)];
+    nativePairReadIdx = 0;
+    batchOutTotalPairs_ = baseOut + numPairs;
+}
+
 bool Nl3Board::boot(int maxVirtualMs) {
     if (!rom.valid) return false;
     // Step MC68331 in 1 ms increments until all 6 DSPs have HF0 asserted AND OS leaves splash screen
@@ -1247,6 +1614,16 @@ void Nl3Board::processAudio4(float* outA, float* outB, float* outC, float* outD,
         return;
     }
 
+    struct PoolBlockScope {
+        bool active = false;
+        explicit PoolBlockScope(bool en) noexcept : active(en) {
+            if (active) SharedDspPool::instance().beginAudioBlock();
+        }
+        ~PoolBlockScope() noexcept {
+            if (active) SharedDspPool::instance().endAudioBlock();
+        }
+    } poolScope(multicoreEnabled);
+
     const double ratio = nativeSampleRate / hostSampleRate;
     const double secPerNativePair = 2.0 / nativeSampleRate;
     const bool splitAux = (outC != nullptr && outD != nullptr);
@@ -1261,12 +1638,53 @@ void Nl3Board::processAudio4(float* outA, float* outB, float* outC, float* outD,
         return ((c3 * x + c2) * x + c1) * x + c0;
     };
 
+    auto refillBatchPairs = [&](int startSampleIdx) {
+        int needed = 0;
+        if (unityRate) {
+            int simIdx = nativePairReadIdx;
+            for (int s = startSampleIdx; s < numSamples && needed < kMaxBatchPairs; ++s) {
+                if (simIdx >= 2) {
+                    ++needed;
+                    simIdx = 0;
+                    if (needed >= kMaxBatchPairs) break;
+                }
+                ++simIdx;
+            }
+        } else {
+            double simPos = resamplePos;
+            int simIdx = nativePairReadIdx;
+            for (int s = startSampleIdx; s < numSamples && needed < kMaxBatchPairs; ++s) {
+                while (simPos >= 1.0) {
+                    simPos -= 1.0;
+                    if (simIdx >= 2) {
+                        ++needed;
+                        simIdx = 0;
+                        if (needed >= kMaxBatchPairs) break;
+                    }
+                    ++simIdx;
+                }
+                simPos += ratio;
+            }
+        }
+        if (needed < 1) needed = 1;
+        batchOutReadPair_ = 0;
+        batchOutTotalPairs_ = 0;
+        pendingAudioPairs_ = 0;
+        for (int p = 0; p < needed; ++p) {
+            stepCpuForDuration(secPerNativePair);
+            ++pendingAudioPairs_;
+        }
+        flushPendingAudioPairs();
+    };
+
     for (int i = 0; i < numSamples; ++i) {
         float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
         if (unityRate) {
             if (nativePairReadIdx >= 2) {
-                stepCpuForDuration(secPerNativePair);
-                stepNativeSamplePair();
+                if (batchOutReadPair_ >= batchOutTotalPairs_)
+                    refillBatchPairs(i);
+                nativePair = batchNativePairs_[size_t(batchOutReadPair_++)];
+                nativePairReadIdx = 0;
             }
             const auto& fr = nativePair[size_t(nativePairReadIdx++)];
             c0 = fr[0]; c1 = fr[1]; c2 = fr[2]; c3 = fr[3];
@@ -1280,8 +1698,10 @@ void Nl3Board::processAudio4(float* outA, float* outB, float* outC, float* outD,
             while (resamplePos >= 1.0) {
                 resamplePos -= 1.0;
                 if (nativePairReadIdx >= 2) {
-                    stepCpuForDuration(secPerNativePair);
-                    stepNativeSamplePair();
+                    if (batchOutReadPair_ >= batchOutTotalPairs_)
+                        refillBatchPairs(i);
+                    nativePair = batchNativePairs_[size_t(batchOutReadPair_++)];
+                    nativePairReadIdx = 0;
                 }
                 const auto& fr = nativePair[size_t(nativePairReadIdx++)];
                 for (int ch = 0; ch < 4; ++ch) {

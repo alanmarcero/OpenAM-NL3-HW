@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)) && defined(__has_attribute)
@@ -19,10 +20,15 @@
 
 namespace nl3 {
 
+class Dsp56362JitX64;
+struct Dsp56362JitBridge;
+
 // Clean-room Motorola DSP56362 24-bit fixed-point DSP core with HI08, ESAI, and DMA0/DMA1.
 // Implements the complete instruction set and hardware architecture required to execute the
 // Lead 3 6-DSP synthesis firmware unmodified at native 24-bit precision.
 class Dsp56362 {
+    friend class Dsp56362JitX64;
+    friend struct Dsp56362JitBridge;
 public:
     static constexpr uint32_t kMemSize = 0x4000; // 16K words each for P, X, Y internal RAM
     static constexpr uint32_t kMask24  = 0x00FFFFFFu;
@@ -73,6 +79,26 @@ public:
     std::array<uint32_t, 8> r{};
     std::array<uint32_t, 8> n{};
     std::array<uint32_t, 8> m{};
+    std::array<uint32_t, 8> mBaseMask{}; // 0xFFFFFFFF = linear, 0 = bit-rev, else ~(p2 - 1)
+    std::array<uint32_t, 8> mModVal{};   // m[i] & 0x7FFF when modulo
+    void updateModCache(uint8_t idx) noexcept {
+        const uint32_t mod = m[idx & 7u] & kMask24;
+        if ((mod & 0xFFFFu) == 0xFFFFu) {
+            mBaseMask[idx & 7u] = 0xFFFFFFFFu;
+            mModVal[idx & 7u] = 0u;
+            return;
+        }
+        const uint32_t mv = mod & 0x7FFFu;
+        if (mod == 0u || mv == 0u) {
+            mBaseMask[idx & 7u] = 0u;
+            mModVal[idx & 7u] = 0u;
+            return;
+        }
+        uint32_t p2 = 1u;
+        while (p2 <= mv) p2 <<= 1;
+        mBaseMask[idx & 7u] = ~(p2 - 1u);
+        mModVal[idx & 7u] = mv;
+    }
 
     // Program Control Unit (PCU)
     uint32_t pc  = 0;
@@ -121,6 +147,7 @@ public:
         ParPm2Ea,
         ParIfcc,
         ParLMove,
+        ParPm0,
         ParGeneric,
         Nop,
         Rts,
@@ -129,15 +156,29 @@ public:
         Jcc12,
         BraShort,
         BccShort,
+        BccLong,
+        BraLong,
         LuaOff7,
         MulShift,
         Tcc,
         AslAsrImm,
         Normf,
         MoveRnDisp,
+        MoveLongDisp,
         DoImm,
         Mpyi,
+        DmacMulti,
         Extractu,
+        Clb,
+        MovecImm,
+        MovecAa,
+        MovepReg,
+        ImmAlu,
+        AndiOri,
+        BitOpConstAddr,
+        BitOpEa,
+        MovepImmPp,
+        FrameSyncBrclr,
         JsrEa,
         Div,
         NonParFallback
@@ -147,10 +188,15 @@ public:
         Mpy,
         AddSubAcc,
         AddSubXy,
+        AddSubPair,
         TfrAcc,
         TfrXy,
         Clr,
         Shift1,
+        LsrLsl1,
+        AbsNeg,
+        Cmpm,
+        Maxm,
         Tst,
         Rnd,
         Generic
@@ -167,9 +213,10 @@ public:
         uint8_t  c       = 0;
         uint8_t  d       = 0;
         uint8_t  stepPc  = 1;     // 1 + fused trailing NOP count (never crosses loop end)
-        uint8_t  needCcr = 1;     // 0 = CCR provably dead before next unconditional overwrite
+        uint8_t  needCcr = 7;     // 3-bit liveness mask: bit0=NZV, bit1=EU, bit2=C (0=dead)
     };
     std::vector<DecodedOp> pCache;
+    std::unique_ptr<Dsp56362JitX64> jit_;
     bool pCacheAnalyzed = false;
     bool pHandlersBound = false;
     void analyzeProgramCache();
@@ -232,6 +279,7 @@ public:
     uint32_t lastUnknownOp = 0;
     bool     runningMainLoop = false;
     bool     waitingForFrame = false;
+    bool     voiceSeenSinceSleep = true;
 
     static constexpr uint32_t kIdleThresholdPairs = 512u;
     void wakeFromHost() {
@@ -247,7 +295,7 @@ public:
                    pMem[base + 2] == 0x64F400u && pMem[base + 3] == 0x000180u &&
                    pMem[base + 4] == 0x0D0300u;
         };
-        if (!matchLoopArgs(0x01A2u) && !matchLoopArgs(0x01A1u)) return true;
+        if (!matchLoopArgs(0x01A2u) && !matchLoopArgs(0x01A1u) && !matchLoopArgs(0x018Du)) return true;
         for (uint32_t v = 0; v < 4; ++v) {
             if (yMem[0x0208u + v * 0x51u] != 0xFFFFFEu) return true;
             if ((xMem[0x019Cu + v * 0x20u] | xMem[0x019Du + v * 0x20u]) != 0u) return true;
@@ -261,6 +309,9 @@ public:
     }
 
     Dsp56362();
+    ~Dsp56362();
+    Dsp56362(Dsp56362&&) noexcept;
+    Dsp56362& operator=(Dsp56362&&) noexcept;
     void reset(int id);
 
     // Host (MC68331) HI08 bus access (regOffset = 0..7)

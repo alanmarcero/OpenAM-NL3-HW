@@ -1426,8 +1426,290 @@ int Cpu68331::stepBatch(Bus68k& bus, int maxCycles) {
         totalCycles += static_cast<uint64_t>(cyc);
         return cyc;
     }
+
+    uint8_t* const sram = fastSram_;
+    if (sram == nullptr) {
+        int elapsed = 0;
+        while (elapsed < maxCycles && !halted && !stopped) {
+            elapsed += step(bus);
+        }
+        return elapsed;
+    }
+
+    auto rd8 = [&](uint32_t addr) -> uint8_t {
+        const uint32_t off = (addr & 0x00FFFFFFu) - 0x00100000u;
+        if (off < 0x00040000u) return sram[off];
+        return busRead8(bus, addr);
+    };
+    auto rd16 = [&](uint32_t addr) -> uint16_t {
+        const uint32_t off = (addr & 0x00FFFFFFu) - 0x00100000u;
+        if (off < 0x0003FFFFu) return loadBe16(sram + off);
+        return busRead16(bus, addr);
+    };
+    auto rd32 = [&](uint32_t addr) -> uint32_t {
+        const uint32_t off = (addr & 0x00FFFFFFu) - 0x00100000u;
+        if (off < 0x0003FFFDu) return loadBe32(sram + off);
+        return busRead32(bus, addr);
+    };
+    auto wr8 = [&](uint32_t addr, uint8_t val) {
+        const uint32_t off = (addr & 0x00FFFFFFu) - 0x00100000u;
+        if (off < 0x00040000u) { sram[off] = val; return; }
+        busWrite8(bus, addr, val);
+    };
+    auto wr16 = [&](uint32_t addr, uint16_t val) {
+        const uint32_t off = (addr & 0x00FFFFFFu) - 0x00100000u;
+        if (off < 0x0003FFFFu) { storeBe16(sram + off, val); return; }
+        busWrite16(bus, addr, val);
+    };
+    auto wr32 = [&](uint32_t addr, uint32_t val) {
+        const uint32_t off = (addr & 0x00FFFFFFu) - 0x00100000u;
+        if (off < 0x0003FFFDu) { storeBe32(sram + off, val); return; }
+        busWrite32(bus, addr, val);
+    };
+
     int elapsed = 0;
     while (elapsed < maxCycles && !halted && !stopped) {
+        const uint32_t pOff = (pc & 0x00FFFFFFu) - 0x00100000u;
+        if (pOff >= 0x0003FFF0u) {
+            elapsed += step(bus);
+            continue;
+        }
+
+        const uint8_t* const ip = sram + pOff;
+        const uint16_t op = loadBe16(ip);
+        switch (op >> 12) {
+            case 0x7: { // MOVEQ #imm8, Dn
+                const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(op & 0xFFu)));
+                d[(op >> 9) & 7u] = v;
+                sr = static_cast<uint16_t>((sr & ~(SR_N | SR_Z | SR_V | SR_C))
+                    | ((v == 0u) ? SR_Z : 0u)
+                    | ((v & 0x80000000u) ? SR_N : 0u));
+                pc += 2u;
+                ++totalInsns;
+                totalCycles += 4u;
+                elapsed += 4;
+                continue;
+            }
+            case 0x6: { // BRA / BSR / Bcc
+                const uint8_t cc = static_cast<uint8_t>((op >> 8) & 0xFu);
+                const uint32_t basePc = pc + 2u;
+                uint32_t nextPc = basePc;
+                int32_t disp = static_cast<int8_t>(op & 0xFFu);
+                if (disp == 0) {
+                    disp = static_cast<int16_t>(loadBe16(ip + 2));
+                    nextPc += 2u;
+                } else if (disp == -1) {
+                    disp = static_cast<int32_t>(loadBe32(ip + 2));
+                    nextPc += 4u;
+                }
+                int cyc = 6;
+                if (cc == 0u) {
+                    pc = static_cast<uint32_t>(basePc + disp);
+                    cyc = 8;
+                } else if (cc == 1u) {
+                    a[7] -= 4u;
+                    wr32(a[7], nextPc);
+                    pc = static_cast<uint32_t>(basePc + disp);
+                    cyc = 16;
+                } else if (testCond(cc)) {
+                    pc = static_cast<uint32_t>(basePc + disp);
+                    cyc = 8;
+                } else {
+                    pc = nextPc;
+                }
+                ++totalInsns;
+                totalCycles += static_cast<uint64_t>(cyc);
+                elapsed += cyc;
+                continue;
+            }
+            case 0x5: { // DBcc / ADDQ / SUBQ
+                const uint8_t szc = static_cast<uint8_t>((op >> 6) & 3u);
+                const uint8_t mode = static_cast<uint8_t>((op >> 3) & 7u);
+                const uint8_t reg = static_cast<uint8_t>(op & 7u);
+                if (szc == 3u && mode == 1u) {
+                    const uint8_t cc = static_cast<uint8_t>((op >> 8) & 0xFu);
+                    const uint32_t basePc = pc + 2u;
+                    const int16_t disp = static_cast<int16_t>(loadBe16(ip + 2));
+                    int cyc = 12;
+                    pc = basePc + 2u;
+                    if (!testCond(cc)) {
+                        const uint16_t cnt = static_cast<uint16_t>((d[reg] & 0xFFFFu) - 1u);
+                        d[reg] = (d[reg] & 0xFFFF0000u) | cnt;
+                        if (cnt != 0xFFFFu) {
+                            pc = static_cast<uint32_t>(basePc + disp);
+                            cyc = 10;
+                        }
+                    }
+                    ++totalInsns;
+                    totalCycles += static_cast<uint64_t>(cyc);
+                    elapsed += cyc;
+                    continue;
+                }
+                if (szc < 3u && mode == 1u) {
+                    uint32_t imm = (op >> 9) & 7u;
+                    if (imm == 0u) imm = 8u;
+                    a[reg] = (op & 0x0100u) ? (a[reg] - imm) : (a[reg] + imm);
+                    pc += 2u;
+                    ++totalInsns;
+                    totalCycles += 4u;
+                    elapsed += 4;
+                    continue;
+                }
+                if (szc == 2u && mode == 0u) {
+                    uint32_t imm = (op >> 9) & 7u;
+                    if (imm == 0u) imm = 8u;
+                    pc += 2u;
+                    d[reg] = (op & 0x0100u) ? doSub(d[reg], imm, Size::Long, false, true)
+                                            : doAdd(d[reg], imm, Size::Long, false, true);
+                    ++totalInsns;
+                    totalCycles += 6u;
+                    elapsed += 6;
+                    continue;
+                }
+                break;
+            }
+            case 0x1:
+            case 0x2:
+            case 0x3: { // MOVE.B / MOVE.L / MOVE.W & MOVEA.L / MOVEA.W (modes 0..5 + #imm/xxx.L)
+                const uint8_t srcMode = static_cast<uint8_t>((op >> 3) & 7u);
+                const uint8_t srcReg  = static_cast<uint8_t>(op & 7u);
+                const uint8_t dstReg  = static_cast<uint8_t>((op >> 9) & 7u);
+                const uint8_t dstMode = static_cast<uint8_t>((op >> 6) & 7u);
+                const uint8_t topNib  = static_cast<uint8_t>(op >> 12);
+                const uint8_t bytes   = (topNib == 1u) ? 1u : ((topNib == 3u) ? 2u : 4u);
+                const bool srcOk = (srcMode <= 5u && !(bytes == 1u && srcMode == 1u)) ||
+                                   (srcMode == 7u && (srcReg == 1u || srcReg == 4u));
+                const bool dstOk = (dstMode <= 5u && !(bytes == 1u && dstMode == 1u)) ||
+                                   (dstMode == 7u && dstReg == 1u);
+                if (srcOk && dstOk) {
+                    uint32_t curOff = 2u;
+                    uint32_t val = 0u;
+                    if (srcMode == 0u) {
+                        val = d[srcReg];
+                    } else if (srcMode == 1u) {
+                        val = a[srcReg];
+                    } else if (srcMode == 7u && srcReg == 4u) {
+                        if (bytes == 4u) { val = loadBe32(ip + curOff); curOff += 4u; }
+                        else             { val = loadBe16(ip + curOff); curOff += 2u; }
+                    } else {
+                        uint32_t sAddr = 0u;
+                        const uint32_t sStep = (bytes == 1u && srcReg == 7u) ? 2u : bytes;
+                        if (srcMode == 2u)      { sAddr = a[srcReg]; }
+                        else if (srcMode == 3u) { sAddr = a[srcReg]; a[srcReg] += sStep; }
+                        else if (srcMode == 4u) { a[srcReg] -= sStep; sAddr = a[srcReg]; }
+                        else if (srcMode == 5u) { sAddr = static_cast<uint32_t>(a[srcReg] + static_cast<int16_t>(loadBe16(ip + curOff))); curOff += 2u; }
+                        else                    { sAddr = loadBe32(ip + curOff); curOff += 4u; }
+                        val = (bytes == 1u) ? rd8(sAddr) : ((bytes == 2u) ? rd16(sAddr) : rd32(sAddr));
+                    }
+
+                    if (dstMode == 1u) {
+                        a[dstReg] = (bytes == 2u) ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(val & 0xFFFFu))) : val;
+                    } else {
+                        if (dstMode == 0u) {
+                            if (bytes == 4u)      d[dstReg] = val;
+                            else if (bytes == 2u) d[dstReg] = (d[dstReg] & 0xFFFF0000u) | (val & 0xFFFFu);
+                            else                  d[dstReg] = (d[dstReg] & 0xFFFFFF00u) | (val & 0xFFu);
+                        } else {
+                            uint32_t dAddr = 0u;
+                            const uint32_t dStep = (bytes == 1u && dstReg == 7u) ? 2u : bytes;
+                            if (dstMode == 2u)      { dAddr = a[dstReg]; }
+                            else if (dstMode == 3u) { dAddr = a[dstReg]; a[dstReg] += dStep; }
+                            else if (dstMode == 4u) { a[dstReg] -= dStep; dAddr = a[dstReg]; }
+                            else if (dstMode == 5u) { dAddr = static_cast<uint32_t>(a[dstReg] + static_cast<int16_t>(loadBe16(ip + curOff))); curOff += 2u; }
+                            else                    { dAddr = loadBe32(ip + curOff); curOff += 4u; }
+                            if (bytes == 1u)      wr8(dAddr, static_cast<uint8_t>(val));
+                            else if (bytes == 2u) wr16(dAddr, static_cast<uint16_t>(val));
+                            else                  wr32(dAddr, val);
+                        }
+                        const uint32_t m = (bytes == 1u) ? (val & 0xFFu) : ((bytes == 2u) ? (val & 0xFFFFu) : val);
+                        const uint32_t sb = (bytes == 1u) ? 0x80u : ((bytes == 2u) ? 0x8000u : 0x80000000u);
+                        sr = static_cast<uint16_t>((sr & ~(SR_N | SR_Z | SR_V | SR_C))
+                            | ((m == 0u) ? SR_Z : 0u)
+                            | ((m & sb) ? SR_N : 0u));
+                    }
+                    pc += curOff;
+                    ++totalInsns;
+                    totalCycles += 4u;
+                    elapsed += 4;
+                    continue;
+                }
+                break;
+            }
+            case 0x4: { // RTS, NOP, LEA d16(An)/(An)/xxx.L, TST Dn
+                if (op == 0x4E75u) {
+                    pc = rd32(a[7]);
+                    a[7] += 4u;
+                    ++totalInsns;
+                    totalCycles += 12u;
+                    elapsed += 12;
+                    continue;
+                }
+                if (op == 0x4E71u) {
+                    pc += 2u;
+                    ++totalInsns;
+                    totalCycles += 4u;
+                    elapsed += 4;
+                    continue;
+                }
+                if ((op & 0xFF00u) == 0x4A00u && ((op >> 6) & 3u) < 3u && ((op >> 3) & 7u) == 0u) {
+                    const uint8_t szc = static_cast<uint8_t>((op >> 6) & 3u);
+                    setNZ(d[op & 7u], (szc == 0u) ? Size::Byte : ((szc == 1u) ? Size::Word : Size::Long));
+                    pc += 2u;
+                    ++totalInsns;
+                    totalCycles += 4u;
+                    elapsed += 4;
+                    continue;
+                }
+                if ((op & 0x01C0u) == 0x01C0u) {
+                    const uint8_t mode = static_cast<uint8_t>((op >> 3) & 7u);
+                    const uint8_t reg  = static_cast<uint8_t>(op & 7u);
+                    const uint8_t areg = static_cast<uint8_t>((op >> 9) & 7u);
+                    if (mode == 2u) {
+                        a[areg] = a[reg];
+                        pc += 2u;
+                        ++totalInsns; totalCycles += 4u; elapsed += 4;
+                        continue;
+                    }
+                    if (mode == 5u) {
+                        a[areg] = static_cast<uint32_t>(a[reg] + static_cast<int16_t>(loadBe16(ip + 2)));
+                        pc += 4u;
+                        ++totalInsns; totalCycles += 4u; elapsed += 4;
+                        continue;
+                    }
+                    if (mode == 7u && reg == 1u) {
+                        a[areg] = loadBe32(ip + 2);
+                        pc += 6u;
+                        ++totalInsns; totalCycles += 4u; elapsed += 4;
+                        continue;
+                    }
+                }
+                break;
+            }
+            case 0xB: { // CMP Dn / CMPA Ry, Ax
+                const uint8_t regX   = static_cast<uint8_t>((op >> 9) & 7u);
+                const uint8_t opmode = static_cast<uint8_t>((op >> 6) & 7u);
+                const uint8_t mode   = static_cast<uint8_t>((op >> 3) & 7u);
+                const uint8_t regY   = static_cast<uint8_t>(op & 7u);
+                if (opmode < 3u && mode == 0u) {
+                    const Size sz = (opmode == 0u) ? Size::Byte : ((opmode == 1u) ? Size::Word : Size::Long);
+                    pc += 2u;
+                    doCmp(d[regX], d[regY], sz);
+                    ++totalInsns; totalCycles += 6u; elapsed += 6;
+                    continue;
+                }
+                if ((opmode == 3u || opmode == 7u) && mode <= 1u) {
+                    uint32_t src = (mode == 0u) ? d[regY] : a[regY];
+                    if (opmode == 3u) src = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(src & 0xFFFFu)));
+                    pc += 2u;
+                    doCmp(a[regX], src, Size::Long);
+                    ++totalInsns; totalCycles += 6u; elapsed += 6;
+                    continue;
+                }
+                break;
+            }
+            default:
+                break;
+        }
         elapsed += step(bus);
     }
     return elapsed;

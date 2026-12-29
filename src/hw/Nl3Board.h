@@ -5,6 +5,7 @@
 #include "hw/Nl3RomLoader.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -552,6 +553,16 @@ private:
     std::array<std::array<std::array<int32_t, 4>, 2>, 6> tdmPrevTx{};
     bool hasPoolRef_ = false;
 
+    static constexpr int kMaxBatchPairs = 64;
+    int pendingAudioPairs_ = 0;
+    int batchOutReadPair_ = 0;
+    int batchOutTotalPairs_ = 0;
+    std::array<std::array<std::array<float, 4>, 2>, kMaxBatchPairs> batchNativePairs_{};
+    std::array<std::array<std::array<std::array<int32_t, 4>, 2>, kMaxBatchPairs>, 6> tdmBatchFrames_{};
+    std::array<std::array<std::array<int32_t, 4>, 2>, kMaxBatchPairs> dacBatchFrames_{};
+    std::array<std::array<float, kMaxBatchPairs>, 6> batchVoicePeaks_{};
+    std::array<std::atomic<int>, 6> dspBatchProgress_{};
+
     // Live meters & oscilloscope
     std::array<float, 4>   dacMeters{};
     std::array<float, 6>   dspActivity{};
@@ -560,6 +571,8 @@ private:
     size_t scopeWritePos = 0;
 
     void stepNativeSamplePair();
+    void flushPendingAudioPairs();
+    void runAudioPairsBatch(int numPairs);
     void stepCpuForDuration(double seconds);
     void deliverMidiRxIfReady();
     void advanceEncodersOnPit();

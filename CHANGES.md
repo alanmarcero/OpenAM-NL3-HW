@@ -1,5 +1,9 @@
 # OpenAM-NL3-HW changes
 
+## 1.5.0
+- Added a whole-program `x86_64` native JIT compiler for all six `DSP56362` chips (`P:$0000-$1FFF`) with a process-wide refcounted W^X executable cache, compile-time `M0-M7` linear/modulo AGU specialization, dead `SR_L` and CCR liveness elimination, and `DSP0` idle-loop skipping.
+- Added causal block-batched 5-worker `SharedDspPool` TDM wavefront scheduling with Windows MMCSS `"Pro Audio"` worker priority and direct-SRAM `MC68331` batch stepping, cutting 64-sample / 48 kHz ASIO CPU load from `68-125%` down to `~13.1%` idle and `~15.6-16.8%` median across `1-24` voices with `0` samples of added latency and 100% bit-exact float32 audio output.
+
 ## 1.4.9
 - Hardware-calibrated incoming MIDI controller routing against physical Lead 3 OS v1.20 hardware so external `CC 1`, Pitch Bend, and Channel Aftertouch stream cleanly through the MC68331 UART without double-summing against front-panel QSPI wheel/stick ADCs.
 - Added direct 261-byte Program SysEx `setStateInformation` and live MIDI SysEx APVTS synchronization, including 16-24 voice `SlotChord` SRAM Stack Learn initialization from OS v1.20 ROM tables (`$12F7F2` / `$127546`).
