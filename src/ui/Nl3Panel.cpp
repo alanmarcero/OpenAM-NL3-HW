@@ -83,6 +83,8 @@ void Nl3Panel::refreshState() {
                 h *= 1099511628211ULL;
             }
         }
+        h ^= static_cast<uint64_t>(processor_.midiCc().revision());
+        h *= 1099511628211ULL;
         return h;
     };
     const uint64_t nextUniHash = computeUniHash();
@@ -223,8 +225,8 @@ void Nl3Panel::buildLayout() {
     }
 
     auto addEnc = [&](const char* label, int encId, uint16_t ringBase,
-                      RingColorMode mode, float x, float y) {
-        encoders_.push_back({ label, encId, ringBase, mode, { x, y }, -0.6f });
+                      RingColorMode mode, float x, float y, const char* paramId = nullptr) {
+        encoders_.push_back({ label, encId, ringBase, mode, { x, y }, -0.6f, 0, paramId });
     };
 
     auto addBtn = [&](const char* label, const char* shiftSub, int btnId,
@@ -351,8 +353,8 @@ void Nl3Panel::buildLayout() {
     // LOWER TIER COL 1: LFO 1 / LFO 2 / MOD ENV (x: 178..614)
     // =========================================================================
     // LFO 1
-    addEnc("Rate",   nl3::hw::ENC_LFO1_RATE, 0x000, RingColorMode::AllRed,    234.0f, 354.0f);
-    addEnc("Amount", nl3::hw::ENC_LFO1_AMT,  0x0C0, RingColorMode::ZeroGreen, 560.0f, 354.0f);
+    addEnc("Rate",   nl3::hw::ENC_LFO1_RATE, 0x000, RingColorMode::AllRed,    234.0f, 354.0f, "lfo1Rate");
+    addEnc("Amount", nl3::hw::ENC_LFO1_AMT,  0x0C0, RingColorMode::ZeroGreen, 560.0f, 354.0f, "lfo1Amt");
     triWindows_.push_back({ nl3::hw::GRP_LFO1_WAVE, { 326.0f, 342.0f } });
     triWindows_.push_back({ nl3::hw::GRP_LFO1_DEST, { 446.0f, 346.0f } });
     addBtn("WAVE", "", nl3::hw::BTN_LFO1_WAVE, 0xFFFFu, 300.0f, 374.0f, 52.0f, 20.0f);
@@ -366,8 +368,8 @@ void Nl3Panel::buildLayout() {
     addLed(nl3::hw::LED_LFO1_INV,  540.0f, 412.0f, 2.5f, LedColor::Red);
 
     // LFO 2
-    addEnc("Rate",   nl3::hw::ENC_LFO2_RATE, 0x030, RingColorMode::AllRed,    234.0f, 503.0f);
-    addEnc("Amount", nl3::hw::ENC_LFO2_AMT,  0x0F0, RingColorMode::ZeroGreen, 560.0f, 503.0f);
+    addEnc("Rate",   nl3::hw::ENC_LFO2_RATE, 0x030, RingColorMode::AllRed,    234.0f, 503.0f, "lfo2Rate");
+    addEnc("Amount", nl3::hw::ENC_LFO2_AMT,  0x0F0, RingColorMode::ZeroGreen, 560.0f, 503.0f, "lfo2Amt");
     triWindows_.push_back({ nl3::hw::GRP_LFO2_WAVE, { 326.0f, 491.0f } });
     triWindows_.push_back({ nl3::hw::GRP_LFO2_DEST, { 446.0f, 495.0f } });
     addBtn("WAVE", "", nl3::hw::BTN_LFO2_WAVE, 0xFFFFu, 300.0f, 523.0f, 52.0f, 20.0f);
@@ -402,7 +404,7 @@ void Nl3Panel::buildLayout() {
     triWindows_.push_back({ nl3::hw::GRP_OSC1_WAVE, { 676.0f, 344.0f } });
     addBtn("WAVE", "", nl3::hw::BTN_OSC1_WAVE, 0xFFFFu, 648.0f, 384.0f, 56.0f, 20.0f);
     addLed(nl3::hw::LED_OSC1_SYNC, 648.0f, 417.0f, 2.6f, LedColor::Red);
-    addEnc("Shape1", nl3::hw::ENC_OSC1_SHAPE, 0x150, RingColorMode::ZeroGreen, 676.0f, 522.0f);
+    addEnc("Shape1", nl3::hw::ENC_OSC1_SHAPE, 0x150, RingColorMode::ZeroGreen, 676.0f, 522.0f, "osc1Shape");
 
     // OSC 2 (with real Partial No. / KBT Off button BTN 18!)
     addBtn("PART", "", nl3::hw::BTN_OSC2_PARTIAL, nl3::hw::LED_OSC2_PARTIAL, 735.0f, 336.0f, 33.0f, 22.0f, LedColor::Green);
@@ -413,37 +415,37 @@ void Nl3Panel::buildLayout() {
     addLed(nl3::hw::LED_OSC2_SYNC, 890.0f, 417.0f, 2.6f, LedColor::Red);
     addEnc("Coarse", nl3::hw::ENC_OSC_COARSE, 0x1B0, RingColorMode::CenterGreen, 818.0f, 428.0f);
     addEnc("Fine",   nl3::hw::ENC_OSC_FINE,   0x1E0, RingColorMode::CenterGreen, 818.0f, 530.0f);
-    addEnc("Shape2", nl3::hw::ENC_OSC2_SHAPE, 0x210, RingColorMode::ZeroGreen,   918.0f, 522.0f);
+    addEnc("Shape2", nl3::hw::ENC_OSC2_SHAPE, 0x210, RingColorMode::ZeroGreen,   918.0f, 522.0f, "osc2Shape");
 
     // Osc Mod (with real 2x3 triangular green LED window 0x1D0!) + Osc Mix
-    addEnc("Modulation", nl3::hw::ENC_OSC_MOD, 0x180, RingColorMode::ZeroGreen, 676.0f, 662.0f);
+    addEnc("Modulation", nl3::hw::ENC_OSC_MOD, 0x180, RingColorMode::ZeroGreen, 676.0f, 662.0f, "oscMod");
     triWindows_.push_back({ nl3::hw::GRP_OSC_MOD, { 784.0f, 650.0f } });
     addBtn("MODE", "", nl3::hw::BTN_OSC_MOD_TYPE, 0xFFFFu, 758.0f, 684.0f, 52.0f, 20.0f);
-    addEnc("Osc Mix", nl3::hw::ENC_OSC_MIX, 0x240, RingColorMode::AllRed, 908.0f, 662.0f);
+    addEnc("Osc Mix", nl3::hw::ENC_OSC_MIX, 0x240, RingColorMode::AllRed, 908.0f, 662.0f, "oscMix");
     addLed(nl3::hw::LED_OSC_NOISE3, 888.0f, 709.0f, 2.5f, LedColor::Red);
 
     // =========================================================================
     // LOWER TIER COL 3: AMP ENV + OUTPUT OVER MULTI-FILTER (x: 980..1554)
     // =========================================================================
-    addEnc("Attack",  nl3::hw::ENC_AMP_ATK, 0x010, RingColorMode::AllRed, 1044.0f, 354.0f);
+    addEnc("Attack",  nl3::hw::ENC_AMP_ATK, 0x010, RingColorMode::AllRed, 1044.0f, 354.0f, "ampAtk");
     addLed(nl3::hw::LED_AMP_EXP, 1032.0f, 412.0f, 2.5f, LedColor::Red);
-    addEnc("Decay",   nl3::hw::ENC_AMP_DCY, 0x0A0, RingColorMode::AllRed, 1150.0f, 354.0f);
-    addEnc("Sustain", nl3::hw::ENC_AMP_SUS, 0x130, RingColorMode::AllRed, 1256.0f, 354.0f);
-    addEnc("Release", nl3::hw::ENC_AMP_REL, 0x1C0, RingColorMode::AllRed, 1362.0f, 354.0f);
+    addEnc("Decay",   nl3::hw::ENC_AMP_DCY, 0x0A0, RingColorMode::AllRed, 1150.0f, 354.0f, "ampDcy");
+    addEnc("Sustain", nl3::hw::ENC_AMP_SUS, 0x130, RingColorMode::AllRed, 1256.0f, 354.0f, "ampSus");
+    addEnc("Release", nl3::hw::ENC_AMP_REL, 0x1C0, RingColorMode::AllRed, 1362.0f, 354.0f, "ampRel");
     addEnc("Level",   nl3::hw::ENC_GAIN,    0x220, RingColorMode::AllRed, 1494.0f, 354.0f);
 
     // Filter Envelope row (with real vertical VELOCITY button BTN 11 / LED 0x235!)
-    addEnc("Attack",  nl3::hw::ENC_FLT_ATK,     0x040, RingColorMode::AllRed,    1044.0f, 500.0f);
+    addEnc("Attack",  nl3::hw::ENC_FLT_ATK,     0x040, RingColorMode::AllRed,    1044.0f, 500.0f, "fltAtk");
     addLed(nl3::hw::LED_FLT_EXP, 1032.0f, 558.0f, 2.5f, LedColor::Red);
-    addEnc("Decay",   nl3::hw::ENC_FLT_DCY,     0x0D0, RingColorMode::AllRed,    1140.0f, 500.0f);
-    addEnc("Sustain", nl3::hw::ENC_FLT_SUS,     0x160, RingColorMode::AllRed,    1236.0f, 500.0f);
-    addEnc("Release", nl3::hw::ENC_FLT_REL,     0x1F0, RingColorMode::AllRed,    1332.0f, 500.0f);
+    addEnc("Decay",   nl3::hw::ENC_FLT_DCY,     0x0D0, RingColorMode::AllRed,    1140.0f, 500.0f, "fltDcy");
+    addEnc("Sustain", nl3::hw::ENC_FLT_SUS,     0x160, RingColorMode::AllRed,    1236.0f, 500.0f, "fltSus");
+    addEnc("Release", nl3::hw::ENC_FLT_REL,     0x1F0, RingColorMode::AllRed,    1332.0f, 500.0f, "fltRel");
     addBtn("VEL", "", nl3::hw::BTN_FLT_VEL,     nl3::hw::LED_FLT_VEL, 1398.0f, 492.0f, 28.0f, 38.0f, LedColor::Green);
-    addEnc("EnvAmt",  nl3::hw::ENC_FLT_ENV_AMT, 0x250, RingColorMode::ZeroGreen, 1494.0f, 500.0f);
+    addEnc("EnvAmt",  nl3::hw::ENC_FLT_ENV_AMT, 0x250, RingColorMode::ZeroGreen, 1494.0f, 500.0f, "fltEnvAmt");
     addLed(nl3::hw::LED_FLT_INV, 1474.0f, 558.0f, 2.5f, LedColor::Red);
 
     // Single Filter & Multi Filter row (with real 24/12/6dB LEDs + BOTH 2x3 windows + real KBT BTN 19!)
-    addEnc("Frequency1", nl3::hw::ENC_FLT1_FREQ, 0x070, RingColorMode::AllRed, 1034.0f, 650.0f);
+    addEnc("Frequency1", nl3::hw::ENC_FLT1_FREQ, 0x070, RingColorMode::AllRed, 1034.0f, 650.0f, "flt1Freq");
 
     addLed(nl3::hw::LED_FLT_SLOPE_24, 1104.0f, 618.0f, 2.7f, LedColor::Red);
     addLed(nl3::hw::LED_FLT_SLOPE_12, 1104.0f, 634.0f, 2.7f, LedColor::Red);
@@ -453,11 +455,11 @@ void Nl3Panel::buildLayout() {
     triWindows_.push_back({ nl3::hw::GRP_FLT_TYPE, { 1194.0f, 634.0f } });
     addBtn("TYPE", "", nl3::hw::BTN_FLT_TYPE, 0xFFFFu, 1170.0f, 676.0f, 48.0f, 20.0f);
 
-    addEnc("Resonance", nl3::hw::ENC_FLT_RES, 0x100, RingColorMode::AllRed, 1290.0f, 650.0f);
+    addEnc("Resonance", nl3::hw::ENC_FLT_RES, 0x100, RingColorMode::AllRed, 1290.0f, 650.0f, "fltRes");
     addBtn("KBT", "", nl3::hw::BTN_FLT_KB_TRK, nl3::hw::LED_FLT_KB_TRK, 1342.0f, 628.0f, 28.0f, 42.0f, LedColor::Green);
     addLed(nl3::hw::LED_FLT_OSC2_BYP, 1356.0f, 684.0f, 2.5f, LedColor::Red);
 
-    addEnc("Freq2/Dist", nl3::hw::ENC_FLT2_FREQ, 0x190, RingColorMode::AllRed, 1418.0f, 650.0f);
+    addEnc("Freq2/Dist", nl3::hw::ENC_FLT2_FREQ, 0x190, RingColorMode::AllRed, 1418.0f, 650.0f, "flt2Freq");
     triWindows_.push_back({ nl3::hw::GRP_FLT_MULTI, { 1504.0f, 634.0f } });
     addBtn("MULTI", "", nl3::hw::BTN_FLT_MULTI, 0xFFFFu, 1480.0f, 676.0f, 48.0f, 20.0f);
     addLed(nl3::hw::LED_FLT2_ENV, 1484.0f, 709.0f, 2.5f, LedColor::Red);
@@ -492,7 +494,7 @@ float Nl3Panel::getPotValue(int potId) const {
     };
     if (potId >= 4 && potId <= 6) {
         if (auto* p = processor_.apvts().getParameter(kUniIds[potId - 4]))
-            return std::clamp(p->getValue(), 0.0f, 1.0f);
+            return std::clamp(p->convertTo0to1(processor_.midiCc().valueFor(kUniIds[potId - 4])), 0.0f, 1.0f);
     }
     return 0.5f;
 }
@@ -699,14 +701,41 @@ void Nl3Panel::mouseMove(const juce::MouseEvent& e) {
                         processor_.midiCc().isLocked(id), processor_.midiCc().isLearning(id),
                         "Drag to adjust, Shift fine, double-click reset, right-click for Lock/CC");
         } else if (hover_.enc >= 0 && hover_.enc < int(encoders_.size())) {
-            onHoverInfo(encoders_[size_t(hover_.enc)].label, "LED Ring Encoder", -1, false, false,
-                        "Drag or scroll to adjust Lead 3 infinite encoder (Shift fine)");
+            const auto& enc = encoders_[size_t(hover_.enc)];
+            if (enc.paramId != nullptr) {
+                const juce::String id(enc.paramId);
+                auto* param = processor_.apvts().getParameter(id);
+                const juce::String valStr = param != nullptr
+                    ? param->getText(param->convertTo0to1(processor_.midiCc().valueFor(id)), 32)
+                    : juce::String("LED Ring Encoder");
+                onHoverInfo(param != nullptr ? param->getName(64) : enc.label, valStr,
+                            processor_.midiCc().assignment(id), processor_.midiCc().isLocked(id),
+                            processor_.midiCc().isLearning(id),
+                            "Drag or scroll encoder (Shift fine); right-click for MIDI Learn / Lock / CC");
+            }
+            if (enc.paramId == nullptr) {
+                onHoverInfo(enc.label, "LED Ring Encoder", -1, false, false,
+                            "Drag or scroll to adjust Lead 3 infinite encoder (Shift fine)");
+            }
         } else if (hover_.btn >= 0 && hover_.btn < int(buttons_.size())) {
             const auto& b = buttons_[size_t(hover_.btn)];
             const char* desc = "Lead 3 front-panel hardware switch";
-            if (b.hwBtnId == kBtnUnisonEnsOn) desc = "Toggle multi-voice Analog Unison Ensemble stage";
-            if (b.hwBtnId == kBtnUnisonEnsModel) desc = "Click to cycle Classic / Analog 60% / Analog Full; right-click for Body & Vintage menu";
-            onHoverInfo(b.label, b.shiftSub.isNotEmpty() ? ("Shift: " + b.shiftSub) : "", -1, false, false, desc);
+            const char* btnParamId = nullptr;
+            if (b.hwBtnId == kBtnUnisonEnsOn) {
+                desc = "Toggle multi-voice Analog Unison Ensemble stage; right-click for MIDI Learn / Lock / CC";
+                btnParamId = "openam_unison_on";
+            }
+            if (b.hwBtnId == kBtnUnisonEnsModel)
+                desc = "Click to cycle Classic / Analog 60% / Analog Full; right-click for Body & Vintage menu";
+            if (b.hwBtnId == nl3::hw::BTN_SLOT_A || b.hwBtnId == nl3::hw::BTN_SLOT_B
+                || b.hwBtnId == nl3::hw::BTN_SLOT_C || b.hwBtnId == nl3::hw::BTN_SLOT_D) {
+                desc = "Select active slot (A-D); right-click for MIDI Learn / Lock / CC";
+                btnParamId = "activeSlot";
+            }
+            const int cc = btnParamId != nullptr ? processor_.midiCc().assignment(btnParamId) : -1;
+            const bool locked = btnParamId != nullptr && processor_.midiCc().isLocked(btnParamId);
+            const bool learning = btnParamId != nullptr && processor_.midiCc().isLearning(btnParamId);
+            onHoverInfo(b.label, b.shiftSub.isNotEmpty() ? ("Shift: " + b.shiftSub) : "", cc, locked, learning, desc);
         } else if (hover_.util >= 0 && hover_.util < int(utilBtns_.size())) {
             const auto& ub = utilBtns_[size_t(hover_.util)];
             const char* desc = ub.id == 0 ? "Load Lead 3 OS v1.20 firmware image (.exe, .bin, or .zip)"
@@ -778,6 +807,13 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
                 return;
             }
         }
+        for (const auto& enc : encoders_) {
+            if (enc.paramId != nullptr && p.getDistanceFrom(enc.center) <= kEncRingR + 6.0f) {
+                const auto encArea = juce::Rectangle<float>(kEncRingR * 2.0f, kEncRingR * 2.0f).withCentre(enc.center);
+                processor_.midiCc().showMenu(enc.paramId, *this, localAreaToGlobal(encArea).toNearestInt());
+                return;
+            }
+        }
         for (const auto& btn : buttons_) {
             if (!btn.bounds.contains(p)) continue;
             if (btn.hwBtnId == kBtnUnisonEnsModel) {
@@ -788,6 +824,15 @@ void Nl3Panel::mouseDown(const juce::MouseEvent& e) {
                 processor_.midiCc().showMenu("openam_unison_on", *this, localAreaToGlobal(btn.bounds).toNearestInt());
                 return;
             }
+            if (btn.hwBtnId == nl3::hw::BTN_SLOT_A || btn.hwBtnId == nl3::hw::BTN_SLOT_B
+                || btn.hwBtnId == nl3::hw::BTN_SLOT_C || btn.hwBtnId == nl3::hw::BTN_SLOT_D) {
+                processor_.midiCc().showMenu("activeSlot", *this, localAreaToGlobal(btn.bounds).toNearestInt());
+                return;
+            }
+        }
+        if (pitchStickRect_.expanded(6.0f).contains(p)) {
+            processor_.midiCc().showMenu("pitchStick", *this, localAreaToGlobal(pitchStickRect_).toNearestInt());
+            return;
         }
         if (modWheelRect_.expanded(10.0f, 6.0f).contains(p)) {
             processor_.midiCc().showMenu("modWheel", *this, localAreaToGlobal(modWheelRect_).toNearestInt());
@@ -1869,9 +1914,9 @@ void Nl3Panel::paint(juce::Graphics& g) {
     }
 
     const bool unisonEnsOn = processor_.apvts().getRawParameterValue("openam_unison_on") != nullptr
-                          && processor_.apvts().getRawParameterValue("openam_unison_on")->load() >= 0.5f;
+                          && processor_.midiCc().valueFor("openam_unison_on") >= 0.5f;
     const int unisonEnsModel = processor_.apvts().getRawParameterValue("openam_unison_model") != nullptr
-                             ? std::clamp(int(std::lround(processor_.apvts().getRawParameterValue("openam_unison_model")->load())), 0, 2)
+                             ? std::clamp(int(std::lround(processor_.midiCc().valueFor("openam_unison_model"))), 0, 2)
                              : 1;
 
     // 4. Tactile Hardware Buttons + Status LEDs + Color-Coded Shift Legends

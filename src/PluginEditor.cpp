@@ -75,8 +75,13 @@ OpenNl3Editor::OpenNl3Editor(OpenNl3Processor& processor)
 
     panel_.onHoverInfo = [this](const juce::String& name, const juce::String& val,
                                 int cc, bool locked, bool learning, const juce::String& desc) {
-        if (name.isEmpty()) hoverBar_.clearInfo();
-        else hoverBar_.setInfo(name, val, cc, locked, learning, desc);
+        if (processor_.midiCc().isLearning())
+            return;
+        if (name.isEmpty()) {
+            hoverBar_.clearInfo();
+            return;
+        }
+        hoverBar_.setInfo(name, val, cc, locked, learning, desc);
     };
     panel_.onLayoutChanged = [this]() { updateWindowAspect(); };
 
@@ -150,6 +155,15 @@ void OpenNl3Editor::timerCallback() {
     int heldCount = 0;
     for (bool h : st.heldNotes) if (h) ++heldCount;
     suiteToolbar_->updateTelemetry(st.peakL, st.peakR, st.limiterGrDb, st.clipped, heldCount, st.cpuLoadPct);
+    if (showHoverBar_ && processor_.midiCc().isLearning()) {
+        hoverBar_.setInfo(processor_.midiCc().learningDisplayName(), "", -1, false, true,
+                          "Listening for incoming MIDI CC (Esc or click banner to cancel)");
+        wasLearningHover_ = true;
+    }
+    if (showHoverBar_ && !processor_.midiCc().isLearning() && wasLearningHover_) {
+        hoverBar_.clearInfo();
+        wasLearningHover_ = false;
+    }
 }
 
 void OpenNl3Editor::updateWindowAspect() {
@@ -391,6 +405,10 @@ bool OpenNl3Editor::keyPressed(const juce::KeyPress& key) {
     const bool overlayOpen = (patchBrowser_ && patchBrowser_->isVisible())
                           || (settingsDialog_ && settingsDialog_->isVisible());
     if (key == juce::KeyPress::escapeKey) {
+        if (processor_.midiCc().isLearning()) {
+            processor_.midiCc().cancelLearn();
+            return true;
+        }
         if (overlayOpen) {
             stopBrowserAudition();
             if (patchBrowser_) patchBrowser_->setVisible(false);

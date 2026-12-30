@@ -50,6 +50,11 @@ public:
             if (b.hwBtnId == hwBtnId) return b.bounds;
         return {};
     }
+    juce::Point<float> encoderCenterForHwId(int hwEncId) const noexcept {
+        for (const auto& enc : encoders_)
+            if (enc.hwEncId == hwEncId) return enc.center;
+        return {};
+    }
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -76,6 +81,7 @@ private:
         juce::Point<float> center;
         float visualAngle = 0.0f;
         int lastDir = 0;
+        const char* paramId = nullptr;
     };
 
     struct PotCtrl {

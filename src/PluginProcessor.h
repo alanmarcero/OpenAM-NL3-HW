@@ -355,9 +355,13 @@ private:
     const std::atomic<float>* unisonEnsSpreadRaw_  = nullptr;
     const std::atomic<float>* unisonEnsBodyRaw_    = nullptr;
     const std::atomic<float>* unisonEnsVintageRaw_ = nullptr;
-    const MidiCcMapping::Entry* ccUniVoices_ = nullptr;
-    const MidiCcMapping::Entry* ccUniDetune_ = nullptr;
-    const MidiCcMapping::Entry* ccUniSpread_ = nullptr;
+    const MidiCcMapping::Entry* ccUniOn_      = nullptr;
+    const MidiCcMapping::Entry* ccUniModel_   = nullptr;
+    const MidiCcMapping::Entry* ccUniVoices_  = nullptr;
+    const MidiCcMapping::Entry* ccUniDetune_  = nullptr;
+    const MidiCcMapping::Entry* ccUniSpread_  = nullptr;
+    const MidiCcMapping::Entry* ccUniBody_    = nullptr;
+    const MidiCcMapping::Entry* ccUniVintage_ = nullptr;
     std::array<const MidiCcMapping::Entry*, 20> synthCcEntries_{};
     std::vector<std::atomic<float>*> allParamRaws_;
     uint64_t lastUndoStateHash_ = 0;

@@ -245,9 +245,13 @@ OpenNl3Processor::OpenNl3Processor()
     unisonEnsSpreadRaw_  = apvts_.getRawParameterValue("openam_unison_spread");
     unisonEnsBodyRaw_    = apvts_.getRawParameterValue("openam_unison_body");
     unisonEnsVintageRaw_ = apvts_.getRawParameterValue("openam_unison_vintage");
-    ccUniVoices_ = midiCc_.findEntry(unisonEnsVoicesRaw_);
-    ccUniDetune_ = midiCc_.findEntry(unisonEnsDetuneRaw_);
-    ccUniSpread_ = midiCc_.findEntry(unisonEnsSpreadRaw_);
+    ccUniOn_      = midiCc_.findEntry(unisonEnsOnRaw_);
+    ccUniModel_   = midiCc_.findEntry(unisonEnsModelRaw_);
+    ccUniVoices_  = midiCc_.findEntry(unisonEnsVoicesRaw_);
+    ccUniDetune_  = midiCc_.findEntry(unisonEnsDetuneRaw_);
+    ccUniSpread_  = midiCc_.findEntry(unisonEnsSpreadRaw_);
+    ccUniBody_    = midiCc_.findEntry(unisonEnsBodyRaw_);
+    ccUniVintage_ = midiCc_.findEntry(unisonEnsVintageRaw_);
     analogUnison_.prepare(hostSampleRate_);
     allParamRaws_.reserve(40);
     for (auto* p : getParameters()) {
@@ -1475,6 +1479,11 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
                 board_.pushMidiMessage(raw, static_cast<size_t>(sz));
                 return;
             }
+            const bool allowBankCc = (cc != 0 && cc != 32) || midiCc_.isLearning() || midiCc_.hasMapping(cc);
+            if (allowBankCc && midiCc_.applyCc(cc, val)) {
+                syncApvtsToBoardLocked();
+                return;
+            }
             if (cc == 64 && rt.sustainInverted) {
                 uint8_t inv[3] = { raw[0], 64u, static_cast<uint8_t>(127 - val) };
                 board_.pushMidiMessage(inv, 3);
@@ -1488,8 +1497,6 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
                 board_.pushMidiMessage(raw, static_cast<size_t>(sz));
                 return;
             }
-            if (midiCc_.applyCc(cc, val))
-                return;
             trackMidiMessage(raw, sz);
             board_.pushMidiMessage(raw, static_cast<size_t>(sz));
             return;
@@ -1587,15 +1594,15 @@ void OpenNl3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     advanceButtonDwellLocked(numSamples);
 
     suite::AnalogUnisonEnsemble::Params uniP;
-    uniP.enabled = unisonEnsOnRaw_ != nullptr && unisonEnsOnRaw_->load(std::memory_order_relaxed) >= 0.5f;
+    uniP.enabled = MidiCcMapping::valueForEntry(ccUniOn_, unisonEnsOnRaw_) >= 0.5f;
     uniP.model = unisonEnsModelRaw_ != nullptr
-        ? std::clamp(static_cast<int>(std::lround(unisonEnsModelRaw_->load(std::memory_order_relaxed))), 0, 2)
+        ? std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(ccUniModel_, unisonEnsModelRaw_))), 0, 2)
         : 1;
     uniP.voices = std::clamp(static_cast<int>(std::lround(MidiCcMapping::valueForEntry(ccUniVoices_, unisonEnsVoicesRaw_))), 2, 12);
     uniP.detuneCents = std::clamp(MidiCcMapping::valueForEntry(ccUniDetune_, unisonEnsDetuneRaw_), 0.0f, 50.0f);
     uniP.spread = std::clamp(MidiCcMapping::valueForEntry(ccUniSpread_, unisonEnsSpreadRaw_) * 0.01f, 0.0f, 1.0f);
-    uniP.body = (unisonEnsBodyRaw_ == nullptr || unisonEnsBodyRaw_->load(std::memory_order_relaxed) >= 0.5f) ? 1.0f : 0.0f;
-    uniP.vintage = (unisonEnsVintageRaw_ == nullptr || unisonEnsVintageRaw_->load(std::memory_order_relaxed) >= 0.5f) ? 1.0f : 0.0f;
+    uniP.body = (unisonEnsBodyRaw_ == nullptr || MidiCcMapping::valueForEntry(ccUniBody_, unisonEnsBodyRaw_) >= 0.5f) ? 1.0f : 0.0f;
+    uniP.vintage = (unisonEnsVintageRaw_ == nullptr || MidiCcMapping::valueForEntry(ccUniVintage_, unisonEnsVintageRaw_) >= 0.5f) ? 1.0f : 0.0f;
 
     // Analog Unison Ensemble + Optional studio Post-FX Rack
     if (outR != nullptr) {

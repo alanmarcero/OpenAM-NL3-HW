@@ -536,6 +536,68 @@ void testUiBashRegressions() {
                   "Wave 2C: resetParamToDefault clears CC override when host param was already at default");
             proc.midiCc().assignCc("masterLevel", -1);
 
+            // Interactive MIDI Learn: arm, ignore CC 120/121/123, capture CC 0 and normal CC through processBlock,
+            // immediate apply, flushHostNotification, unlearn, Esc cancel, and right-click menu wiring.
+            {
+                auto sendCcBlock = [&](std::initializer_list<std::pair<int, int>> ccs) {
+                    juce::AudioBuffer<float> buf(2, 256);
+                    buf.clear();
+                    juce::MidiBuffer midi;
+                    int pos = 0;
+                    for (const auto& kv : ccs)
+                        midi.addEvent(juce::MidiMessage::controllerEvent(1, kv.first, kv.second), pos++);
+                    proc.processBlock(buf, midi);
+                };
+
+                proc.midiCc().resetParamToDefault("masterLevel");
+                const int baseChildren = ed.getNumChildComponents();
+                proc.midiCc().startLearn("masterLevel", &ed);
+                const bool armedOk = proc.midiCc().isLearning("masterLevel")
+                                  && proc.midiCc().learningDisplayName() == "Master Level"
+                                  && ed.getNumChildComponents() == baseChildren + 1;
+                sendCcBlock({ { 120, 0 }, { 121, 0 }, { 123, 0 } });
+                const bool ignoredMode = proc.midiCc().isLearning("masterLevel")
+                                      && proc.midiCc().assignment("masterLevel") == -1;
+                sendCcBlock({ { 0, 64 } });
+                const float exp64 = 64.0f / 127.0f;
+                const bool learnedCc0 = !proc.midiCc().isLearning()
+                                     && proc.midiCc().assignment("masterLevel") == 0
+                                     && proc.midiCc().hasMapping(0)
+                                     && std::fabs(proc.midiCc().valueFor("masterLevel") - exp64) < 0.02f
+                                     && std::fabs(proc.getUiState().masterLevel - exp64) < 0.02f
+                                     && proc.midiCc().flushHostNotification()
+                                     && !proc.midiCc().flushHostNotification();
+                proc.midiCc().startLearn("masterLevel", &ed);
+                sendCcBlock({ { 74, 100 } });
+                const float exp100 = 100.0f / 127.0f;
+                const bool learnedCc74 = !proc.midiCc().isLearning()
+                                      && proc.midiCc().assignment("masterLevel") == 74
+                                      && std::fabs(proc.midiCc().valueFor("masterLevel") - exp100) < 0.02f
+                                      && proc.midiCc().flushHostNotification()
+                                      && !proc.midiCc().hasMapping(0);
+                proc.midiCc().assignCc("masterLevel", -1);
+                const bool unlearnedOk = proc.midiCc().assignment("masterLevel") == -1
+                                      && !proc.midiCc().hasMapping(74)
+                                      && std::fabs(proc.midiCc().valueFor("masterLevel") - 0.90f) < 0.02f;
+                proc.midiCc().startLearn("masterLevel", &ed);
+                const bool escCancelled = ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey))
+                                       && !proc.midiCc().isLearning()
+                                       && ed.getNumChildComponents() == baseChildren;
+                CHECK(armedOk && ignoredMode && learnedCc0 && learnedCc74 && unlearnedOk && escCancelled,
+                      "MIDI Learn ignores CC 120/121/123, captures CC 0 and normal CC through processBlock with immediate apply, flushHostNotification, unlearn, and Esc banner cancel");
+
+                auto opensMenuAt = [&](juce::Point<float> pt) {
+                    juce::PopupMenu::dismissAllActiveMenus();
+                    pnl.mouseDown(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), pt, rightOnlyMods,
+                                                   1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &pnl, &pnl, t0, pt, t0, 1, false));
+                    return juce::PopupMenu::dismissAllActiveMenus();
+                };
+                CHECK(opensMenuAt(pnl.encoderCenterForHwId(nl3::hw::ENC_FLT1_FREQ))
+                          && opensMenuAt(pnl.pitchStickBounds().getCentre())
+                          && opensMenuAt(pnl.buttonBoundsForHwId(nl3::hw::BTN_SLOT_A).getCentre()),
+                      "Right-click opens MIDI Learn parameter menu on synthesis encoders, Pitch Stick, and Active Slot");
+            }
+
             // Wave 2B & 2D: Opening overlay releases held QWERTY note, blocks Cmd+Z, Esc closes overlay, ROM label height >= 180
             ed.syncQwertyKeys([](int code) { return code == 'Z'; });
             pumpAudio(proc, 2);

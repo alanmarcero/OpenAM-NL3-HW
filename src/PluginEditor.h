@@ -60,6 +60,7 @@ private:
     suite::UiTheme uiTheme_ = suite::UiTheme::Original;
     bool qwertyEnabled_ = false;
     bool showHoverBar_ = true;
+    bool wasLearningHover_ = false;
     bool auditionActive_ = false;
     uint64_t auditionGen_ = 0;
     std::array<bool, 128> qwertyHeld_{};

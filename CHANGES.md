@@ -1,5 +1,9 @@
 # OpenAM-NL3-HW changes
 
+## 1.5.2
+- Added top-level `MIDI Learn` / `MIDI Unlearn` items to every parameter right-click menu (including all 20 synthesis encoders, Pitch Stick, Mod Wheel, Active Slot, and Analog Unison controls), an in-editor MIDI Learn status and confirmation banner (Esc or click to cancel), and friendly parameter names in the hover info bar while learning.
+- Allowed CC 0, CC 32, and CC 64 to be learned or mapped (bypassing Bank Select / Sustain polarity inversion when consumed) while ignoring Channel Mode Messages (CC 120-127) during MIDI Learn, with immediate audio-block parameter updates.
+
 ## 1.5.1
 - Fixed QSPI ADC channel routing between the front-panel Stone Mod Wheel (`qspiRx[7]` -> `CC 1`) and the active-low keybed Aftertouch sensor (`qspiRx[5]`), and paired host automation gestures on UI Mod Wheel drags and scroll events.
 - Pre-populated blank emulated Intel 28F008 user Flash (`$350000`) with the 256 bundled programs across Hardware Banks 1 and 2 (`Alan M: NL3 rev3` at `1:1-1:128` and `Alan M: NL2 for NL3` at `2:1-2:128`), calibrated the Master Program / Data Dial quadrature direction and PIT detent pacing, and added bidirectional Bank/Program synchronization between the front-panel Navigator/Dial and the plugin wrapper.
